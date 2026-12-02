@@ -308,7 +308,7 @@ func (s *Batch) CommitGetMetrics(doFsync bool) (HLCInterval, *Metrics, error) {
 func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCInterval, metrics *Metrics, err error) {
 	db := s.db
 
-	db.topMutRW.Lock()
+	db.lockSnapshotWriter()
 	x := true
 
 	autoVacuumHandoff := false
@@ -347,6 +347,12 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 		return HLCInterval{}, nil, fmt.Errorf("cannot request doFsync on a database opened with Config.OmitMemWalFsync")
 	}
 
+	if err := db.prepareSnapshotMutation(); err != nil {
+		return HLCInterval{}, nil, err
+	}
+	if db.snap != nil {
+		return s.snapshotCommit(doFsync, wantMetrics)
+	}
 	// Track logical bytes for write amplification metrics.
 	atomic.AddInt64(&db.LogicalBytesWritten, s.logicalBytes)
 
@@ -589,6 +595,11 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 				return HLCInterval{}, nil, fmt.Errorf("flexdb: batch flush memwal: %w", err)
 			}
 
+			if db.ff.omitRedoLog {
+				if err := mt.markInlineReplay(); err != nil {
+					return HLCInterval{}, nil, err
+				}
+			}
 			if err := db.flushMemtable(x); err != nil {
 				return HLCInterval{}, nil, fmt.Errorf("flexdb: batch flush memtable: %w", err)
 			}
@@ -1234,7 +1245,16 @@ type FlexDB struct {
 	// hlc must be first field for 64-bit alignment on 32-bit architectures.
 	hlc HLC // hybrid logical clock for timestamping every KV
 
-	closed bool // idempotent Close.
+	mergeOrder                    uint64
+	closed                        bool // idempotent Close.
+	directoryLock                 io.Closer
+	snapshotLifetime              sync.Mutex // serializes Close with an End building outside topMutRW
+	snap                          *activeSnapshot
+	snapState                     snapshotState
+	restoreID, restoreFingerprint string
+	snapshotIO                    snapshotIOCounters
+	snapshotFault                 error
+	snapshotSegmentSize           int64
 
 	Path string
 	cfg  Config
@@ -1665,13 +1685,28 @@ func OpenFlexDB(path string, pCfg *Config) (*FlexDB, error) {
 		cfg.FS = fs
 	}
 
-	if err := fs.MkdirAll(path, 0755); err != nil {
-		return nil, fmt.Errorf("flexdb: mkdir %s: %w", path, err)
+	if path == "" {
+		return nil, fmt.Errorf("flexdb: empty database path")
 	}
+	if fs.IsReal() {
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			return nil, err
+		}
+		path = abs
+	} else {
+		path = fs.PathJoin("/", path)
+	}
+	if err := fs.MkdirAll(path, 0755); err != nil {
+		return nil, err
+	}
+	return openSnapshotAwareDB(path, cfg, fs)
+}
 
+func openFlexEngine(path string, cfg Config, fs vfs.FS, passive bool) (*FlexDB, error) {
 	// Open FlexSpace
 	ffPath := path
-	ff, err := OpenFlexSpaceCoW(ffPath, cfg.OmitFlexSpaceOpsRedoLog, fs)
+	ff, err := openFlexSpaceMode(ffPath, cfg.OmitFlexSpaceOpsRedoLog, fs, passive)
 	if err != nil {
 		return nil, fmt.Errorf("flexdb: open flexspace: %w", err)
 	}
@@ -1680,13 +1715,15 @@ func OpenFlexDB(path string, pCfg *Config) (*FlexDB, error) {
 	walPath := filepath.Join(path, "FLEXDB.MEMWAL")
 	walFD, err := fs.OpenReadWrite(walPath, vfs.WriteCategoryUnspecified)
 	if err != nil {
-		ff.Close()
+		ff.closeWithoutCheckpoint()
 		return nil, fmt.Errorf("flexdb: open FLEXDB.MEMWAL: %w", err)
 	}
 
 	// From github.com/tigerbeetle/tigerbeetle/src/io/linux.zig:1640
 	// "The best fsync strategy is always to fsync before reading..."
-	walFD.Sync()
+	if !passive {
+		walFD.Sync()
+	}
 
 	// Open VLOG (value log for large values) unless disabled.
 	var vl *valueLog
@@ -1695,7 +1732,7 @@ func OpenFlexDB(path string, pCfg *Config) (*FlexDB, error) {
 	vlogPath := filepath.Join(path, "LARGE.VLOG")
 	vl, err = openValueLog(vlogPath, fs)
 	if err != nil {
-		ff.Close()
+		ff.closeWithoutCheckpoint()
 		walFD.Close()
 		return nil, fmt.Errorf("flexdb: open VLOG: %w", err)
 	}
@@ -1705,7 +1742,7 @@ func OpenFlexDB(path string, pCfg *Config) (*FlexDB, error) {
 	// Without this, a crash could lose the directory entries even though
 	// the file contents were synced.
 	if err := syncDir(fs, path); err != nil {
-		ff.Close()
+		ff.closeWithoutCheckpoint()
 		walFD.Close()
 		if vl != nil {
 			vl.close()
@@ -1714,6 +1751,7 @@ func OpenFlexDB(path string, pCfg *Config) (*FlexDB, error) {
 	}
 
 	db := &FlexDB{
+		mergeOrder:   nextMergeOrder.Add(1),
 		cfg:          cfg,
 		Path:         path,
 		vfs:          fs,
@@ -1757,16 +1795,31 @@ func OpenFlexDB(path string, pCfg *Config) (*FlexDB, error) {
 	db.keyBloomComplete = ffSize == 0
 	walSize, err := db.mt.memWalSize()
 	if err != nil {
-		ff.Close()
+		ff.closeWithoutCheckpoint()
 		walFD.Close()
 		if vl != nil {
 			vl.close()
 		}
 		return nil, fmt.Errorf("flexdb: inspect memwal: %w", err)
 	}
+	if passive {
+		if walSize != memWalHeaderSize {
+			db.closeEngineFiles()
+			return nil, fmt.Errorf("snapshot has dirty MEMWAL")
+		}
+		if ffSize > 0 {
+			func() { defer snapshotIOError(&err); db.rebuildAnchorsFromTags(true) }()
+			if err != nil {
+				db.closeEngineFiles()
+				return nil, err
+			}
+		}
+		db.resetFsyncMetricsAfterStartup()
+		return db, nil
+	}
 	if ffSize > 0 || walSize > memWalHeaderSize {
 		if err := db.recovery(); err != nil {
-			ff.Close()
+			ff.closeWithoutCheckpoint()
 			walFD.Close()
 			if vl != nil {
 				vl.close()
@@ -1779,7 +1832,7 @@ func OpenFlexDB(path string, pCfg *Config) (*FlexDB, error) {
 		_ = ff.SetTag(0, tag) // best-effort on empty FlexSpace
 	}
 	if err := db.recoverVLOGVacuumTemp(); err != nil {
-		ff.Close()
+		ff.closeWithoutCheckpoint()
 		walFD.Close()
 		if vl != nil {
 			vl.close()
@@ -1790,7 +1843,7 @@ func OpenFlexDB(path string, pCfg *Config) (*FlexDB, error) {
 	// Reset WAL (always use 20-byte versioned header for consistent disk format)
 	ts := uint64(time.Now().UnixNano())
 	if err := db.mt.logTruncateSyncWithVersion(ts, db.ff.tree.PersistentVersion); err != nil {
-		ff.Close()
+		ff.closeWithoutCheckpoint()
 		walFD.Close()
 		if vl != nil {
 			vl.close()
@@ -1820,6 +1873,8 @@ func (db *FlexDB) resetFsyncMetricsAfterStartup() {
 
 // Close syncs and shuts down the FlexDB.
 func (db *FlexDB) Close() *Metrics {
+	db.snapshotLifetime.Lock()
+	defer db.snapshotLifetime.Unlock()
 
 	if !db.cfg.DisableBackgroundFlush && db.flushWorkerStarted.CompareAndSwap(true, false) {
 		// Signal flush worker to stop, then wait for it to finish.
@@ -1838,6 +1893,18 @@ func (db *FlexDB) Close() *Metrics {
 		return nil
 	}
 	db.closed = true
+	if db.directoryLock != nil {
+		defer db.directoryLock.Close()
+	}
+	if db.snap != nil || db.restoreID != "" || db.snapshotFault != nil {
+		var forceErr error
+		if db.snap != nil && db.snapshotFault == nil {
+			forceErr = db.forceSnapshot()
+		}
+		m := db.writeLockHeldSessionMetrics()
+		panicOn(errors.Join(forceErr, db.closeEngineFiles()))
+		return m
+	}
 
 	// Flush any data that is still in the memtable.
 	if !db.mt.empty.Load() {
@@ -1892,6 +1959,8 @@ func (db *FlexDB) Close() *Metrics {
 
 // Metrics holds byte-level write counters for computing write amplification.
 type Metrics struct {
+	SnapshotWALBytesWritten   int64 // private snapshot WAL segment bytes, including headers
+	SnapshotWALFsyncs         int64 // successful private WAL segment syncs this session
 	Session                   bool
 	LiveKeyCount              int64
 	KV128BytesWritten         int64 // FlexSpace FLEXSPACE.KV.SLOT_BLOCKS file
@@ -1976,6 +2045,9 @@ func (z *Metrics) String() (r string) {
 	r += fmt.Sprintf("      (just this) Session: %v\n", z.Session)
 	r += fmt.Sprintf("              LiveKeyCount: %v\n", formatInt64Under(z.LiveKeyCount))
 	r += fmt.Sprintf("        KV128 BytesWritten: %v\n", formatInt64Under(z.KV128BytesWritten))
+	if z.SnapshotWALBytesWritten != 0 {
+		r += fmt.Sprintf("   Snapshot WAL bytes / syncs  %s / %d\n", formatInt64Under(z.SnapshotWALBytesWritten), z.SnapshotWALFsyncs)
+	}
 	r += fmt.Sprintf("       MemWAL BytesWritten: %v\n", formatInt64Under(z.MemWALBytesWritten))
 	r += fmt.Sprintf("      REDOLog BytesWritten: %v\n", formatInt64Under(z.REDOLogBytesWritten))
 	r += fmt.Sprintf("FlexTreePages BytesWritten: %v\n", formatInt64Under(z.FlexTreePagesBytesWritten))
@@ -2034,6 +2106,8 @@ func (db *FlexDB) SessionMetrics() *Metrics {
 }
 func (db *FlexDB) writeLockHeldSessionMetrics() *Metrics {
 	m := &Metrics{
+		SnapshotWALBytesWritten:   db.snapshotIO.bytes.Load(),
+		SnapshotWALFsyncs:         db.snapshotIO.forces.Load(),
 		LiveKeyCount:              db.liveKeys,
 		Session:                   true,
 		KV128BytesWritten:         atomic.LoadInt64(&db.ff.KV128BytesWritten),
@@ -2052,9 +2126,9 @@ func (db *FlexDB) writeLockHeldSessionMetrics() *Metrics {
 		m.VLOGBytesWritten = atomic.LoadInt64(&db.vlog.VLOGBytesWritten)
 		m.VLOGFsyncs = atomic.LoadInt64(&db.vlog.VLOGFsyncs)
 	}
-	m.TotalBytesWritten = m.KV128BytesWritten + m.MemWALBytesWritten +
+	m.TotalBytesWritten = m.SnapshotWALBytesWritten + m.KV128BytesWritten + m.MemWALBytesWritten +
 		m.REDOLogBytesWritten + m.FlexTreePagesBytesWritten + m.VLOGBytesWritten
-	m.TotalFsyncs = m.KV128Fsyncs + m.MemWALFsyncs + m.REDOLogFsyncs +
+	m.TotalFsyncs = m.SnapshotWALFsyncs + m.KV128Fsyncs + m.MemWALFsyncs + m.REDOLogFsyncs +
 		m.FlexTreePagesFsyncs + m.FlexTreeCommitFsyncs + m.VLOGFsyncs
 
 	if m.LogicalBytesWritten > 0 {
@@ -2094,7 +2168,7 @@ func (db *FlexDB) totalPhysicalBytesWrit() int64 {
 
 // sessionPhysicalBytes sums all physical byte counters for the current session.
 func (db *FlexDB) sessionPhysicalBytes() int64 {
-	total := atomic.LoadInt64(&db.ff.KV128BytesWritten) +
+	total := db.snapshotIO.bytes.Load() + atomic.LoadInt64(&db.ff.KV128BytesWritten) +
 		atomic.LoadInt64(&db.MemWALBytesWritten) +
 		atomic.LoadInt64(&db.ff.REDOLogBytesWritten) +
 		atomic.LoadInt64(&db.ff.tree.FlexTreePagesBytesWritten)
@@ -2121,6 +2195,8 @@ func (db *FlexDB) persistCounters() {
 func (db *FlexDB) writeLockHeldFinalMetrics(kvFoot, vlogFoot int64) *Metrics {
 
 	m := &Metrics{
+		SnapshotWALBytesWritten:   db.snapshotIO.bytes.Load(),
+		SnapshotWALFsyncs:         db.snapshotIO.forces.Load(),
 		Session:                   true,
 		LiveKeyCount:              db.liveKeys,
 		KV128BytesWritten:         atomic.LoadInt64(&db.ff.KV128BytesWritten),
@@ -2139,9 +2215,9 @@ func (db *FlexDB) writeLockHeldFinalMetrics(kvFoot, vlogFoot int64) *Metrics {
 		m.VLOGBytesWritten = atomic.LoadInt64(&db.vlog.VLOGBytesWritten)
 		m.VLOGFsyncs = atomic.LoadInt64(&db.vlog.VLOGFsyncs)
 	}
-	m.TotalBytesWritten = m.KV128BytesWritten + m.MemWALBytesWritten +
+	m.TotalBytesWritten = m.SnapshotWALBytesWritten + m.KV128BytesWritten + m.MemWALBytesWritten +
 		m.REDOLogBytesWritten + m.FlexTreePagesBytesWritten + m.VLOGBytesWritten
-	m.TotalFsyncs = m.KV128Fsyncs + m.MemWALFsyncs + m.REDOLogFsyncs +
+	m.TotalFsyncs = m.SnapshotWALFsyncs + m.KV128Fsyncs + m.MemWALFsyncs + m.REDOLogFsyncs +
 		m.FlexTreePagesFsyncs + m.FlexTreeCommitFsyncs + m.VLOGFsyncs
 
 	if m.LogicalBytesWritten > 0 {
@@ -2213,12 +2289,21 @@ func (db *FlexDB) CumulativeMetrics() *Metrics {
 		m.VLOGBytesWritten = db.vlog.size()
 	}
 
+	if snap := db.snap; snap != nil {
+		m.VLOGBytesWritten = snap.baseVlog
+		for _, stream := range []*snapshotStream{snap.idx.pages, snap.values, snap.changes} {
+			n := stream.length()
+			if n > 0 {
+				m.SnapshotWALBytesWritten += n + ((n-1)/stream.segmentSize+1)*privateSegmentHeaderSize
+			}
+		}
+	}
 	// LogicalBytesWritten: FlexSpace MaxLoff is the total kv128-encoded
 	// data size across all sessions-the best cumulative approximation
 	// of user payload without scanning every KV or persisting a counter.
 	m.LogicalBytesWritten = int64(db.ff.tree.MaxLoff)
 
-	m.TotalBytesWritten = m.KV128BytesWritten + m.MemWALBytesWritten +
+	m.TotalBytesWritten = m.SnapshotWALBytesWritten + m.KV128BytesWritten + m.MemWALBytesWritten +
 		m.REDOLogBytesWritten + m.FlexTreePagesBytesWritten + m.VLOGBytesWritten
 
 	if m.LogicalBytesWritten > 0 {
@@ -2286,6 +2371,9 @@ func (db *FlexDB) FetchLarge(kv *KV) (val []byte, vtyp uint64, hlc HLC, err erro
 	db.requireReadsAllowed()
 	db.topMutRW.RLock()
 	defer db.topMutRW.RUnlock()
+	if db.snapshotFault != nil {
+		return nil, 0, 0, db.snapshotFault
+	}
 	return db.resolveVPtrForUserKV(*kv, false)
 }
 
@@ -2373,6 +2461,12 @@ func (db *FlexDB) VacuumVLOG() (*VacuumVLOGStats, error) {
 }
 
 func (db *FlexDB) vacuumVLOGXLocked() (*VacuumVLOGStats, error) {
+	if db.snap != nil {
+		return nil, ErrSnapshotActive
+	}
+	if err := db.prepareSnapshotMutation(); err != nil {
+		return nil, err
+	}
 	const x = true
 	if db.vlog == nil {
 		return nil, fmt.Errorf("flexdb: VLOG is disabled")
@@ -2681,6 +2775,12 @@ func (db *FlexDB) VacuumKV() (*VacuumKVStats, error) {
 }
 
 func (db *FlexDB) vacuumKVLocked() (*VacuumKVStats, error) {
+	if db.snap != nil {
+		return nil, ErrSnapshotActive
+	}
+	if err := db.prepareSnapshotMutation(); err != nil {
+		return nil, err
+	}
 	stats := &VacuumKVStats{}
 
 	// Flush memtable so all live data is in FlexSpace.
@@ -3013,8 +3113,12 @@ func (db *FlexDB) CheckIntegrity() []IntegrityError {
 	}
 
 	// Flush memtable so FlexSpace has all live data.
-	if err := db.writeLockHeldSync(); err != nil {
-		addErr("sync_before_integrity", fmt.Sprintf("flush before integrity check failed: %v", err), true)
+	syncErr := db.snapshotFault
+	if db.snap == nil && syncErr == nil {
+		syncErr = db.writeLockHeldSync()
+	}
+	if syncErr != nil {
+		addErr("sync_before_integrity", fmt.Sprintf("flush before integrity check failed: %v", syncErr), true)
 		return errs
 	}
 
@@ -3146,8 +3250,17 @@ func (db *FlexDB) CheckIntegrity() []IntegrityError {
 				sumLoff, tree.MaxLoff), false)
 	}
 
+	// A reset hides the original anchors from queries. They still describe
+	// the frozen checkpoint and must be checked for structural integrity.
+	anchors := db.tree
+	if db.snap != nil {
+		if e := db.checkSnapshotOverlay(); e != nil {
+			addErr("snapshot_overlay", e.Error(), true)
+		}
+		anchors = db.snap.baseTree
+	}
 	// ---- Check 5: Sparse index anchor intervals ----
-	if db.tree == nil || db.tree.leafHead == nil {
+	if anchors == nil || anchors.leafHead == nil {
 		return errs
 	}
 
@@ -3179,7 +3292,7 @@ func (db *FlexDB) CheckIntegrity() []IntegrityError {
 		vlogChecked++
 	}
 
-	for snode := db.tree.leafHead; snode != nil; snode = snode.next {
+	for snode := anchors.leafHead; snode != nil; snode = snode.next {
 		var nh memSparseIndexTreeHandler
 		nh.node = snode
 		memSparseIndexTreeHandlerInfoUpdate(&nh)
@@ -3366,7 +3479,7 @@ func (db *FlexDB) autoVacuumShouldRunLocked() bool {
 // The X suffix indicates the topMutRW write lock is held and the caller
 // has eXclusive access to the db.
 func (db *FlexDB) maybeStartAutoVacuumXLocked() bool {
-	if !db.autoVacuumShouldRunLocked() {
+	if db.snap != nil || db.restoreID != "" || db.snapshotFault != nil || !db.autoVacuumShouldRunLocked() {
 		return false
 	}
 	go db.autoVacuumWorkerLocked()
@@ -3382,6 +3495,15 @@ func (db *FlexDB) writeLockHeldSyncCheckpoint() error {
 }
 
 func (db *FlexDB) writeLockHeldSyncR(forceTreeCheckpoint bool) error {
+	if db.snapshotFault != nil {
+		return db.snapshotFault
+	}
+	if db.snap != nil {
+		return db.forceSnapshot()
+	}
+	if db.restoreID != "" {
+		return nil
+	}
 	const x = true
 	mtWasEmpty := db.mt.empty.Load()
 	cacheDirty := db.cache != nil && db.cache.hasDirtyPages()
@@ -3527,7 +3649,7 @@ func recoverIterIOErr(errp *error) {
 // Batch.SetBytes, and Batch.Delete only.
 func (db *FlexDB) Put(key string, value []byte, vtyp uint64) (hlc HLC, err error) {
 	db.requireReadsAllowed()
-	db.topMutRW.Lock()
+	db.lockSnapshotWriter()
 	autoVacuumHandoff := false
 	defer func() {
 		if err == nil {
@@ -3547,6 +3669,12 @@ func (db *FlexDB) writeLockHeldPutWithHook(beforeWrite func() error, key string,
 	}
 	if err := validateUserKey(key); err != nil {
 		return 0, err
+	}
+	if err := db.prepareSnapshotMutation(); err != nil {
+		return 0, err
+	}
+	if db.snap != nil {
+		return db.snapshotPut(key, value, vtyp, doDelete, beforeWrite)
 	}
 	atomic.AddInt64(&db.LogicalBytesWritten, int64(len(key)+len(value)))
 
@@ -3606,6 +3734,11 @@ func (db *FlexDB) writeLockHeldPutWithHook(beforeWrite func() error, key string,
 			// Inline flush when memtable is full.
 			if err := db.mt.logFlush(); err != nil {
 				return 0, fmt.Errorf("flexdb: Put inline flush memwal: %w", err)
+			}
+			if db.ff.omitRedoLog {
+				if err := db.mt.markInlineReplay(); err != nil {
+					return 0, err
+				}
 			}
 			if err := db.flushMemtable(x); err != nil {
 				return 0, fmt.Errorf("flexdb: Put inline flush memtable: %w", err)
@@ -3819,6 +3952,9 @@ func (db *FlexDB) Find(smod SearchModifier, key string) (kvc *KVcloser, exact bo
 	const x = false
 	defer db.topMutRW.RUnlock()
 	defer recoverIterIOErr(&err)
+	if db.snapshotFault != nil {
+		return nil, false, db.snapshotFault
+	}
 
 	it := &Iter{db: db}
 	lazyLarge := (smod&LAZY_LARGE != 0)
@@ -3961,20 +4097,18 @@ func (s *KVcloser) Fetch() error {
 		return nil // inline value already present
 	}
 	var val []byte
-	var vtyp uint64
+
 	var err error
 	if s.lockHeld {
-		val, vtyp, _, err = s.db.lockHeldFetchLarge(&s.KV, s.x)
+		val, _, _, err = s.db.lockHeldFetchLarge(&s.KV, s.x)
 	} else {
-		val, vtyp, _, err = s.db.FetchLarge(&s.KV)
+		val, _, _, err = s.db.FetchLarge(&s.KV)
 	}
 	if err != nil {
 		return err
 	}
 	s.Value = val
-	if s.Vtyp != vtyp {
-		s.Vtyp = vtyp
-	}
+	// Vtyp was captured together with the pointer, including for lazy reads.
 	return nil
 }
 
@@ -4042,6 +4176,9 @@ func (db *FlexDB) Get(key string) (value []byte, found bool, vtyp uint64, hlc HL
 	const x = false
 	defer db.topMutRW.RUnlock()
 	defer recoverIterIOErr(&err)
+	if db.snapshotFault != nil {
+		return nil, false, 0, 0, db.snapshotFault
+	}
 
 	// Check memtable
 	if !db.mt.empty.Load() {
@@ -4100,7 +4237,7 @@ func (db *FlexDB) someLockHeldGet(key string, x bool) (val []byte, found bool, v
 // Delete removes key from the store. Delete requires AllowReads.
 func (db *FlexDB) Delete(key string) error {
 	db.requireReadsAllowed()
-	db.topMutRW.Lock()
+	db.lockSnapshotWriter()
 	_, err := db.writeLockHeldPutWithHook(nil, key, nil, 0, true)
 	autoVacuumHandoff := false
 	if err == nil {
@@ -4143,7 +4280,7 @@ func (db *FlexDB) Delete(key string) error {
 // DeleteRange requires AllowReads.
 func (db *FlexDB) DeleteRange(includeLarge bool, begKey, endKey string, begInclusive, endInclusive bool) (n int64, allGone bool, err error) {
 	db.requireReadsAllowed()
-	db.topMutRW.Lock()
+	db.lockSnapshotWriter()
 	autoVacuumHandoff := false
 	defer func() {
 		if err == nil {
@@ -4170,6 +4307,12 @@ func (db *FlexDB) writeLockHeldDeleteRangeWithHook(beforeWrite func() error, inc
 	// Equal concrete keys with either side exclusive means empty range.
 	if begKey != "" && begKey == endKey && (!begInclusive || !endInclusive) {
 		return 0, false, nil
+	}
+	if err := db.prepareSnapshotMutation(); err != nil {
+		return 0, false, err
+	}
+	if db.snap != nil {
+		return db.snapshotDeleteRange(beforeWrite, includeLarge, begKey, endKey, begInclusive, endInclusive)
 	}
 	const x = true
 
@@ -4237,7 +4380,7 @@ func (db *FlexDB) writeLockHeldDeleteRangeWithHook(beforeWrite func() error, inc
 // Clear requires AllowReads.
 func (db *FlexDB) Clear(includeLarge bool) (allGone bool, err error) {
 	db.requireReadsAllowed()
-	db.topMutRW.Lock()
+	db.lockSnapshotWriter()
 	autoVacuumHandoff := false
 	defer func() {
 		if err == nil {
@@ -4258,6 +4401,16 @@ func (db *FlexDB) writeLockHeldClear(includeLarge bool) (allGone bool, err error
 }
 
 func (db *FlexDB) writeLockHeldClearWithHook(beforeWrite func() error, includeLarge bool) (allGone bool, err error) {
+	if err := db.prepareSnapshotMutation(); err != nil {
+		return false, err
+	}
+	if db.snap != nil {
+		if includeLarge {
+			return true, db.snapshotClearAll()
+		}
+		_, _, err := db.snapshotDeleteRange(beforeWrite, false, "", "", true, true)
+		return false, err
+	}
 	if includeLarge {
 		// Keep Clear(true) fast even inside WriteTx. This rewrites database
 		// files immediately, so WriteTx.Rollback cannot restore the cleared
@@ -4819,7 +4972,7 @@ func deleteRangeDedup(kvs []KV) []KV {
 // Merge requires AllowReads.
 func (db *FlexDB) Merge(key string, fn func(oldVal []byte, exists bool, oldVtyp uint64) (newVal []byte, write bool, doDelete bool, newVtyp uint64)) (err error) {
 	db.requireReadsAllowed()
-	db.topMutRW.Lock()
+	db.lockSnapshotWriter()
 	autoVacuumHandoff := false
 	defer func() {
 		if err == nil {
@@ -4839,6 +4992,9 @@ func (db *FlexDB) writeLockHeldMerge(key string, fn func(oldVal []byte, exists b
 }
 
 func (db *FlexDB) writeLockHeldMergeWithHook(beforeWrite func() error, key string, fn func(oldVal []byte, exists bool, oldVtyp uint64) (newVal []byte, write bool, doDelete bool, newVtyp uint64)) error {
+	if db.snapshotFault != nil {
+		return db.snapshotFault
+	}
 	if err := validateUserKey(key); err != nil {
 		return err
 	}
@@ -5424,7 +5580,7 @@ func (db *FlexDB) recovery() error {
 		if err != nil {
 			return fmt.Errorf("flexdb: recovery read memwal tree version: %w", err)
 		}
-		if v > 0 && v <= treeVer {
+		if v > 0 && v < treeVer {
 			skipWal = true
 		}
 	}
@@ -5732,6 +5888,15 @@ func (db *FlexDB) doFlush() (err error) {
 		}
 	}()
 
+	if db.closed || db.snapshotFault != nil || db.restoreID != "" {
+		return nil
+	}
+	if db.snap != nil {
+		// Retry ordinary storage failures on the next barrier. forceSnapshot
+		// fences ambiguous publications and explicit barriers report the error.
+		_ = db.forceSnapshot()
+		return nil
+	}
 	if db.mt.empty.Load() {
 		return nil
 	}
@@ -6397,7 +6562,7 @@ func syncDir(fs vfs.FS, path string) error {
 			return err
 		}
 		parent := filepath.Dir(path)
-		if parent == path || parent == "/" {
+		if parent == path {
 			break
 		}
 		if parent == "." {

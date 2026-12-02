@@ -570,27 +570,49 @@ func (db *FlexDB) mergeFromCursorLocked(src mergeCursor, sourceMaxHLC HLC, opts 
 		stats.OldLiveSmallRemoved += oldSmall
 		stats.OldLiveKeysRemoved += oldBig + oldSmall
 
-		var newKVs []KV
+		// A sparse destination interval can receive arbitrarily many source
+		// keys. Consume the sorted source in place, one candidate at a time.
+		emitOld := func(kv KV) error { stats.DestinationWinners++; return out.emitKV(kv) }
 		for hasNext && (span.nextKey == "" || next.Key < span.nextKey) {
 			kv, _, err := src.next()
 			if err != nil {
 				return stats, err
 			}
-			stats.SourceKeys++
-			if kv.isTombstone() {
-				stats.SourceTombstones++
+			for len(oldKVs) > 0 && oldKVs[0].Key < kv.Key {
+				if err = emitOld(oldKVs[0]); err != nil {
+					return stats, err
+				}
+				oldKVs = oldKVs[1:]
 			}
-			if kv.Hlc > stats.MaxMergedSourceHLC {
-				stats.MaxMergedSourceHLC = kv.Hlc
+			wins := true
+			if len(oldKVs) > 0 && oldKVs[0].Key == kv.Key {
+				wins = mergeSourceWinsConflict(oldKVs[0], kv, opts)
+				if !wins {
+					stats.SourceKeys++
+					if kv.isTombstone() {
+						stats.SourceTombstones++
+					}
+					stats.MaxMergedSourceHLC = max(stats.MaxMergedSourceHLC, kv.Hlc)
+					if err = emitOld(oldKVs[0]); err != nil {
+						return stats, err
+					}
+				}
+				oldKVs = oldKVs[1:]
 			}
-			newKVs = append(newKVs, kv)
+			if wins {
+				if err = emitSource(kv); err != nil {
+					return stats, err
+				}
+			}
 			next, hasNext, err = src.peek()
 			if err != nil {
 				return stats, err
 			}
 		}
-		if err := db.mergeKVSlicesIntoOutput(oldKVs, newKVs, opts, prepareSourceWinner, out, stats); err != nil {
-			return stats, err
+		for _, old := range oldKVs {
+			if err := emitOld(old); err != nil {
+				return stats, err
+			}
 		}
 	}
 
@@ -632,71 +654,6 @@ func mergeSourceWinsConflict(oldKV, newKV KV, opts MergeOptions) bool {
 	return !opts.TiesToDestination
 }
 
-func (db *FlexDB) mergeKVSlicesIntoOutput(oldKVs, newKVs []KV, opts MergeOptions, prepareSourceWinner func(KV) (KV, error), out *mergeOutputBuilder, stats *MergeStats) error {
-	i, j := 0, 0
-	for i < len(oldKVs) || j < len(newKVs) {
-		if i >= len(oldKVs) {
-			prepared, err := prepareSourceWinner(newKVs[j])
-			if err != nil {
-				return err
-			}
-			stats.SourceWinners++
-			if err := out.emitKV(prepared); err != nil {
-				return err
-			}
-			j++
-			continue
-		}
-		if j >= len(newKVs) {
-			stats.DestinationWinners++
-			if err := out.emitKV(oldKVs[i]); err != nil {
-				return err
-			}
-			i++
-			continue
-		}
-		oldKV := oldKVs[i]
-		newKV := newKVs[j]
-		switch {
-		case oldKV.Key < newKV.Key:
-			stats.DestinationWinners++
-			if err := out.emitKV(oldKV); err != nil {
-				return err
-			}
-			i++
-		case oldKV.Key > newKV.Key:
-			prepared, err := prepareSourceWinner(newKV)
-			if err != nil {
-				return err
-			}
-			stats.SourceWinners++
-			if err := out.emitKV(prepared); err != nil {
-				return err
-			}
-			j++
-		default:
-			if mergeSourceWinsConflict(oldKV, newKV, opts) {
-				prepared, err := prepareSourceWinner(newKV)
-				if err != nil {
-					return err
-				}
-				stats.SourceWinners++
-				if err := out.emitKV(prepared); err != nil {
-					return err
-				}
-			} else {
-				stats.DestinationWinners++
-				if err := out.emitKV(oldKV); err != nil {
-					return err
-				}
-			}
-			i++
-			j++
-		}
-	}
-	return nil
-}
-
 func (db *FlexDB) mergeReloadBulkXLocked() error {
 	if db.mt.bulk.count == 0 {
 		return nil
@@ -717,6 +674,9 @@ func (db *FlexDB) MergeFrom(src *FlexDB) (*MergeStats, error) {
 	return db.MergeFromWithOptions(src, MergeOptions{})
 }
 
+// All merges acquire the two handles in open order, including opposing merges.
+var nextMergeOrder atomic.Uint64
+
 // MergeFromWithOptions is MergeFrom with explicit conflict-resolution options.
 func (db *FlexDB) MergeFromWithOptions(src *FlexDB, opts MergeOptions) (*MergeStats, error) {
 	db.requireReadsAllowed()
@@ -725,24 +685,49 @@ func (db *FlexDB) MergeFromWithOptions(src *FlexDB, opts MergeOptions) (*MergeSt
 		return nil, fmt.Errorf("flexdb: cannot MergeFrom self")
 	}
 
-	src.topMutRW.Lock()
-	defer src.topMutRW.Unlock()
-	if !src.mt.empty.Load() {
+	first, second := db, src
+	if first.mergeOrder > second.mergeOrder {
+		first, second = second, first
+	}
+	for {
+		first.topMutRW.Lock()
+		second.topMutRW.Lock()
+		s := db.snap
+		if s == nil || s.resume == nil || !s.admissionFull() {
+			break
+		}
+		resume := s.resume
+		second.topMutRW.Unlock()
+		first.topMutRW.Unlock()
+		<-resume
+	}
+	defer first.topMutRW.Unlock()
+	defer second.topMutRW.Unlock()
+	const x = true
+	if err := db.prepareSnapshotMutation(); err != nil {
+		return nil, err
+	}
+	if src.snapshotFault != nil {
+		return nil, src.snapshotFault
+	}
+	if src.snap == nil && !src.mt.empty.Load() {
 		if err := src.writeLockHeldSync(); err != nil {
-			return nil, fmt.Errorf("flexdb: sync source before merge: %w", err)
+			return nil, err
 		}
 	}
-
-	db.topMutRW.Lock()
-	const x = true
-	defer db.topMutRW.Unlock()
+	var cursor mergeCursor = newDBRawMergeCursor(src)
+	if src.snap != nil {
+		cursor = &snapshotMergeCursor{s: src.snap, base: cursor}
+	}
+	if db.snap != nil {
+		return db.snapshotMerge(src, cursor, opts)
+	}
 	if !db.mt.empty.Load() {
 		if err := db.writeLockHeldSync(); err != nil {
 			return nil, fmt.Errorf("flexdb: sync destination before merge: %w", err)
 		}
 	}
 
-	cursor := newDBRawMergeCursor(src)
 	stats, err := db.mergeFromCursorLocked(cursor, HLC(src.ff.tree.MaxHLC), opts, func(kv KV) (KV, error) {
 		if !kv.HasVPtr() {
 			return kv, nil

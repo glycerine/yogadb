@@ -804,7 +804,7 @@ func TestRecovery_PostAllowReadsBatchCommitUsesRecoverableCompactMEMWAL(t *testi
 
 func TestRecovery_BackgroundFlushPersistsDirtyCacheBeforeWALReset(t *testing.T) {
 	dir := "test_recovery_background_flush_dirty_cache"
-	fs := vfs.NewMem()
+	fs := vfs.NewCrashableMem()
 	panicOn(fs.MkdirAll(dir, 0755))
 
 	db, err := OpenFlexDB(dir, &Config{
@@ -830,10 +830,12 @@ func TestRecovery_BackgroundFlushPersistsDirtyCacheBeforeWALReset(t *testing.T) 
 
 	// Mirror the flush worker deterministically. This must be equivalent to a
 	// durable flush before it clears the memtable and resets FLEXDB.MEMWAL.
-	db.doFlush()
+	if err := db.doFlush(); err != nil {
+		t.Fatal(err)
+	}
 
 	db2, err := OpenFlexDB(dir, &Config{
-		FS:                     fs,
+		FS:                     fs.CrashClone(vfs.CrashCloneCfg{UnsyncedDataPercent: 0}),
 		DisableBackgroundFlush: true,
 	})
 	if err != nil {

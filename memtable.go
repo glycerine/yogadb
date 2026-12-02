@@ -14,7 +14,8 @@ import (
 // ====================== memtable ======================
 
 type memtable struct {
-	kind MemtableKind
+	snapshot *activeSnapshot
+	kind     MemtableKind
 
 	// backing in-memory ordered write buffer.
 	wh *wormhole
@@ -189,6 +190,10 @@ func (m *memtable) materializeBulk() {
 }
 
 func (m *memtable) get(key string, x bool) (KV, bool) {
+	if m.snapshot != nil {
+		kv, ok := m.snapshot.mustSeek(key, false, false)
+		return kv, ok && kv.Key == key
+	}
 	if kv, ok := m.bulk.get(key); ok {
 		return kv, true
 	}
@@ -204,6 +209,10 @@ func (m *memtable) get(key string, x bool) (KV, bool) {
 }
 
 func (m *memtable) ascend(start string, x bool, fn func(KV) bool) {
+	if m.snapshot != nil {
+		m.snapshot.walk(start, false, fn)
+		return
+	}
 	switch m.kind {
 	case MemtableWormhole:
 		m.wh.Ascend(start, x, fn)
@@ -215,6 +224,10 @@ func (m *memtable) ascend(start string, x bool, fn func(KV) bool) {
 }
 
 func (m *memtable) scan(x bool, fn func(KV) bool) {
+	if m.snapshot != nil {
+		m.snapshot.walk("", false, fn)
+		return
+	}
 	switch m.kind {
 	case MemtableWormhole:
 		m.wh.Ascend("", x, fn)
@@ -226,6 +239,10 @@ func (m *memtable) scan(x bool, fn func(KV) bool) {
 }
 
 func (m *memtable) reverse(x bool, fn func(KV) bool) {
+	if m.snapshot != nil {
+		m.snapshot.walk("", true, fn)
+		return
+	}
 	switch m.kind {
 	case MemtableWormhole:
 		m.wh.Descend("", x, fn)
@@ -237,6 +254,9 @@ func (m *memtable) reverse(x bool, fn func(KV) bool) {
 }
 
 func (m *memtable) seekGE(target string, strict bool, x bool) (KV, bool) {
+	if m.snapshot != nil {
+		return m.snapshot.mustSeek(target, strict, false)
+	}
 	switch m.kind {
 	case MemtableWormhole:
 		return m.wh.SeekGE(target, strict, x)
@@ -249,6 +269,9 @@ func (m *memtable) seekGE(target string, strict bool, x bool) (KV, bool) {
 }
 
 func (m *memtable) seekLE(target string, strict bool, x bool) (KV, bool) {
+	if m.snapshot != nil {
+		return m.snapshot.mustSeek(target, strict, true)
+	}
 	switch m.kind {
 	case MemtableWormhole:
 		return m.wh.SeekLE(target, strict, x)
@@ -492,4 +515,20 @@ func (m *memtable) memWalSize() (int64, error) {
 		return 0, fmt.Errorf("memtable WAL stat: %w", err)
 	}
 	return fi.Size(), nil
+}
+
+// An inline flush advances a no-redo CoW checkpoint while later writes
+// may still append to the same WAL. Keep the whole segment
+// replayable until the next complete checkpoint replaces its header.
+func (m *memtable) markInlineReplay() error {
+	var header [memWalHeaderSize]byte
+	if err := readAtFull(m.memWalFD, header[:], 0, "inline MEMWAL header"); err != nil {
+		return err
+	}
+	clear(header[8:16])
+	binary.LittleEndian.PutUint32(header[16:], crc32.Checksum(header[:16], crc32cTable))
+	if err := writeAtFull(m.memWalFD, header[:], 0, "inline MEMWAL replay boundary"); err != nil {
+		return err
+	}
+	return m.memWalFD.SyncData()
 }

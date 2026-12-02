@@ -10,6 +10,7 @@ package yogadb
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	//"os"
@@ -170,7 +171,7 @@ func (bm *blockManager) findEmptyBlock(fromBlkid uint64, isGC bool) uint64 {
 			return i
 		}
 	}
-	panic("flexspace: cannot find any empty block to write")
+	panic(errors.New("flexspace: cannot find any empty block to write"))
 }
 
 // blockFit returns true if size bytes fit in the current block without crossing
@@ -544,6 +545,10 @@ func (ff *FlexSpace) logRedo() {
 // The directory will contain: FLEXSPACE.KV.SLOT_BLOCKS, FLEXTREE.COMMIT, FLEXTREE.PAGES, FLEXSPACE.REDO.LOG.
 // When omitRedoLog is true, redo log writes are skipped and SyncCoW is called on every Sync.
 func OpenFlexSpaceCoW(path string, omitRedoLog bool, fs vfs.FS) (*FlexSpace, error) {
+	return openFlexSpaceMode(path, omitRedoLog, fs, false)
+}
+
+func openFlexSpaceMode(path string, omitRedoLog bool, fs vfs.FS, passive bool) (*FlexSpace, error) {
 	//vv("OpenFlexSpaceCoW with fs = '%#v'", fs)
 
 	if path == "" {
@@ -561,7 +566,9 @@ func OpenFlexSpaceCoW(path string, omitRedoLog bool, fs vfs.FS) (*FlexSpace, err
 	}
 
 	// Clean up stale vacuum file from a previous interrupted VacuumKV.
-	fs.Remove(filepath.Join(path, "FLEXSPACE.KV.SLOT_BLOCKS.vacuum"))
+	if !passive {
+		fs.Remove(filepath.Join(path, "FLEXSPACE.KV.SLOT_BLOCKS.vacuum"))
+	}
 
 	// Open the data file
 	dataPath := filepath.Join(path, "FLEXSPACE.KV.SLOT_BLOCKS")
@@ -571,7 +578,11 @@ func OpenFlexSpaceCoW(path string, omitRedoLog bool, fs vfs.FS) (*FlexSpace, err
 	if err != nil {
 		return nil, fmt.Errorf("flexspace: open FLEXSPACE.KV.SLOT_BLOCKS: %w", err)
 	}
-	if err := fd.Sync(); err == nil {
+	if !passive {
+		if err := fd.Sync(); err != nil {
+			fd.Close()
+			return nil, err
+		}
 		atomic.AddInt64(&ff.KV128Fsyncs, 1)
 	}
 	ff.fdKV128blocks = fd
@@ -594,19 +605,21 @@ func OpenFlexSpaceCoW(path string, omitRedoLog bool, fs vfs.FS) (*FlexSpace, err
 
 	if err != nil {
 		fd.Close()
-		tree.CloseCoW()
+		tree.nodeFD.Close()
+		tree.metaFD.Close()
 		return nil, fmt.Errorf("flexspace: open FLEXSPACE.REDO.LOG: %w", err)
 	}
 	ff.redoLogFD = redoLogFD
 
 	// Crash recovery: replay log if version matches the checkpoint.
 	// When omitRedoLog=true there are no log entries to replay.
-	if !omitRedoLog {
+	if !omitRedoLog && !passive {
 		logStat, err := redoLogFD.Stat()
 		if err != nil {
 			fd.Close()
 			redoLogFD.Close()
-			tree.CloseCoW()
+			tree.nodeFD.Close()
+			tree.metaFD.Close()
 			return nil, fmt.Errorf("flexspace: stat FLEXSPACE.REDO.LOG: %w", err)
 		}
 		if logStat.Size() > flexLogVersionSize {
@@ -622,9 +635,11 @@ func OpenFlexSpaceCoW(path string, omitRedoLog bool, fs vfs.FS) (*FlexSpace, err
 	}
 
 	// Truncate log and write fresh version header
-	ff.logTruncate()
-	ff.writeLogVersion()
-	ff.redoLogSync()
+	if !passive {
+		ff.logTruncate()
+		ff.writeLogVersion()
+		ff.redoLogSync()
+	}
 
 	// Allocate in-memory log buffer
 	ff.logBuf = make([]byte, FLEXSPACE_LOG_MEM_CAP*8)
@@ -633,7 +648,15 @@ func OpenFlexSpaceCoW(path string, omitRedoLog bool, fs vfs.FS) (*FlexSpace, err
 
 	// Initialize block manager
 	ff.bm = bmCreate(ff)
-	bmInit(ff.bm, ff.tree, ff.fdKV128blocks)
+	if passive {
+		func() { defer snapshotIOError(&err); bmInit(ff.bm, ff.tree, ff.fdKV128blocks) }()
+		if err != nil {
+			ff.closeWithoutCheckpoint()
+			return nil, err
+		}
+	} else {
+		bmInit(ff.bm, ff.tree, ff.fdKV128blocks)
+	}
 
 	// Initialize GC context
 	ff.gc.loff = 0
@@ -699,10 +722,11 @@ func (ff *FlexSpace) truncateTrailingBlocks() {
 		fmt.Printf("DEBUG truncateTrailingBlocks: highBlock=%d newSize=%d fileSize=%d blkid=%d blkoff=%d truncate=%v\n",
 			highBlock, newSize, fi.Size(), ff.bm.blkid, ff.bm.blkoff, fi.Size() > newSize)
 	}
-	if err != nil || fi.Size() <= newSize {
+	panicOn(err)
+	if fi.Size() <= newSize {
 		return // nothing to truncate
 	}
-	ff.fdKV128blocks.Truncate(newSize)
+	panicOn(ff.fdKV128blocks.Truncate(newSize))
 	vv("did ff.fdKV128blocks.Truncate(newSize = %v)", newSize)
 
 	// If the current write block is beyond the truncated file,
@@ -1558,3 +1582,8 @@ after adding tests, additional fixes were applied:
   8. TestFlexspace_BlkUsageInvariant_RandomOps - 500 random insert/collapse/overwrite/sync ops with periodic invariant checks + reopen verification
 
 */
+
+// Close the files of an incomplete open without advancing recovery state.
+func (ff *FlexSpace) closeWithoutCheckpoint() error {
+	return errors.Join(ff.fdKV128blocks.Close(), ff.redoLogFD.Close(), ff.tree.nodeFD.Close(), ff.tree.metaFD.Close())
+}

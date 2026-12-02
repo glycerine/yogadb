@@ -233,14 +233,15 @@ func txFindIt(tx *txBase, smod SearchModifier, key string, x bool) (kvc *KVclose
 // discards them from the memtable and MEMWAL.
 type WriteTx struct {
 	txBase
-	walTxnBegun     bool
-	done            bool
-	managedByUpdate bool
-	beginLiveKeys   int64
-	beginBigKeys    int64
-	beginSmallKeys  int64
-	beginAutoDel    int64
-	beginAutoVLOG   int64
+	snapshotBaseline snapshotRoot
+	walTxnBegun      bool
+	done             bool
+	managedByUpdate  bool
+	beginLiveKeys    int64
+	beginBigKeys     int64
+	beginSmallKeys   int64
+	beginAutoDel     int64
+	beginAutoVLOG    int64
 }
 
 var _ WritableDB = (*WriteTx)(nil)
@@ -258,6 +259,10 @@ func (tx *WriteTx) ensureWalTxn() error {
 	if err := tx.checkOpen(); err != nil {
 		return err
 	}
+	if tx.db.snap != nil {
+		tx.walTxnBegun = true
+		return nil
+	}
 	if !tx.walTxnBegun {
 		if err := tx.db.mt.logAppendWalRecordType(MEMWAL_BEGIN_TXN); err != nil {
 			return err
@@ -270,6 +275,15 @@ func (tx *WriteTx) ensureWalTxn() error {
 func (tx *WriteTx) commitWalTxn() error {
 	if err := tx.checkOpen(); err != nil {
 		return err
+	}
+	if tx.db.snap != nil {
+		if tx.walTxnBegun {
+			if err := tx.db.commitSnapshotGroup(false); err != nil {
+				return err
+			}
+			tx.walTxnBegun = false
+		}
+		return nil
 	}
 	if tx.walTxnBegun {
 		if err := tx.db.mt.logAppendWalRecordType(MEMWAL_COMMIT_TXN); err != nil {
@@ -302,6 +316,17 @@ func (tx *WriteTx) Rollback() error {
 func (tx *WriteTx) rollbackOpen() error {
 	const x = true
 	db := tx.db
+	if db.snap != nil {
+		db.restoreSnapshotRoot(tx.snapshotBaseline)
+		atomic.StoreInt64(&db.autoVacuumDeletedBytes, tx.beginAutoDel)
+		atomic.StoreInt64(&db.autoVacuumVLOGDeletedBytes, tx.beginAutoVLOG)
+		tx.walTxnBegun = false
+		db.flushSeq++
+		return nil
+	}
+	if db.restoreID != "" {
+		return nil
+	}
 	db.mt.clearData(x)
 	db.liveKeys = tx.beginLiveKeys
 	db.liveBigKeys = tx.beginBigKeys
@@ -319,6 +344,9 @@ func (tx *WriteTx) rollbackOpen() error {
 }
 
 func (tx *WriteTx) resetRollbackBaseline() {
+	if tx.db.snap != nil {
+		tx.snapshotBaseline = tx.db.snapshotSavepoint()
+	}
 	tx.beginLiveKeys = tx.db.liveKeys
 	tx.beginBigKeys = tx.db.liveBigKeys
 	tx.beginSmallKeys = tx.db.liveSmallKeys
@@ -398,6 +426,9 @@ func (tx *WriteTx) Commit() (err error) {
 		return errors.Join(err, tx.rollbackOpen())
 	}
 	if err := tx.db.writeLockHeldSync(); err != nil {
+		if tx.db.snap != nil && tx.db.snapshotFault == nil {
+			return errors.Join(err, tx.rollbackOpen())
+		}
 		return err
 	}
 	return nil
@@ -825,7 +856,7 @@ func (roTx *ReadOnlyTx) DescendRange(lessOrEqual, greaterThan string, callback f
 // methods on the WriteTx instead (to avoid deadlock).
 func (db *FlexDB) Update(fn func(rw *WriteTx) error) (err error) {
 	db.requireReadsAllowed()
-	db.topMutRW.Lock()
+	db.lockSnapshotWriter()
 	tx, err := db.beginWriteTxLocked(true)
 	if err != nil {
 		db.topMutRW.Unlock()
@@ -871,7 +902,7 @@ func (db *FlexDB) beginWriteTxLocked(managedByUpdate bool) (*WriteTx, error) {
 	if err := db.writeLockHeldSync(); err != nil {
 		return nil, fmt.Errorf("flexdb: begin write transaction sync: %w", err)
 	}
-	return &WriteTx{
+	tx := &WriteTx{
 		txBase:          txBase{db: db},
 		managedByUpdate: managedByUpdate,
 		beginLiveKeys:   db.liveKeys,
@@ -879,7 +910,11 @@ func (db *FlexDB) beginWriteTxLocked(managedByUpdate bool) (*WriteTx, error) {
 		beginSmallKeys:  db.liveSmallKeys,
 		beginAutoDel:    atomic.LoadInt64(&db.autoVacuumDeletedBytes),
 		beginAutoVLOG:   atomic.LoadInt64(&db.autoVacuumVLOGDeletedBytes),
-	}, nil
+	}
+	if db.snap != nil {
+		tx.snapshotBaseline = db.snapshotSavepoint()
+	}
+	return tx, nil
 }
 
 // View runs fn inside a read-only transaction. The read lock
@@ -899,12 +934,15 @@ func (db *FlexDB) View(fn func(ro *ReadOnlyTx) error) (err error) {
 		db.topMutRW.RUnlock()
 	}()
 	defer recoverIterIOErr(&err)
+	if db.snapshotFault != nil {
+		return db.snapshotFault
+	}
 	return fn(tx)
 }
 
 func (db *FlexDB) BeginUpdate() (*WriteTx, error) {
 	db.requireReadsAllowed()
-	db.topMutRW.Lock()
+	db.lockSnapshotWriter()
 	tx, err := db.beginWriteTxLocked(false)
 	if err != nil {
 		db.topMutRW.Unlock()
@@ -916,6 +954,10 @@ func (db *FlexDB) BeginUpdate() (*WriteTx, error) {
 func (db *FlexDB) BeginView() *ReadOnlyTx {
 	db.requireReadsAllowed()
 	db.topMutRW.RLock()
+	if err := db.snapshotFault; err != nil {
+		db.topMutRW.RUnlock()
+		panic(err)
+	}
 	return &ReadOnlyTx{txBase{db: db}}
 }
 func (rtx *ReadOnlyTx) Close() {

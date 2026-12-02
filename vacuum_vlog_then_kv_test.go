@@ -104,6 +104,12 @@ func TestVacuumVLOGCrashBeforeRenameKeepsOldVLOGReadable(t *testing.T) {
 		t.Fatalf("VacuumVLOG err=%v, want crash hook error; stats=%v", err, stats)
 	}
 
+	// Simulate process exit without a clean checkpoint. OS file locks and
+	// descriptors would have been released by the exiting process.
+	if err := errors.Join(db.closeEngineFiles(), db.directoryLock.Close()); err != nil {
+		t.Fatal(err)
+	}
+	db.closed = true
 	db2 := openTestDBAt(fs, t, dir, cfg)
 	defer db2.Close()
 	mustGet(t, db2, "b-live", liveVal)

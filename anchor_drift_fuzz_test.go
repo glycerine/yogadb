@@ -5,6 +5,8 @@ package yogadb
 import (
 	"encoding/binary"
 	"fmt"
+	"maps"
+	"slices"
 	//"os"
 	"runtime/debug"
 	//"syscall"
@@ -127,7 +129,7 @@ func FuzzAnchorTreeDrift(f *testing.F) {
 
 		// Track what keys we've inserted and their expected values,
 		// so we can verify correctness after reopen.
-		kv := newOmap[string, string]() // key -> value
+		kv := make(map[string]string) // at most 64 keys
 		synced := false
 
 		// Wrap in func+recover so panicOn() calls don't kill the fuzz worker subprocess.
@@ -168,11 +170,11 @@ func FuzzAnchorTreeDrift(f *testing.F) {
 				if err != nil {
 					fatalf("Put(%q): %v", key, err)
 				}
-				kv.set(key, val)
+				kv[key] = val
 				synced = false
 
 			case 1: // Delete
-				kvLen := kv.Len()
+				kvLen := len(kv)
 				if i+2 > len(data) || kvLen == 0 {
 					continue
 				}
@@ -181,13 +183,13 @@ func FuzzAnchorTreeDrift(f *testing.F) {
 				keyIdx = keyIdx % 64
 				key := fmt.Sprintf("k%04d", keyIdx)
 
-				if _, exists := kv.get2(key); exists {
+				if _, exists := kv[key]; exists {
 
 					err := db.Delete(key)
 					if err != nil {
 						fatalf("Delete(%q): %v", key, err)
 					}
-					kv.delkey(key)
+					delete(kv, key)
 					synced = false
 				}
 
@@ -205,12 +207,12 @@ func FuzzAnchorTreeDrift(f *testing.F) {
 					if err != nil {
 						fatalf("Put(%q): %v", key, err)
 					}
-					kv.set(key, val)
+					kv[key] = val
 				}
 				synced = false
 
 			case 3: // Overwrite existing keys with different-sized values
-				kvLen := kv.Len()
+				kvLen := len(kv)
 
 				if i+2 > len(data) || kvLen == 0 {
 					continue
@@ -219,7 +221,7 @@ func FuzzAnchorTreeDrift(f *testing.F) {
 				count := int(data[i+1])%10 + 1
 				i += 2
 				j := 0
-				for key := range kv.all() {
+				for _, key := range slices.Sorted(maps.Keys(kv)) {
 					if j >= count {
 						break
 					}
@@ -228,13 +230,13 @@ func FuzzAnchorTreeDrift(f *testing.F) {
 					if err != nil {
 						fatalf("Put(%q): %v", key, err)
 					}
-					kv.set(key, val)
+					kv[key] = val
 					j++
 				}
 				synced = false
 
 			case 4: // Sync - triggers flushDirtyPages (the original bug site)
-				kvLen := kv.Len()
+				kvLen := len(kv)
 
 				if kvLen == 0 {
 					continue
@@ -248,7 +250,7 @@ func FuzzAnchorTreeDrift(f *testing.F) {
 				// panic("hey!!!!!!")
 
 			case 5: // VacuumKV - creates tight pages, rebuilds FlexTree
-				kvLen := kv.Len()
+				kvLen := len(kv)
 
 				if !synced || kvLen == 0 {
 					continue
@@ -259,7 +261,7 @@ func FuzzAnchorTreeDrift(f *testing.F) {
 				}
 
 			case 6: // Close + Reopen - tests recovery path
-				kvLen := kv.Len()
+				kvLen := len(kv)
 
 				if kvLen == 0 {
 					continue
@@ -274,7 +276,8 @@ func FuzzAnchorTreeDrift(f *testing.F) {
 					t.Fatal("reopen failed")
 				}
 				// Verify all synced keys survived recovery.
-				for key, wantVal := range kv.all() {
+				for _, key := range slices.Sorted(maps.Keys(kv)) {
+					wantVal := kv[key]
 					gotVal, ok, _, _, gerr := db.Get(key)
 					panicOn(gerr)
 					if !ok {
@@ -288,7 +291,7 @@ func FuzzAnchorTreeDrift(f *testing.F) {
 		}
 
 		// Final sync + integrity check.
-		kvLen := kv.Len()
+		kvLen := len(kv)
 
 		if kvLen > 0 {
 			db.Sync()

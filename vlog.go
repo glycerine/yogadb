@@ -143,17 +143,8 @@ func (vl *valueLog) appendLockedWithHash(value []byte, hlc HLC, b3 [32]byte) (VP
 
 	// Build entry: [hdrCRC][HLC][length][valCRC][blake3][value...]
 	buf := make([]byte, entrySize)
-	binary.BigEndian.PutUint64(buf[4:12], uint64(hlc))
-	binary.LittleEndian.PutUint64(buf[12:20], vlen)
+	encodeVLOGHeader(buf[:vlogEntryHeaderSize], value, hlc, b3)
 	copy(buf[vlogEntryHeaderSize:], value)
-	// valCRC covers the value bytes.
-	valCRC := crc32.Checksum(buf[vlogEntryHeaderSize:], crc32cTable)
-	binary.LittleEndian.PutUint32(buf[20:24], valCRC)
-	// blake3 checksum of value bytes.
-	copy(buf[24:56], b3[:])
-	// hdrCRC covers bytes 4..56 (HLC + length + valCRC + blake3).
-	hdrCRC := crc32.Checksum(buf[4:56], crc32cTable)
-	binary.LittleEndian.PutUint32(buf[0:4], hdrCRC)
 
 	offset := vl.tail
 	if err := writeAtFull(vl.fd, buf, offset, "vlog"); err != nil {
@@ -174,15 +165,17 @@ func appendVLOGEntryToBuffer(buf []byte, value []byte, hlc HLC, b3 [32]byte) []b
 	buf = buf[:start+entrySize]
 	entry := buf[start : start+entrySize]
 
-	binary.BigEndian.PutUint64(entry[4:12], uint64(hlc))
-	binary.LittleEndian.PutUint64(entry[12:20], uint64(len(value)))
-	valCRC := crc32.Checksum(value, crc32cTable)
-	binary.LittleEndian.PutUint32(entry[20:24], valCRC)
-	copy(entry[24:56], b3[:])
+	encodeVLOGHeader(entry[:vlogEntryHeaderSize], value, hlc, b3)
 	copy(entry[vlogEntryHeaderSize:], value)
-	hdrCRC := crc32.Checksum(entry[4:56], crc32cTable)
-	binary.LittleEndian.PutUint32(entry[0:4], hdrCRC)
 	return buf
+}
+
+func encodeVLOGHeader(dst, value []byte, hlc HLC, digest [32]byte) {
+	binary.BigEndian.PutUint64(dst[4:12], uint64(hlc))
+	binary.LittleEndian.PutUint64(dst[12:20], uint64(len(value)))
+	binary.LittleEndian.PutUint32(dst[20:24], crc32.Checksum(value, crc32cTable))
+	copy(dst[24:56], digest[:])
+	binary.LittleEndian.PutUint32(dst[:4], crc32.Checksum(dst[4:56], crc32cTable))
 }
 
 // appendAndSync writes a value to the VLOG, fsyncs, and returns a VPtr.
