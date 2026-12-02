@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"math/rand"
+	"slices"
 	"testing"
 )
 
@@ -11,7 +12,15 @@ import (
 // and overwrites of those same keys while the database is live in each mode.
 // MB/s counts value bytes. Each iteration is one Get or Put.
 func BenchmarkSnapshotThroughput(b *testing.B) {
-	const keyCount = 4096
+	benchmarkSnapshotThroughput(b, 4096)
+}
+
+// BenchmarkSnapshotThroughput1M runs the same workload on a million-key base.
+func BenchmarkSnapshotThroughput1M(b *testing.B) {
+	benchmarkSnapshotThroughput(b, 1_000_000)
+}
+
+func benchmarkSnapshotThroughput(b *testing.B, keyCount int) {
 	keys := make([]string, keyCount)
 	for i := range keys {
 		keys[i] = fmt.Sprintf("key-%08d", i)
@@ -29,14 +38,16 @@ func BenchmarkSnapshotThroughput(b *testing.B) {
 					b.Fatal(err)
 				}
 				defer db.Close()
-				batch := db.NewBatch()
-				for _, key := range keys {
-					if err := batch.Set(key, values[0], 0); err != nil {
+				for chunk := range slices.Chunk(keys, 8192) {
+					batch := db.NewBatch()
+					for _, key := range chunk {
+						if err := batch.Set(key, values[0], 0); err != nil {
+							b.Fatal(err)
+						}
+					}
+					if _, err := batch.Commit(false); err != nil {
 						b.Fatal(err)
 					}
-				}
-				if _, err := batch.Commit(false); err != nil {
-					b.Fatal(err)
 				}
 				db.AllowReads()
 				if mode == "Snapshot" {
