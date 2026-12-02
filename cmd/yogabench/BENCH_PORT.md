@@ -241,7 +241,7 @@ new: cd cmd/yogabench; go install; go build
 | `-dir` | `/tmp/yogabench` | Database directory (on disk) |
 | `-threads` | `NumCPU` | Goroutine count |
 | `-count` | `0` | Exact operation/fill count; disables fill-to-size preload behavior |
-| `-gb` | `500` | Fill-size target in GiB; fill phases keep writing until the database directory exceeds this size unless `-count` is set. Size-target fills report `objects_created` and `repeat_with="-count N"` for reproducible follow-up runs. |
+| `-gb` | `1` | On-disk fills target this size in GiB. In-memory fills scale the profile's 500 GiB operation count to the requested size. An explicit `-count` overrides either behavior. Size-target fills report `objects_created` and `repeat_with="-count N"` for reproducible follow-up runs. |
 | `-nodisk` | false | Run in-memory (no disk I/O) |
 | `-dist` | `zipf` | Distribution: `seq`, `zipf`, `czipf` |
 | `-duration` | `60s` | Duration for timed benchmark phases |

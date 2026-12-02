@@ -2,33 +2,30 @@ package main
 
 import "testing"
 
-func TestParseCommonFlagsDefaultGBPreservesDefaultCount(t *testing.T) {
-	cf, _ := parseCommonFlags(nil)
-	if cf.GB != defaultDatasetGB {
-		t.Fatalf("GB = %v, want %v", cf.GB, defaultDatasetGB)
-	}
-	if cf.FillTargetBytes != gbToBytes(defaultDatasetGB) {
-		t.Fatalf("FillTargetBytes = %d, want default GB target", cf.FillTargetBytes)
-	}
-	if cf.Count != datasets["udb"].FillOps {
-		t.Fatalf("Count = %d, want default FillOps %d", cf.Count, datasets["udb"].FillOps)
-	}
-	if cf.CountExplicit {
-		t.Fatal("CountExplicit = true, want false")
-	}
-}
-
 func TestParseCommonFlagsGBSetsFillTargetAndScalesFallbackCount(t *testing.T) {
-	cf, _ := parseCommonFlags([]string{"-dataset", "udb", "-gb", "1"})
-	if cf.FillTargetBytes != bytesPerGiB {
-		t.Fatalf("FillTargetBytes = %d, want %d", cf.FillTargetBytes, bytesPerGiB)
-	}
-	wantCount := int64(840_000)
-	if cf.Count != wantCount {
-		t.Fatalf("Count = %d, want fallback %d", cf.Count, wantCount)
-	}
-	if cf.CountExplicit {
-		t.Fatal("CountExplicit = true, want false")
+	for _, tc := range []struct {
+		name      string
+		args      []string
+		wantBytes int64
+		wantCount int64
+	}{
+		{"default UDB", nil, bytesPerGiB, 840_000},
+		{"explicit 1 GiB UDB", []string{"-dataset", "udb", "-gb", "1"}, bytesPerGiB, 840_000},
+		{"reference size UDB", []string{"-gb", "500"}, 500 * bytesPerGiB, 420_000_000},
+		{"half GiB ZippyDB", []string{"-dataset", "zippydb", "-gb", "0.5"}, bytesPerGiB / 2, 720_000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cf, _ := parseCommonFlags(tc.args)
+			if cf.FillTargetBytes != tc.wantBytes {
+				t.Fatalf("FillTargetBytes = %d, want %d", cf.FillTargetBytes, tc.wantBytes)
+			}
+			if cf.Count != tc.wantCount {
+				t.Fatalf("Count = %d, want fallback %d", cf.Count, tc.wantCount)
+			}
+			if cf.CountExplicit {
+				t.Fatal("CountExplicit = true, want false")
+			}
+		})
 	}
 }
 

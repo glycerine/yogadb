@@ -92,10 +92,13 @@ type DatasetProfile struct {
 	Name    string
 	KeyLen  int
 	ValLen  int
-	FillOps int64 // default fill count for defaultDatasetGB
+	FillOps int64 // operation count at profileSizeGiB
 }
 
-const defaultDatasetGB = 1.0
+const (
+	defaultDatasetGB = 1.0
+	profileSizeGiB   = 500.0
+)
 
 var datasets = map[string]DatasetProfile{
 	"udb":     {Name: "udb", KeyLen: 27, ValLen: 127, FillOps: 420_000_000},
@@ -167,7 +170,7 @@ func parseCommonFlags(args []string) (*CommonFlags, *flag.FlagSet) {
 	cf.Profile = p
 	cf.FillTargetBytes = gbToBytes(cf.GB)
 	if !cf.CountExplicit {
-		cf.Count = int64(math.Ceil(float64(p.FillOps) * cf.GB / defaultDatasetGB))
+		cf.Count = int64(math.Ceil(float64(p.FillOps) * cf.GB / profileSizeGiB))
 		if cf.Count < 1 {
 			cf.Count = 1
 		}
