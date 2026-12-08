@@ -2,6 +2,7 @@ package yogadb
 
 import (
 	"fmt"
+	"runtime"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -62,7 +63,7 @@ type intervalCacheEntry struct {
 	dirtyNode *memSparseIndexTreeNode // leaf node containing anchor (set when dirty=true)
 	access    int32                   // clock chance counter (atomic)
 	refcnt    int32                   // active users (atomic)
-	loading   bool                    // being loaded
+	loading   atomic.Bool             // being loaded; set before the entry is published
 	loadErr   error                   // error from loadInterval (nil on success)
 	prev      *intervalCacheEntry
 	next      *intervalCacheEntry
@@ -415,17 +416,12 @@ func (p *intervalCachePartition) getEntry(anchor *dbAnchor, anchorLoff uint64, d
 	fce := anchor.loadFce()
 	if fce != nil {
 		atomic.AddInt32(&fce.refcnt, 1)
-		isLoading := fce.loading
+		isLoading := fce.loading.Load()
 		p.mu.Unlock()
 		if isLoading {
 			// spin until loaded
-			for {
-				p.mu.Lock()
-				loading := fce.loading
-				p.mu.Unlock()
-				if !loading {
-					break
-				}
+			for fce.loading.Load() {
+				runtime.Gosched()
 			}
 		}
 		atomic.StoreInt32(&fce.access, intervalCacheEntryChance)
@@ -433,10 +429,12 @@ func (p *intervalCachePartition) getEntry(anchor *dbAnchor, anchorLoff uint64, d
 	}
 	// miss: allocate and load
 	fce = &intervalCacheEntry{anchor: anchor}
+	// loading before the entry is visible: the lock-free path in
+	// flexCursorNextInterval must never see it unloaded and not loading
+	fce.loading.Store(true)
+	atomic.AddInt32(&fce.refcnt, 1)
 	anchor.storeFce(fce)
 	p.insertIntoClock(fce)
-	atomic.AddInt32(&fce.refcnt, 1)
-	fce.loading = true
 	p.size += int64(32)
 	p.mu.Unlock()
 
@@ -445,7 +443,7 @@ func (p *intervalCachePartition) getEntry(anchor *dbAnchor, anchorLoff uint64, d
 
 	p.mu.Lock()
 	p.size += int64(fce.size)
-	fce.loading = false
+	fce.loading.Store(false) // publishes kvs, count, loadErr
 	atomic.StoreInt32(&fce.access, intervalCacheEntryChance)
 	p.calibrate()
 	p.mu.Unlock()

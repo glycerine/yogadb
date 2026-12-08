@@ -462,7 +462,7 @@ func (db *FlexDB) flexCursorNextInterval(fc *flexCursor) error {
 			// Verify entry wasn't evicted between load and refcnt bump.
 			// If evicted, anchor.fce is nil (or a new entry). Our refcnt
 			// bump on the old entry is harmless - just undo and fall back.
-			if anchor.loadFce() == fce && !fce.loading {
+			if anchor.loadFce() == fce && !fce.loading.Load() {
 				if fce.loadErr != nil {
 					partition.releaseEntry(fce)
 					return fce.loadErr

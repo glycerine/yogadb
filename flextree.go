@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"sync"
+	"sync/atomic"
 
 	"github.com/glycerine/vfs"
 )
@@ -238,13 +239,13 @@ type FlexTree struct {
 }
 
 func (tree *FlexTree) resetOpCounters() {
-	tree.nodesVisited = 0
+	atomic.StoreInt64(&tree.nodesVisited, 0)
 	tree.splitCount = 0
 	tree.shiftPropNodes = 0
 }
 
 func (tree *FlexTree) opCounters() (visited, splits, shiftNodes int64) {
-	return tree.nodesVisited, tree.splitCount, tree.shiftPropNodes
+	return atomic.LoadInt64(&tree.nodesVisited), tree.splitCount, tree.shiftPropNodes
 }
 
 func (tree *FlexTree) invalidateAppendCursor() {
@@ -780,7 +781,7 @@ func (tree *FlexTree) findLeafNode(path *FlexTreePath, loffIn uint64) (leaf *Lea
 
 	loff := loffIn
 	for {
-		tree.nodesVisited++
+		atomic.AddInt64(&tree.nodesVisited, 1) // readers descend concurrently
 		target := ie.findPosInInternal(loff)
 		loff -= uint64(ie.Children[target].Shift)
 
