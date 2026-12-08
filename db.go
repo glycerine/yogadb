@@ -80,9 +80,9 @@ type Batch struct {
 }
 
 const (
-	batchInitialPutCap        = 10000
-	batchInitialKeyArenaCap   = 280 << 10
-	batchInitialValueArenaCap = 512 << 10
+	batchInitialPutCap        = 64      // grows by append; a bulk load amortizes it
+	batchInitialKeyArenaCap   = 4 << 10 // the arenas, too, grow by append
+	batchInitialValueArenaCap = 4 << 10
 )
 
 // NewBatch returns an empty new Batch.

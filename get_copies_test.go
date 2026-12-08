@@ -92,7 +92,9 @@ func TestBatch_LargeValueCopies(t *testing.T) {
 		if owned {
 			limit = n / 4
 		}
-		if alloc > limit {
+		// with -tags memfs the VLOG file is heap memory, which grows (and
+		// copies itself) as it is written: no bound on yogadb's copies
+		if !memFiles && alloc > limit {
 			t.Fatalf("owned=%v: committing a %d byte value allocated %d bytes", owned, n, alloc)
 		}
 		got, _, _, _, err := db.Get(key)
