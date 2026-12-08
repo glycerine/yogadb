@@ -178,6 +178,12 @@ func (s *Batch) Set(key string, value []byte, vtyp uint64) (err error) {
 	return nil
 }
 
+// SetOwned is Set for a value the caller gives up: it will not change
+// value afterwards.
+func (s *Batch) SetOwned(key string, value []byte, vtyp uint64) (err error) {
+	return s.Set(key, value, vtyp)
+}
+
 // SetBytes is the byte-slice form of Set. It is also allowed during the
 // read-disabled load phase before AllowReads.
 func (s *Batch) SetBytes(key []byte, value []byte, vtyp uint64) (err error) {
@@ -4194,9 +4200,7 @@ func (db *FlexDB) Get(key string) (value []byte, found bool, vtyp uint64, hlc HL
 			if len(val) == 0 {
 				return nil, true, vtype, kv.Hlc, nil
 			}
-			out := make([]byte, len(val))
-			copy(out, val)
-			return out, true, vtype, kv.Hlc, nil
+			return ownValue(kv, val), true, vtype, kv.Hlc, nil
 		}
 	}
 
@@ -4224,9 +4228,7 @@ func (db *FlexDB) someLockHeldGet(key string, x bool) (val []byte, found bool, v
 				hlc = kv.Hlc
 				return
 			}
-			out := make([]byte, len(val))
-			copy(out, val)
-			return out, true, vtyp, kv.Hlc, nil
+			return ownValue(kv, val), true, vtyp, kv.Hlc, nil
 		}
 	}
 
@@ -5086,9 +5088,20 @@ func (db *FlexDB) getPassthrough(key string, x bool) (val []byte, found bool, vt
 	if len(val) == 0 {
 		return nil, true, vtyp, kv.Hlc, nil
 	}
+	return ownValue(kv, val), true, vtyp, kv.Hlc, nil
+}
+
+// ownValue is a resolved value the caller may keep: a VLOG value is in
+// a buffer resolveVPtr read it into, which no one else holds, and is
+// returned as is; an inline value is in shared memory (the memtable or
+// the interval cache), and is copied.
+func ownValue(kv KV, val []byte) []byte {
+	if kv.HasVPtr() {
+		return val
+	}
 	out := make([]byte, len(val))
 	copy(out, val)
-	return out, true, vtyp, kv.Hlc, nil
+	return out
 }
 
 // getPassthroughKV returns the full KV (including HLC) from the passthrough layer.

@@ -52,3 +52,49 @@ func TestGet_LargeValueAllocatedOnce(t *testing.T) {
 	defer db.Close()
 	check("flexspace")
 }
+
+// Committing a large value costs at most the copy Set promises (so the
+// caller may reuse its buffer), and none with SetOwned; the VLOG writes
+// a large value from where it is rather than gathering the batch into
+// one buffer, and keeps no batch-sized buffer afterwards.
+func TestBatch_LargeValueCopies(t *testing.T) {
+	const n = 8 << 20
+	db, _ := openTestDB(t, nil)
+	for _, owned := range []bool{false, true} {
+		big := bytes.Repeat([]byte{'a' + byte(len(t.Name())%7)}, n)
+		key := "set"
+		if owned {
+			key = "owned"
+		}
+		alloc := allocDuring(func() {
+			b := db.NewBatch()
+			var err error
+			if owned {
+				err = b.SetOwned(key, big, 0)
+			} else {
+				err = b.Set(key, big, 0)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := b.Commit(false); err != nil {
+				t.Fatal(err)
+			}
+		})
+		t.Logf("owned=%v: committing %d bytes allocated %d", owned, n, alloc)
+		limit := uint64(n + n/4)
+		if owned {
+			limit = n / 4
+		}
+		if alloc > limit {
+			t.Fatalf("owned=%v: committing a %d byte value allocated %d bytes", owned, n, alloc)
+		}
+		got, _, _, _, err := db.Get(key)
+		if err != nil || !bytes.Equal(got, big) {
+			t.Fatalf("owned=%v: read back: %v", owned, err)
+		}
+		if c := cap(db.vlog.batchBuf); c > vlogMaxRetainedBatchBuf {
+			t.Fatalf("the VLOG kept a %d byte batch buffer", c)
+		}
+	}
+}

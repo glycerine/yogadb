@@ -159,6 +159,10 @@ func (vl *valueLog) appendLockedWithHash(value []byte, hlc HLC, b3 [32]byte) (VP
 	}, nil
 }
 
+// vlogMaxRetainedBatchBuf caps the batch write buffer a valueLog keeps
+// for reuse between batches.
+const vlogMaxRetainedBatchBuf = 4 << 20
+
 func appendVLOGEntryToBuffer(buf []byte, value []byte, hlc HLC, b3 [32]byte) []byte {
 	start := len(buf)
 	entrySize := vlogEntryHeaderSize + len(value)
