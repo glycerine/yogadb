@@ -105,3 +105,24 @@ func TestBatch_LargeValueCopies(t *testing.T) {
 	}
 }
 
+// A small batch allocates in proportion to what it holds, not room for
+// thousands of puts: callers that commit small batches often (one per
+// write) should not make a fresh large slice each time.
+func TestBatch_SmallCommitAllocatesLittle(t *testing.T) {
+	db, _ := openTestDB(t, nil)
+	commit := func(k string) {
+		b := db.NewBatch()
+		if err := b.Set(k, []byte("v"), 0); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.Commit(false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commit("warm")
+	alloc := allocDuring(func() { commit("k") })
+	t.Logf("a one-put batch allocated %d bytes", alloc)
+	if alloc > 64<<10 {
+		t.Fatalf("a one-put batch allocated %d bytes", alloc)
+	}
+}
