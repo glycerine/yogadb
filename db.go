@@ -10,6 +10,7 @@ package yogadb
 //   Crash recovery: rebuild sparse index from FlexSpace tags, replay WAL logs.
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -136,6 +137,21 @@ func (s *Batch) materializeAliasKeys() {
 // During the read-disabled load phase before AllowReads, Batch.Set is the only
 // supported data mutation, along with its byte-slice form SetBytes.
 func (s *Batch) Set(key string, value []byte, vtyp uint64) (err error) {
+	return s.set(key, value, vtyp, false)
+}
+
+// SetOwned is Set for a value the caller gives up: the batch keeps value
+// itself rather than a copy, so the caller must not change it afterwards.
+func (s *Batch) SetOwned(key string, value []byte, vtyp uint64) (err error) {
+	return s.set(key, value, vtyp, true)
+}
+
+// batchArenaMaxValue: a value larger than this is not copied into the
+// value arena (growing it would copy everything already there) but gets
+// its own allocation.
+const batchArenaMaxValue = 64 << 10
+
+func (s *Batch) set(key string, value []byte, vtyp uint64, owned bool) (err error) {
 	if err := validateUserKey(key); err != nil {
 		if s.err == nil {
 			s.err = err
@@ -152,16 +168,19 @@ func (s *Batch) Set(key string, value []byte, vtyp uint64) (err error) {
 		if len(value) > vlogInlineThreshold {
 			s.recordsNeedValidation = true
 		}
-		if s.valueArena == nil {
-			capHint := batchInitialValueArenaCap
-			if len(value) > capHint {
-				capHint = len(value)
+		switch {
+		case owned:
+			valueCopy = value
+		case len(value) > batchArenaMaxValue:
+			valueCopy = bytes.Clone(value)
+		default:
+			if s.valueArena == nil {
+				s.valueArena = make([]byte, 0, batchInitialValueArenaCap)
 			}
-			s.valueArena = make([]byte, 0, capHint)
+			start := len(s.valueArena)
+			s.valueArena = append(s.valueArena, value...)
+			valueCopy = s.valueArena[start:]
 		}
-		start := len(s.valueArena)
-		s.valueArena = append(s.valueArena, value...)
-		valueCopy = s.valueArena[start:]
 	}
 	kv := KV{
 		Key:   key,
@@ -176,12 +195,6 @@ func (s *Batch) Set(key string, value []byte, vtyp uint64) (err error) {
 	s.puts = append(s.puts, kv)
 	s.logicalBytes += int64(len(key) + len(value))
 	return nil
-}
-
-// SetOwned is Set for a value the caller gives up: it will not change
-// value afterwards.
-func (s *Batch) SetOwned(key string, value []byte, vtyp uint64) (err error) {
-	return s.Set(key, value, vtyp)
 }
 
 // SetBytes is the byte-slice form of Set. It is also allowed during the

@@ -60,6 +60,12 @@ func TestGet_LargeValueAllocatedOnce(t *testing.T) {
 func TestBatch_LargeValueCopies(t *testing.T) {
 	const n = 8 << 20
 	db, _ := openTestDB(t, nil)
+	// a first commit builds structures a database makes once
+	warm := db.NewBatch()
+	warm.Set("warm", []byte("x"), 0)
+	if _, err := warm.Commit(false); err != nil {
+		t.Fatal(err)
+	}
 	for _, owned := range []bool{false, true} {
 		big := bytes.Repeat([]byte{'a' + byte(len(t.Name())%7)}, n)
 		key := "set"
@@ -98,3 +104,4 @@ func TestBatch_LargeValueCopies(t *testing.T) {
 		}
 	}
 }
+

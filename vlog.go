@@ -141,14 +141,19 @@ func (vl *valueLog) appendLockedWithHash(value []byte, hlc HLC, b3 [32]byte) (VP
 	vlen := uint64(len(value))
 	entrySize := vlogEntryHeaderSize + int(vlen)
 
-	// Build entry: [hdrCRC][HLC][length][valCRC][blake3][value...]
-	buf := make([]byte, entrySize)
-	encodeVLOGHeader(buf[:vlogEntryHeaderSize], value, hlc, b3)
-	copy(buf[vlogEntryHeaderSize:], value)
-
+	// Entry: [hdrCRC][HLC][length][valCRC][blake3][value...]
 	offset := vl.tail
-	if err := writeAtFull(vl.fd, buf, offset, "vlog"); err != nil {
-		return VPtr{}, err
+	if len(value) > vlogDirectWrite {
+		if err := vl.writeEntryDirect(value, hlc, b3, offset); err != nil {
+			return VPtr{}, err
+		}
+	} else {
+		buf := make([]byte, entrySize)
+		encodeVLOGHeader(buf[:vlogEntryHeaderSize], value, hlc, b3)
+		copy(buf[vlogEntryHeaderSize:], value)
+		if err := writeAtFull(vl.fd, buf, offset, "vlog"); err != nil {
+			return VPtr{}, err
+		}
 	}
 	atomic.AddInt64(&vl.VLOGBytesWritten, int64(entrySize))
 	vl.tail = offset + int64(entrySize)
@@ -162,6 +167,23 @@ func (vl *valueLog) appendLockedWithHash(value []byte, hlc HLC, b3 [32]byte) (VP
 // vlogMaxRetainedBatchBuf caps the batch write buffer a valueLog keeps
 // for reuse between batches.
 const vlogMaxRetainedBatchBuf = 4 << 20
+
+// vlogDirectWrite: an entry whose value is larger is written from the
+// value itself (its header, then the value) instead of being copied
+// into a write buffer with its header.
+const vlogDirectWrite = 256 << 10
+
+// writeEntryDirect writes value's entry at off: the header, then the
+// value from where it is. Like a buffered entry, a torn write is caught
+// by the header and value checksums on read.
+func (vl *valueLog) writeEntryDirect(value []byte, hlc HLC, b3 [32]byte, off int64) error {
+	var hdr [vlogEntryHeaderSize]byte
+	encodeVLOGHeader(hdr[:], value, hlc, b3)
+	if err := writeAtFull(vl.fd, hdr[:], off, "vlog header"); err != nil {
+		return err
+	}
+	return writeAtFull(vl.fd, value, off+vlogEntryHeaderSize, "vlog value")
+}
 
 func appendVLOGEntryToBuffer(buf []byte, value []byte, hlc HLC, b3 [32]byte) []byte {
 	start := len(buf)
@@ -282,7 +304,9 @@ func (vl *valueLog) appendBatchDedupAndSyncLocked(values [][]byte, hlc HLC, oldV
 	writeBufLen := 0
 	hasDedupCandidates := false
 	for i, v := range values {
-		writeBufLen += vlogEntryHeaderSize + len(v)
+		if len(v) <= vlogDirectWrite { // larger ones are written directly
+			writeBufLen += vlogEntryHeaderSize + len(v)
+		}
 		if oldVPs[i].Length == uint64(len(v)) && oldVPs[i].Length > 0 {
 			hasDedupCandidates = true
 		}
@@ -305,6 +329,20 @@ func (vl *valueLog) appendBatchDedupAndSyncLocked(values [][]byte, hlc HLC, oldV
 		vl.markBatchDedupHits(values, b3s, oldVPs, dedup)
 	}
 
+	// Entries are laid out from startOffset in order. Small ones are
+	// gathered in writeBuf (bufAt is where it goes); a large one is
+	// written from its value, after the entries gathered before it.
+	at, bufAt := startOffset, startOffset
+	flush := func() error {
+		if len(writeBuf) == 0 {
+			return nil
+		}
+		if err := writeAtFull(vl.fd, writeBuf, bufAt, "vlog batch"); err != nil {
+			return err
+		}
+		writeBuf = writeBuf[:0]
+		return nil
+	}
 	for i, v := range values {
 		if hasDedupCandidates && dedup[i] {
 			ptrs[i] = oldVPs[i]
@@ -312,21 +350,34 @@ func (vl *valueLog) appendBatchDedupAndSyncLocked(values [][]byte, hlc HLC, oldV
 			continue
 		}
 		// Append new entry.
-		ptrs[i] = VPtr{
-			Offset: uint64(startOffset) + uint64(len(writeBuf)),
-			Length: uint64(len(v)),
+		ptrs[i] = VPtr{Offset: uint64(at), Length: uint64(len(v))}
+		if len(v) > vlogDirectWrite {
+			if err := flush(); err != nil {
+				return nil, dedupHits, err
+			}
+			if err := vl.writeEntryDirect(v, hlc, b3s[i], at); err != nil {
+				return nil, dedupHits, err
+			}
+			at += vlogEntryHeaderSize + int64(len(v))
+			bufAt = at
+			continue
 		}
 		writeBuf = appendVLOGEntryToBuffer(writeBuf, v, hlc, b3s[i])
+		at += vlogEntryHeaderSize + int64(len(v))
+	}
+	if err := flush(); err != nil {
+		return nil, dedupHits, err
 	}
 	vl.batchBuf = writeBuf[:0]
-	if len(writeBuf) > 0 {
-		if err := writeAtFull(vl.fd, writeBuf, startOffset, "vlog batch"); err != nil {
-			return nil, dedupHits, err
-		}
-		atomic.AddInt64(&vl.VLOGBytesWritten, int64(len(writeBuf)))
-		vl.tail = startOffset + int64(len(writeBuf))
+	if cap(vl.batchBuf) > vlogMaxRetainedBatchBuf {
+		vl.batchBuf = nil // do not keep a huge batch's buffer
 	}
-	if len(writeBuf) > 0 && !skipSync {
+	written := at - startOffset
+	if written > 0 {
+		atomic.AddInt64(&vl.VLOGBytesWritten, written)
+		vl.tail = at
+	}
+	if written > 0 && !skipSync {
 		if err := vl.syncFile(); err != nil {
 			return nil, dedupHits, fmt.Errorf("vlog: batch sync: %w", err)
 		}
