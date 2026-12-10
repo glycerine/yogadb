@@ -2508,12 +2508,16 @@ func TestFlexDB_VacuumVLOGReturnsFlexSpaceUpdateError(t *testing.T) {
 	}
 	db.AllowReads()
 
-	largeVal := bytes.Repeat([]byte("x"), int(vlogInlineThreshold)+1)
-	if _, err := db.Put("big", largeVal, 0); err != nil {
-		t.Fatalf("Put: %v", err)
-	}
-	if err := db.Sync(); err != nil {
-		t.Fatalf("Sync: %v", err)
+	// Write the key twice so the VLOG holds a dead entry: VacuumVLOG
+	// returns early (no rewrite) when there is no garbage to reclaim.
+	for _, b := range []byte("xy") {
+		largeVal := bytes.Repeat([]byte{b}, int(vlogInlineThreshold)+1)
+		if _, err := db.Put("big", largeVal, 0); err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		if err := db.Sync(); err != nil {
+			t.Fatalf("Sync: %v", err)
+		}
 	}
 
 	anchor, _ := firstFlexSpaceAnchor(t, db)

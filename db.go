@@ -2501,6 +2501,21 @@ func (db *FlexDB) vacuumVLOGXLocked() (*VacuumVLOGStats, error) {
 
 	stats.OldVLOGSize = db.vlog.size()
 
+	// Fast path: if the live VPtrs account for every byte of the VLOG, there
+	// is no garbage to reclaim, and copying the whole VLOG plus rewriting
+	// every interval would be pure write amplification (the audit measured
+	// 13-17s on 1M x 256B values for zero bytes reclaimed). Exact equality
+	// is required: shared VPtrs (dedup) make the sum exceed the file size,
+	// and dead entries make it fall short; both take the full path.
+	liveBytes, err := db.vacuumVLOGLiveBytesXLocked()
+	if err != nil {
+		return stats, err
+	}
+	if liveBytes == stats.OldVLOGSize {
+		stats.NewVLOGSize = stats.OldVLOGSize
+		return stats, nil
+	}
+
 	// Create new VLOG file.
 	newPath := filepath.Join(db.Path, "VLOG.new")
 	readyPath := filepath.Join(db.Path, "VLOG.new.ready")
@@ -2650,6 +2665,37 @@ func (db *FlexDB) vacuumVLOGXLocked() (*VacuumVLOGStats, error) {
 	db.cache.destroyAll()
 
 	return stats, nil
+}
+
+// vacuumVLOGLiveBytesXLocked sums the on-disk VLOG entry bytes (header +
+// value) referenced by every live VPtr in FlexSpace. Caller holds topMutRW
+// exclusively and has flushed the memtable.
+func (db *FlexDB) vacuumVLOGLiveBytesXLocked() (int64, error) {
+	var live int64
+	for node := db.tree.leafHead; node != nil; node = node.next {
+		nh := memSparseIndexTreeHandler{node: node}
+		memSparseIndexTreeHandlerInfoUpdate(&nh)
+		for ai := 0; ai < node.count; ai++ {
+			anchor := node.anchors[ai]
+			if anchor.psize == 0 {
+				continue
+			}
+			anchorLoff := uint64(anchor.loff + nh.shift)
+			partition := db.cache.getPartition(anchor)
+			fce, err := partition.getEntry(anchor, anchorLoff, db)
+			if err != nil {
+				partition.releaseEntry(fce)
+				return 0, fmt.Errorf("vacuum: live-bytes getEntry: %w", err)
+			}
+			for i := 0; i < fce.count; i++ {
+				if fce.kvs[i].HasVPtr() {
+					live += vlogEntryHeaderSize + int64(fce.kvs[i].Vptr.Length)
+				}
+			}
+			partition.releaseEntry(fce)
+		}
+	}
+	return live, nil
 }
 
 func (db *FlexDB) recoverVLOGVacuumTemp() error {

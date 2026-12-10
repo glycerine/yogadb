@@ -756,10 +756,21 @@ func slottedValBytesOf(kv KV) []byte {
 	return kv.Value
 }
 
+// slottedInlineValueAliasesKey reports whether an inline value can use the
+// compact slottedValInfoValueIsKey encoding (value bytes omitted on disk).
+// The value need not share memory with the key: equal bytes suffice.
+// Comparing by content (not just pointer identity) matters because
+// slottedPageDecode materializes ValueIsKey values as separate copies; a
+// pointer-only check would expand every compact entry to full value bytes
+// on any page rewrite (VacuumKV, flush merges), bloating value==key data.
 func slottedInlineValueAliasesKey(kv KV) bool {
-	return len(kv.Value) > 0 &&
-		len(kv.Value) == len(kv.Key) &&
-		unsafe.StringData(kv.Key) == unsafe.SliceData(kv.Value)
+	if len(kv.Value) == 0 || len(kv.Value) != len(kv.Key) {
+		return false
+	}
+	if unsafe.StringData(kv.Key) == unsafe.SliceData(kv.Value) {
+		return true
+	}
+	return string(kv.Value) == kv.Key // compiler avoids allocating here
 }
 
 // slottedPageFirstKey extracts the first key from a slotted page without
