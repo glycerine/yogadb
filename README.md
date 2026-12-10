@@ -345,6 +345,36 @@ when you wish. Batch.CommitGetMetrics() returns alot of metrics regarding
 the status of the database. The command line yvac can be used to vacuum
 a database that is offline.
 
+# advisory directory locking
+
+Q: how does the yogadb file lock work? which mechanism does it use?
+
+A: It is a POSIX fcntl advisory lock on a lock file, plus a table inside the process. 
+
+YogaDB itself only calls fs.Lock(<dir>/FLEXDB.LOCK) at open and closes 
+it in Close; the mechanism is in glycerine/vfs v0.4.2, file_lock_unix.go 
+(Linux, macOS, the BSDs, Solaris).
+
+What Lock(name) does, in order:
+
+  1. In-process table. A mutex-guarded map keyed by the path string. If the path is already in it, it returns "lock held by current process". This is the error you saw.
+  2. Create the file. os.Create(name), so FLEXDB.LOCK exists from the first open on and stays on disk afterwards. Its presence means nothing; only a held lock does.
+  3. Kernel lock. fcntl(fd, F_SETLK, {F_WRLCK, whole file}): an exclusive write lock over the whole file, non-blocking. If another process holds it, the call fails at once and the raw errno is returned.
+  4. Release. Close removes the path from the table and closes the descriptor, which drops the kernel lock.
+
+What follows from that mechanism:
+
+  - Advisory only. It excludes other openers that also take the lock. cp, cat and jsync can still read and write the files.
+  - No stale locks. The kernel drops an fcntl lock when the process dies, so a crash leaves nothing to clean up.
+  - The table exists because fcntl locks are per process. A second fcntl lock from the same process would simply succeed, so same-process exclusion has to be done by hand.
+  - The table is keyed by the string. YogaDB makes its directory absolute first, but a symlinked spelling of the same directory in the same process would pass both checks.
+  - Closing any descriptor on the file drops the lock. That is standard POSIX behaviour: if anything in the process opens and closes the lock file, the kernel lock is gone, while the table still says it is held.
+
+  That last point touches your system in one place I noticed but have not tested. Hermes and ZeusDB keep their own hermes.lock / zeusdb.lock with this same call, and hold it while a giver pushes its store directory
+  at a view change. jsync reads every file in that directory, including the lock file, in the same process, so the giver's kernel lock on it should be dropped by the first such push. YogaDB's own FLEXDB.LOCK is
+  retaken when the giver reopens its database, so a second process is still stopped there.
+
+
 # getting started
 
 go get github.com/glycerine/yogadb
