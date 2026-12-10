@@ -295,11 +295,46 @@ func Benchmark_Iter_Bolt(b *testing.B) {
 	b.StopTimer()
 }
 
+// Benchmark_Iter_TreeDB runs a grid over TreeDB's two main performance
+// levers (per the TreeDB author): durability profile and compression.
+// Sub-benchmark names: <profile>/<compression>, e.g. fast/nocompress.
+//
+//	durable: ProfileCommandWALDurable - batch Write() waits for durable WAL.
+//	relaxed: ProfileCommandWALRelaxed - batch Write() does not wait for fsync,
+//	         analogous to Pebble's NoSync and YogaDB's Commit(false).
+//	fast:    ProfileNoWALFast - no command WAL; durable at Checkpoint/Close.
+//
+// nocompress sets ValueLog.Compression = ValueLogCompressionOff, which
+// disables compression of the value log, including the outer-leaf pages
+// that these profiles store there (same as TREEDB_VLOG_COMPRESSION=off).
 func Benchmark_Iter_TreeDB(b *testing.B) {
+	profiles := []struct {
+		name    string
+		profile treedb.Profile
+	}{
+		{"durable", treedb.ProfileCommandWALDurable},
+		{"relaxed", treedb.ProfileCommandWALRelaxed},
+		{"fast", treedb.ProfileNoWALFast},
+	}
+	for _, p := range profiles {
+		for _, compress := range []bool{true, false} {
+			cname := "compress"
+			if !compress {
+				cname = "nocompress"
+			}
+			b.Run(p.name+"/"+cname, func(b *testing.B) {
+				benchIterTreeDB(b, p.profile, compress)
+			})
+		}
+	}
+}
+
+func benchIterTreeDB(b *testing.B, profile treedb.Profile, compress bool) {
 	dir := b.TempDir()
-	// Relaxed profile: ordinary batch Write() does not wait for fsync,
-	// analogous to Pebble's NoSync and YogaDB's Commit(false).
-	opts := treedb.OptionsFor(treedb.ProfileCommandWALRelaxed, dir)
+	opts := treedb.OptionsFor(profile, dir)
+	if !compress {
+		opts.ValueLog.Compression = treedb.ValueLogCompressionOff
+	}
 	db, err := treedb.Open(opts)
 	panicOn(err)
 	defer db.Close()
@@ -323,7 +358,7 @@ func Benchmark_Iter_TreeDB(b *testing.B) {
 	panicOn(db.Checkpoint())
 	insertElapsed := time.Since(t0)
 	b.ReportMetric(float64(insertElapsed.Nanoseconds())/float64(len(keys)), "insert_ns/key")
-	vv("treedb insert %v", insertElapsed)
+	vv("treedb %v insert %v", b.Name(), insertElapsed)
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
