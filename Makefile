@@ -40,7 +40,7 @@ rocks:
 	CGO_ENABLED=1 go test -tags rocksdb -run '^$$' \
 	-bench 'Benchmark_LoadOnly_RocksDB|Benchmark_Iter_RocksDB_Ascend' \
 	-benchtime=10x -count=3
-	go test -v -run=xxx -bench=Iter
+	cd bench && go test -v -run=xxx -bench=Iter
 
 bench:
 	cd cmd/yogabench && go install

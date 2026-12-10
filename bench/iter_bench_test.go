@@ -9,6 +9,7 @@ import (
 
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/glycerine/yogadb"
+	treedb "github.com/snissn/gomap/TreeDB"
 	"go.etcd.io/bbolt"
 )
 
@@ -286,6 +287,55 @@ func Benchmark_Iter_Bolt(b *testing.B) {
 			return nil
 		})
 		panicOn(err)
+		elapsed := time.Since(t0)
+		if count > 0 {
+			b.ReportMetric(float64(elapsed.Nanoseconds())/float64(count), "iter_ns/key")
+		}
+	}
+	b.StopTimer()
+}
+
+func Benchmark_Iter_TreeDB(b *testing.B) {
+	dir := b.TempDir()
+	// Relaxed profile: ordinary batch Write() does not wait for fsync,
+	// analogous to Pebble's NoSync and YogaDB's Commit(false).
+	opts := treedb.OptionsFor(treedb.ProfileCommandWALRelaxed, dir)
+	db, err := treedb.Open(opts)
+	panicOn(err)
+	defer db.Close()
+
+	keys := generateBenchKeys()
+
+	// Insert all keys, reporting insert time.
+	t0 := time.Now()
+	batch := db.NewBatch()
+	for i, k := range keys {
+		panicOn(batch.Set(k, k))
+		if (i+1)%10000 == 0 {
+			panicOn(batch.Write())
+			panicOn(batch.Close())
+			batch = db.NewBatch()
+		}
+	}
+	panicOn(batch.Write())
+	panicOn(batch.Close())
+	// Publish a sealed root, analogous to Pebble's Flush / YogaDB's Sync.
+	panicOn(db.Checkpoint())
+	insertElapsed := time.Since(t0)
+	b.ReportMetric(float64(insertElapsed.Nanoseconds())/float64(len(keys)), "insert_ns/key")
+	vv("treedb insert %v", insertElapsed)
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		t0 := time.Now()
+		iter, err := db.Iterator(nil, nil)
+		panicOn(err)
+		count := 0
+		for ; iter.Valid(); iter.Next() {
+			count++
+		}
+		panicOn(iter.Error())
+		panicOn(iter.Close())
 		elapsed := time.Since(t0)
 		if count > 0 {
 			b.ReportMetric(float64(elapsed.Nanoseconds())/float64(count), "iter_ns/key")
