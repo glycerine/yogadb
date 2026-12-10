@@ -5124,6 +5124,19 @@ func (db *FlexDB) getPassthrough(key string, x bool) (val []byte, found bool, vt
 	db.tree.findAnchorPos(key, &nh)
 	anchor := nh.node.anchors[nh.idx]
 	anchorLoff := uint64(anchor.loff + nh.shift)
+	if kv, ok, handled, err := db.getInPlaceIfUncached(anchor, anchorLoff, key); handled {
+		if err != nil || !ok || kv.isTombstone() {
+			return nil, false, 0, 0, err
+		}
+		val, vtyp, _, err0 = db.resolveVPtr(kv, x)
+		if err0 != nil {
+			return nil, false, 0, 0, err0
+		}
+		if len(val) == 0 {
+			return nil, true, vtyp, kv.Hlc, nil
+		}
+		return val, true, vtyp, kv.Hlc, nil // kv owns its value already
+	}
 	partition := db.cache.getPartition(anchor)
 	fce, err := partition.getEntry(anchor, anchorLoff, db)
 	if err != nil {
@@ -5175,6 +5188,9 @@ func (db *FlexDB) getPassthroughKVWithHint(key string, nh *memSparseIndexTreeHan
 	db.tree.treeNodeHandlerNextAnchor(nh, key)
 	anchor := nh.node.anchors[nh.idx]
 	anchorLoff := uint64(anchor.loff + nh.shift)
+	if kv, ok, handled, err := db.getInPlaceIfUncached(anchor, anchorLoff, key); handled {
+		return kv, ok, err
+	}
 	partition := db.cache.getPartition(anchor)
 	fce, err := partition.getEntry(anchor, anchorLoff, db)
 	if err != nil {

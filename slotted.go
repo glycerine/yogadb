@@ -595,32 +595,134 @@ func slottedPageDecode(src []byte) ([]KV, int, error) {
 	for i := 0; i < count; i++ {
 		vl := slottedValInfoToLen(entries[i].valInfo)
 		valStart := valEnd - vl
-		baseValInfo := slottedValInfoBase(entries[i].valInfo)
-		if baseValInfo == slottedValInfoTombstone {
-			// tombstone: mark with sentinel, Value stays nil
-			kvs[i].Vptr.Length = rawVlenTombstone
-		} else if baseValInfo == slottedValInfoNilValue {
-			// live key, zero-length value: Value stays nil, Vptr stays zero
-			kvs[i].Vptr.Offset = entries[i].entryVtyp
-		} else if baseValInfo == slottedValInfoValueIsKey {
-			kvs[i].Vptr.Length = uint64(len(kvs[i].Key))
-			kvs[i].Value = []byte(kvs[i].Key)
-		} else if baseValInfo == slottedValInfoVPtr {
-			kvs[i].Vptr = decodeVPtr(src[valStart : valStart+vptrSize])
-		} else if baseValInfo == slottedValInfoVPtrWithVtyp {
-			kvs[i].Vptr = decodeVPtr(src[valStart : valStart+vptrSize])
-			kvs[i].Value = make([]byte, 8)
-			putUint64(kvs[i].Value, entries[i].entryVtyp)
-		} else {
-			kvs[i].Vptr.Offset = entries[i].entryVtyp
-			kvs[i].Vptr.Length = uint64(vl)
-			kvs[i].Value = make([]byte, vl)
-			copy(kvs[i].Value, src[valStart:valEnd])
-		}
+		slottedDecodeValueInto(&kvs[i], src[valStart:valEnd], entries[i].valInfo, entries[i].entryVtyp)
 		valEnd = valStart
 	}
 
 	return kvs, totalSize, nil
+}
+
+// slottedDecodeValueInto fills kv's value fields (Value, Vptr) from one
+// entry's valInfo, entryVtyp, and value bytes val (len == slottedValInfoToLen).
+// kv.Key must already be set. Shared by slottedPageDecode and slottedPageFind
+// so the whole-page and in-place paths cannot diverge.
+func slottedDecodeValueInto(kv *KV, val []byte, valInfo uint16, entryVtyp uint64) {
+	switch slottedValInfoBase(valInfo) {
+	case slottedValInfoTombstone:
+		// tombstone: mark with sentinel, Value stays nil
+		kv.Vptr.Length = rawVlenTombstone
+	case slottedValInfoNilValue:
+		// live key, zero-length value: Value stays nil, Vptr stays zero
+		kv.Vptr.Offset = entryVtyp
+	case slottedValInfoValueIsKey:
+		kv.Vptr.Length = uint64(len(kv.Key))
+		kv.Value = []byte(kv.Key)
+	case slottedValInfoVPtr:
+		kv.Vptr = decodeVPtr(val[:vptrSize])
+	case slottedValInfoVPtrWithVtyp:
+		kv.Vptr = decodeVPtr(val[:vptrSize])
+		kv.Value = make([]byte, 8)
+		putUint64(kv.Value, entryVtyp)
+	default:
+		kv.Vptr.Offset = entryVtyp
+		kv.Vptr.Length = uint64(len(val))
+		kv.Value = make([]byte, len(val))
+		copy(kv.Value, val)
+	}
+}
+
+// slottedPageFind looks up key in a slotted page without decoding the whole
+// page: it walks the entry records in place (no per-entry allocation),
+// verifies the page checksum exactly as slottedPageDecode does, and
+// materializes only the matching KV. Duplicate keys (from unsorted appends)
+// resolve as the cache loader resolves them (intervalCacheDedup): highest
+// HLC wins, and the earliest entry wins ties. The returned KV's Key is the
+// caller's key string. A tombstone match is returned with found == true;
+// callers check isTombstone().
+//
+// Entry records are variable-length and value offsets are cumulative, so a
+// binary search over the records is not possible without a slot directory;
+// the walk is a cheap linear scan over at most a few hundred small records.
+func slottedPageFind(src []byte, key string) (kv KV, found bool, err error) {
+	if len(src) < slottedPageHeaderSize+slottedPageCRCSize {
+		return KV{}, false, fmt.Errorf("slotted page: too short (%d bytes)", len(src))
+	}
+	if !slottedPageHasMagic(src) {
+		return KV{}, false, fmt.Errorf("slotted page: bad magic %x", src[:min(len(src), slottedPageMagicSize)])
+	}
+	count := int(binary.LittleEndian.Uint16(src[17:19]))
+	if count == 0 {
+		return KV{}, false, nil
+	}
+	baseHLC := HLC(binary.BigEndian.Uint64(src[19:27]))
+
+	best := -1
+	var bestHLC HLC
+	var bestValInfo uint16
+	var bestVtyp uint64
+	bestValsBefore := 0 // sum of value bytes of entries before best
+
+	off := slottedPageHeaderSize
+	totalValsSize := 0
+	for i := 0; i < count; i++ {
+		if off+4 > len(src) {
+			return KV{}, false, fmt.Errorf("slotted page: truncated entry record %d at offset %d", i, off)
+		}
+		kl := int(binary.LittleEndian.Uint16(src[off : off+2]))
+		valInfo := binary.LittleEndian.Uint16(src[off+2 : off+4])
+		off += 4
+		var entryVtyp uint64
+		if slottedValInfoHasEntryVtyp(valInfo) {
+			v, n, err := slottedDecodeEntryVtyp(src[off:], i)
+			if err != nil {
+				return KV{}, false, err
+			}
+			entryVtyp = v
+			off += n
+		}
+		delta, n := binary.Uvarint(src[off:])
+		if n <= 0 {
+			return KV{}, false, fmt.Errorf("slotted page: bad HLC delta at entry %d", i)
+		}
+		off += n
+		if off+kl > len(src) {
+			return KV{}, false, fmt.Errorf("slotted page: truncated key at entry %d", i)
+		}
+		if kl == len(key) && string(src[off:off+kl]) == key { // no allocation
+			hlc := baseHLC + HLC(delta)
+			if best < 0 || hlc > bestHLC {
+				best, bestHLC, bestValInfo, bestVtyp, bestValsBefore = i, hlc, valInfo, entryVtyp, totalValsSize
+			}
+		}
+		off += kl
+		totalValsSize += slottedValInfoToLen(valInfo)
+	}
+
+	tightSize := off + totalValsSize + slottedPageCRCSize
+	if len(src) < tightSize {
+		return KV{}, false, fmt.Errorf("slotted page: truncated (%d < %d)", len(src), tightSize)
+	}
+	crcOff := tightSize - slottedPageCRCSize
+	if binary.LittleEndian.Uint32(src[crcOff:crcOff+4]) != slottedPageChecksum(src[:crcOff]) {
+		// Padded layout: values and checksum sit at the end of the buffer.
+		storedCRC := binary.LittleEndian.Uint32(src[crcOff : crcOff+4])
+		if len(src) <= tightSize {
+			return KV{}, false, fmt.Errorf("slotted page: checksum mismatch (stored %08x)", storedCRC)
+		}
+		crcOff = len(src) - slottedPageCRCSize
+		if binary.LittleEndian.Uint32(src[crcOff:crcOff+4]) != slottedPageChecksum(src[:crcOff]) {
+			return KV{}, false, fmt.Errorf("slotted page: checksum mismatch (stored %08x)", storedCRC)
+		}
+	}
+	if best < 0 {
+		return KV{}, false, nil
+	}
+	valEnd := crcOff - bestValsBefore
+	valStart := valEnd - slottedValInfoToLen(bestValInfo)
+	kv.Key = key
+	kv.Hlc = bestHLC
+	slottedDecodeValueInto(&kv, src[valStart:valEnd], bestValInfo, bestVtyp)
+	return kv, true, nil
 }
 
 // slottedPageHasMagic checks if src starts with the 16-byte slotted page magic.

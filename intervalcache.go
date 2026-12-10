@@ -702,3 +702,58 @@ func (c *intervalCache) destroyAll() {
 		p.mu.Unlock()
 	}
 }
+
+// wouldEvictToAdmit reports whether admitting an interval of psize page bytes
+// would push the partition past capacity (forcing an eviction). Decoded
+// entries are larger than their page bytes, so this is a lower bound.
+func (p *intervalCachePartition) wouldEvictToAdmit(psize uint32) bool {
+	p.mu.Lock()
+	full := p.size+int64(psize) > p.cap
+	p.mu.Unlock()
+	return full
+}
+
+var pointLookupPagePool = sync.Pool{New: func() any {
+	b := make([]byte, slottedPageMaxSize)
+	return &b
+}}
+
+// getInPlaceIfUncached serves a point lookup straight from the page bytes when
+// the interval is not cached and caching it would evict another interval
+// (the working set exceeds the cache). Decoding and installing a whole page
+// to return one KV costs ~one allocation per page entry plus an eviction;
+// slottedPageFind allocates only the matching value. When the cache has room,
+// handled is false and the caller loads the interval normally, so warm-up and
+// locality are unchanged. A cached interval is always used (it may be dirty).
+//
+// Caller holds topMutRW (shared or exclusive), as for getEntry.
+func (db *FlexDB) getInPlaceIfUncached(anchor *dbAnchor, anchorLoff uint64, key string) (kv KV, found, handled bool, err error) {
+	if anchor == nil || anchor.psize == 0 || anchor.loadFce() != nil {
+		return KV{}, false, false, nil
+	}
+	if !db.cache.getPartition(anchor).wouldEvictToAdmit(anchor.psize) {
+		return KV{}, false, false, nil
+	}
+	psize := int(anchor.psize)
+	var buf []byte
+	var pooled *[]byte
+	if psize <= slottedPageMaxSize {
+		pooled = pointLookupPagePool.Get().(*[]byte)
+		buf = (*pooled)[:psize]
+		defer pointLookupPagePool.Put(pooled)
+	} else {
+		buf = make([]byte, psize)
+	}
+	n, _, err := db.ff.ReadFragmentation(buf, anchorLoff, uint64(psize))
+	if err != nil {
+		return KV{}, false, true, fmt.Errorf("flexdb: point lookup read at loff %d psize %d: %w", anchorLoff, psize, err)
+	}
+	if n != psize {
+		return KV{}, false, true, fmt.Errorf("flexdb: point lookup short read at loff %d: got %d, want %d", anchorLoff, n, psize)
+	}
+	kv, found, err = slottedPageFind(buf, key)
+	if err != nil {
+		return KV{}, false, true, fmt.Errorf("flexdb: point lookup slotted page at loff %d psize %d: %w", anchorLoff, psize, err)
+	}
+	return kv, found, true, nil
+}
