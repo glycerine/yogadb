@@ -154,6 +154,7 @@ func justShowAll(db *pebble.DB, dbPath string) {
 */
 
 func justShowAll(db *pebble.DB, dbPath string) {
+	t0 := time.Now()
 	saw := 0
 	buf := make([]byte, 0, 4<<20)
 
@@ -183,7 +184,7 @@ func justShowAll(db *pebble.DB, dbPath string) {
 		os.Stdout.Write(buf)
 	}
 	os.Stdout.Sync()
-	fmt.Fprintf(os.Stderr, "Pebble saw %v presently in the DB ('%v').\n", saw, dbPath)
+	fmt.Fprintf(os.Stderr, "Pebble saw %v presently in the DB ('%v'); full scan took %v\n", saw, dbPath, time.Since(t0))
 }
 
 /*

@@ -2,7 +2,9 @@ module github.com/glycerine/yogadb/load_treedb
 
 go 1.27.3
 
-require github.com/snissn/gomap v0.0.0
+replace github.com/snissn/gomap => /home/jaten/go/src/github.com/snissn/gomap
+
+require github.com/snissn/gomap v0.6.1
 
 require (
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
@@ -16,5 +18,3 @@ require (
 	github.com/zeebo/xxh3 v1.1.1-0.20261202184556-c6fdb4dbc380 // indirect
 	golang.org/x/sys v0.48.0 // indirect
 )
-
-replace github.com/snissn/gomap => /home/jaten/go/src/github.com/snissn/gomap

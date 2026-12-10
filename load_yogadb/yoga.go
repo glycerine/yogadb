@@ -204,6 +204,7 @@ func main() {
 
 func justShowAll(db *yogadb.FlexDB, dbPath string) {
 	db.AllowReads()
+	t0 := time.Now()
 	saw := 0
 	buf := make([]byte, 0, 4<<20)
 	db.View(func(roDB *yogadb.ReadOnlyTx) error {
@@ -231,7 +232,7 @@ func justShowAll(db *yogadb.FlexDB, dbPath string) {
 		os.Stdout.Write(buf)
 	}
 	os.Stdout.Sync()
-	fmt.Fprintf(os.Stderr, "YogaDB saw %v presently in the DB ('%v').\n", saw, dbPath)
+	fmt.Fprintf(os.Stderr, "YogaDB saw %v presently in the DB ('%v'); full scan took %v\n", saw, dbPath, time.Since(t0))
 }
 
 /*
