@@ -104,8 +104,10 @@ const (
 const flushChunkBudget = 500 * time.Microsecond
 
 // flushPauseMax bounds the turn that a background flush leaves readers
-// between two chunks (dbLocks.flusherMayPause).
-const flushPauseMax = 4 * flushChunkBudget
+// between two chunks (dbLocks.flusherMayPause). The turn is as long as
+// the chunk took, however long that is on this machine, so that readers
+// have half the time; the bound is only for a chunk that stalled.
+const flushPauseMax = 100 * time.Millisecond
 
 // lockMaint takes the exclusive lock for an operation that works on
 // FlexSpace directly, and finishes any background flush first. Such an

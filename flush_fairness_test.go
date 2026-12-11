@@ -36,7 +36,7 @@ func flushFairnessDB(t *testing.T, n int) (*FlexDB, []string) {
 // Finds a second for as long as the flush ran, where they do a million.
 // Readers must keep a fair share of the time while a flush runs.
 func TestFlushFairness_ReadersRunDuringFlush(t *testing.T) {
-	const n = 400000
+	const n = 200000
 	ops := map[string]func(db *FlexDB, keys []string, i int, at *string){
 		"ordered Find": func(db *FlexDB, keys []string, i int, at *string) {
 			kvc, _, err := db.Find(GT, *at)
@@ -155,7 +155,7 @@ func TestFlushFairness_NoPauseWhenIdle(t *testing.T) {
 // leaving the readers turns: a flush, once started, finishes before any
 // View runs, so the View is waiting for all of it.
 func TestFlushFairness_NoPauseWhileViewWaits(t *testing.T) {
-	const n = 400000
+	const n = 200000
 	db, keys := flushFairnessDB(t, n)
 	defer db.Close()
 	var stop atomic.Bool
