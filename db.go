@@ -1280,7 +1280,7 @@ type FlexDB struct {
 	keyBloomComplete bool
 
 	mt            *memtable // the active memtable
-	flushSeq      uint64   // incremented on each memtable flush (inline or background)
+	flushSeq      uint64    // incremented on each memtable flush (inline or background)
 	dirSyncNeeded bool
 
 	// flush worker

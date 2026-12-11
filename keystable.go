@@ -518,8 +518,11 @@ func (s *keyStable) kvAt(slotIdx int) KV {
 
 // external
 func (s *keyStable) set(kv KV, x bool) (old KV, replaced bool) {
-	h := xxhash.Sum64String(kv.Key)
+	return s.setH(kv, xxhash.Sum64String(kv.Key), x)
+}
 
+// setH is set with the key's hash already computed.
+func (s *keyStable) setH(kv KV, h uint64, x bool) (old KV, replaced bool) {
 	if !x {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -539,9 +542,13 @@ func (s *keyStable) set(kv KV, x bool) (old KV, replaced bool) {
 
 // external
 func (s *keyStable) get(key string, x bool) (kv KV, found bool) {
+	return s.getH(key, xxhash.Sum64String(key), x)
+}
+
+// getH is get with the key's hash already computed.
+func (s *keyStable) getH(key string, h uint64, x bool) (kv KV, found bool) {
 
 	var slotIdx int
-	h := xxhash.Sum64String(key)
 
 	if !x {
 		s.mu.Lock()
