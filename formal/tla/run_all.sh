@@ -1,19 +1,23 @@
 #!/bin/bash
-# Runs every config except the two large ones (Safety_big, Live_mid) and
-# prints one line each. Configs named Bug_* and *_nopending are expected to
-# report a violation.
+# Runs every config except the large one (Safety_all) and prints one line
+# each. Configs named Bug_* and *_nopending are expected to report a
+# violation. The liveness configs take a few minutes each.
 cd "$(dirname "$0")"
-run() { # module config
-  out=$(./check.sh "$1" "$2.cfg" 2>&1)
+run() { # module config [extra TLC args]
+  m=$1; c=$2; shift; shift
+  out=$(./check.sh "$m" "$c.cfg" "$@" 2>&1)
   if echo "$out" | grep -q "No error has been found"; then r=pass
-  else r="VIOLATION: $(echo "$out" | grep -m1 -E 'is violated|was violated|were violated|Deadlock' | sed 's/^Error: //')"; fi
+  else r="VIOLATION: $(echo "$out" | grep -m1 -E 'is violated|was violated|were violated|Deadlock|rror' | sed 's/^Error: //')"; fi
   n=$(echo "$out" | grep -oE '[0-9]+ distinct states found, 0 states' | grep -oE '^[0-9]+' | tail -1)
-  printf '%-26s %-12s %s\n' "$2" "${n:--}" "$r"
+  printf '%-22s %-10s %s\n' "$c" "${n:--}" "$r"
 }
 run StripedLock StripedLock
 run StripedLock StripedLock_nopending
-for c in Safety_core Safety_readers Safety_maint Safety_all Safety_noabort \
-         Bug_walrotate Bug_waldelete Bug_viewflush Bug_priority Bug_counter Bug_midflush; do
+for c in Safety_core Safety_merge Safety_views Safety_readers Safety_maint Safety_noabort \
+         Bug_walrotate Bug_waldelete Bug_counter Bug_walorder Bug_rotwriters Bug_merge \
+         Bug_viewflush Bug_priority Bug_midflush; do
   run MCNewLocking $c
 done
-for c in Live Bug_waitroom Bug_priority_live; do run NewLocking $c; done
+for c in Live_views Live_finder Live_maint Bug_waitroom Bug_priority_live Bug_turnstile; do
+  run NewLocking $c -lncheck final
+done
