@@ -40,6 +40,8 @@ How each column is measured:
 
 ### 1M keys × 21B keys / 21B values
 
+OLD:
+
 | Engine / Mode | Insert | Disk Pre → Post | Compact | ScanCnt | ScanKV | RandGet | OnlinePut | Disk after Puts |
 |---|---|---|---|---|---|---|---|---|
 | YogaDB bulk-then-AllowReads | **702ms** | 35.1M → 35.1M | **457ms** | 179 ns | 148 ns | 3.44µs | 2.13µs | **69.7M** |
@@ -47,7 +49,19 @@ How each column is measured:
 | TreeDB fast | 1.81s | 50.6M → 37.4M | 581ms | **129 ns** | **122 ns** | 7.93µs | 2.86µs | 98.5M |
 | TreeDB wal_on_fast | 2.10s | 54.6M → 41.4M | 545ms | 135 ns | **122 ns** | 10.30µs | 4.83µs | 102.5M |
 
+AFTER LOCKING REDO: v0.22.10
+
+| Engine / Mode | Insert | Disk Pre -> Post | Compact | ScanCnt | ScanKV | RandGet | OnlinePut | Disk after Puts |
+|---|---|---|---|---|---|---|---|---|
+| YogaDB bulk-then-AllowReads | 196ms | 35.06M -> 35.06M | 174ms | 49.9 ns | 53.4 ns | 1.553µs | 820ns | 66.13M |
+| YogaDB online RW nofsync | 463ms | 36.43M -> 35.84M | 205ms | 61.5 ns | 62.2 ns | 1.081µs | 809ns | 74.07M |
+| TreeDB fast | 1.196s | 54.40M -> 37.64M | 1.093s | 45.9 ns | 66.0 ns | 2.017µs | 1.182µs | 100.26M |
+| TreeDB wal_on_fast | 389ms | 54.38M -> 42.32M | 615ms | 42.8 ns | 58.6 ns | 1.165µs | 780ns | 104.87M |
+
+
 ### 1M keys × 21B keys / 256B JSON values
+
+OLD:
 
 | Engine / Mode | Insert | Disk Pre → Post | Compact | ScanCnt | ScanKV | RandGet | OnlinePut | Disk after Puts |
 |---|---|---|---|---|---|---|---|---|
@@ -56,7 +70,19 @@ How each column is measured:
 | TreeDB fast | 2.51s | 78.4M → 73.7M | 985ms | 245 ns | **236 ns** | 8.66µs | 4.11µs | 189.3M |
 | TreeDB wal_on_fast | 3.64s | 142.8M → **55.0M** | 2.70s | 425 ns | 437 ns | 38.29µs | 7.36µs | **175.6M** |
 
+AFTER LOCKING REDO: v0.22.10
+
+| Engine / Mode | Insert | Disk Pre -> Post | Compact | ScanCnt | ScanKV | RandGet | OnlinePut | Disk after Puts |
+|---|---|---|---|---|---|---|---|---|
+| YogaDB bulk-then-AllowReads | 433ms | 357.58M -> 357.58M | 318ms | 44.0 ns | 538.7 ns | 1.897µs | 1.342µs | 672.44M |
+| YogaDB online RW nofsync | 699ms | 409.99M -> 358.40M | 360ms | 66.3 ns | 550.3 ns | 1.841µs | 1.352µs | 716.66M |
+| TreeDB fast | 1.032s | 85.46M -> 66.97M | 2.4s | 117.4 ns | 128.0 ns | 5.385µs | 1.263µs | 219.18M |
+| TreeDB wal_on_fast | 537ms | 85.39M -> 81.15M | 2.098s | 172.4 ns | 185.9 ns | 3.2µs | 995ns | 232.58M |
+
+
 ### 2M keys × 21B keys / 21B values
+
+OLD:
 
 | Engine / Mode | Insert | Disk Pre → Post | Compact | ScanCnt | ScanKV | RandGet | OnlinePut | Disk after Puts |
 |---|---|---|---|---|---|---|---|---|
@@ -65,10 +91,22 @@ How each column is measured:
 | TreeDB fast | 3.76s | 88.5M → 76.7M | 629ms | 118 ns | 113 ns | 9.25µs | 3.06µs | 197.2M |
 | TreeDB wal_on_fast | 4.31s | 92.6M → 80.5M | **426ms** | **110 ns** | **112 ns** | 9.81µs | 4.91µs | 201.2M |
 
+AFTER LOCKING REDO: v0.22.10
+
+| Engine / Mode | Insert | Disk Pre -> Post | Compact | ScanCnt | ScanKV | RandGet | OnlinePut | Disk after Puts |
+|---|---|---|---|---|---|---|---|---|
+| YogaDB bulk-then-AllowReads | 406ms | 70.13M -> 70.13M | 296ms | 49.9 ns | 54.5 ns | 2.222µs | 878ns | 131.42M |
+| YogaDB online RW nofsync | 970ms | 72.58M -> 71.65M | 383ms | 58.9 ns | 62.9 ns | 1.375µs | 871ns | 144.07M |
+| TreeDB fast | 1.49s | 95.52M -> 69.85M | 1.653s | 45.7 ns | 69.2 ns | 4.011µs | 900ns | 195.49M |
+| TreeDB wal_on_fast | 798ms | 95.50M -> 80.15M | 1.115s | 55.6 ns | 69.9 ns | 2.374µs | 838ns | 205.58M |
+
+
 ### 1M keys × 21B keys / 256B incompressible random values
 
 Values are uniformly random bytes (seeded ChaCha8), and the overwrites use
 fresh random bytes. Raw data is 1M × (21 + 256) B ≈ 264 MiB.
+
+OLD:
 
 | Engine / Mode | Insert | Disk Pre → Post | Compact | ScanCnt | ScanKV | RandGet | OnlinePut | Disk after Puts |
 |---|---|---|---|---|---|---|---|---|
@@ -77,7 +115,17 @@ fresh random bytes. Raw data is 1M × (21 + 256) B ≈ 264 MiB.
 | TreeDB fast | 2.34s | 297.8M → **280.6M** | 1.22s | 383 ns | **327 ns** | 10.35µs | 4.35µs | 723.7M |
 | TreeDB wal_on_fast | 3.21s | 301.8M → 284.6M | 884ms | 341 ns | 385 ns | 8.93µs | 6.39µs | 727.7M |
 
-## Summary
+AFTER LOCKING REDO: v0.22.10
+
+| Engine / Mode | Insert | Disk Pre -> Post | Compact | ScanCnt | ScanKV | RandGet | OnlinePut | Disk after Puts |
+|---|---|---|---|---|---|---|---|---|
+| YogaDB bulk-then-AllowReads | 408ms | 357.58M -> 357.58M | 311ms | 43.0 ns | 517.6 ns | 1.862µs | 1.306µs | 672.44M |
+| YogaDB online RW nofsync | 650ms | 409.99M -> 358.40M | 361ms | 60.0 ns | 536.1 ns | 1.77µs | 1.302µs | 716.66M |
+| TreeDB fast | 1.178s | 305.78M -> 285.96M | 2.163s | 82.1 ns | 95.8 ns | 2.76µs | 1.177µs | 726.23M |
+| TreeDB wal_on_fast | 576ms | 305.30M -> 288.61M | 1.258s | 98.9 ns | 112.9 ns | 2.054µs | 1.005µs | 727.92M |
+
+
+## Summary (OLD)
 
 | Area | Leader |
 |---|---|
@@ -96,7 +144,7 @@ rows: RandGet 38µs vs 8–10µs elsewhere, Compact 2.7s, Disk Pre 142.8M vs
 82–92M. It showed the same pattern in the previous run, so it doesn't look
 like a one-off.
 
-## Wall time vs CPU time for Put
+## Wall time vs CPU time for Put (OLD)
 
 Profile harness: `bench/put_profile_test.go`, 1M single-key overwrites
 after a 1M-key bulk load, timed through the final sync.
@@ -133,7 +181,7 @@ Where YogaDB's Put CPU goes now (256B / 21B; samples, of 2.54s / 1.71s):
   (0.15–0.22s), page encoding (0.12–0.18s), and string conversions
   (0.10–0.13s).
 
-## Remaining gaps
+## Remaining gaps (OLD)
 
 - **Key+value scan on 256B values (about 1.5µs per key).** Values sit in the
   VLOG in insertion order, so a scan does one read per value. VacuumVLOG
