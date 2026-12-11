@@ -15,7 +15,8 @@ import (
 // key in ten that batch_random wrote; 0.2s of its 1.9s was these reads).
 func TestBatchCommit_DedupReadsRunInParallel(t *testing.T) {
 	db, _ := openTestDB(t, &Config{DisableBackgroundFlush: true})
-	const n, batchN, valLen = 40_000, 8_000, 256
+	const n, batchN = 40_000, 8_000
+	valLen := bigLen(256)
 	rng := rand.New(rand.NewSource(1))
 	val := func() []byte {
 		v := make([]byte, valLen)
@@ -63,7 +64,7 @@ func TestBatchCommit_LiveCountsWithParallelBloom(t *testing.T) {
 	rng := rand.New(rand.NewSource(2))
 	live := map[string]bool{}
 	val := func() []byte {
-		v := make([]byte, 100+rng.Intn(200))
+		v := make([]byte, bigLen(100)+rng.Intn(200))
 		rng.Read(v)
 		return v
 	}

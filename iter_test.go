@@ -1693,7 +1693,7 @@ func TestFlexDB_IterFetchVAppend(t *testing.T) {
 	db, _ := openTestDB(t, nil)
 
 	big1 := makeTestValue(vlogInlineThreshold + 1)
-	big2 := makeTestValue(300)
+	big2 := makeTestValue(bigLen(300))
 	mustPutVtyp(t, db, "a_big1", big1, 7)
 	mustPut(t, db, "b_big2", big2)
 	mustPutVtyp(t, db, "c_small", "tiny", 9)
@@ -1724,7 +1724,7 @@ func TestFlexDB_IterFetchVAppend(t *testing.T) {
 				}
 				// Reused buffer with enough capacity is written in place.
 				if cap(buf) < len(want) {
-					buf = make([]byte, 0, 512)
+					buf = make([]byte, 0, max(512, len(want)))
 				}
 				got, _, _, _ = it.FetchVAppend(buf[:0])
 				if string(got) != string(want) {

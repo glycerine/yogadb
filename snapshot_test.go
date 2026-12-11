@@ -179,7 +179,7 @@ func TestSnapshotResetRangeAndMerge(t *testing.T) {
 	fs := vfs.NewMem()
 	src := snapOpen(t, fs, "src")
 	dst := snapOpen(t, fs, "merged")
-	large := bytes.Repeat([]byte("l"), 77)
+	large := bytes.Repeat([]byte("l"), bigLen(77))
 	for _, k := range []string{"a", "b", "d", "e"} {
 		snapPutTest(t, src, k, []byte(k), 1)
 	}

@@ -135,7 +135,7 @@ func TestAutoVacuumReclaimsDeletedLargeValuesAndTombstones(t *testing.T) {
 	})
 
 	const n = 80
-	large := makeTestValue(512)
+	large := makeTestValue(bigLen(512))
 	for i := 0; i < n; i++ {
 		mustPut(t, db, fmt.Sprintf("auto-vlog-%04d", i), large)
 	}

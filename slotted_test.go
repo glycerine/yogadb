@@ -487,11 +487,9 @@ func TestSlottedPage_DumpWithVLog(t *testing.T) {
 	defer vlog.close()
 
 	// Write two values to the VLOG.
-	// hmm.. these are not over 64 bytes!
-	//largeVal1 := []byte("this-is-a-large-value-stored-in-vlog-number-one")
-	//largeVal2 := []byte("second-large-value-for-vlog-testing-hello-world")
-	largeVal1 := []byte("this-is-a-large-value-stored-in-vlog-number-one901234567890123456")
-	largeVal2 := []byte("second-large-value-for-vlog-testing-hello-world901234567890123456")
+	// Each is one byte over the largest inline value.
+	largeVal1 := []byte(fmt.Sprintf("this-is-a-large-value-stored-in-vlog-number-one%0*d", bigLen(65)-47, 1))
+	largeVal2 := []byte(fmt.Sprintf("second-large-value-for-vlog-testing-hello-world%0*d", bigLen(65)-47, 2))
 
 	vp1, err := vlog.append(largeVal1, 100)
 	if err != nil {
@@ -549,10 +547,11 @@ func TestSlottedPage_DumpWithVLog(t *testing.T) {
 	if !strings.Contains(outWithVLog, "=>") {
 		t.Error("slottedPageDumpWithVLog should resolve vptrs with '=>'")
 	}
-	if !strings.Contains(outWithVLog, string(largeVal1)) {
+	// The dump shows a preview of each value: its start, at least.
+	if !strings.Contains(outWithVLog, `"this-is-a-large-value-stored-in-vlog-number-one`) {
 		t.Errorf("resolved value 1 not in output:\n%s", outWithVLog)
 	}
-	if !strings.Contains(outWithVLog, string(largeVal2)) {
+	if !strings.Contains(outWithVLog, `"second-large-value-for-vlog-testing-hello-world`) {
 		t.Errorf("resolved value 2 not in output:\n%s", outWithVLog)
 	}
 	needle := fmt.Sprintf("%dB", len(largeVal1))
@@ -572,7 +571,7 @@ func TestSlottedPage_DumpWithVLog_LargeValueTruncated(t *testing.T) {
 	defer vlog.close()
 
 	// Write a value longer than the 60-char preview limit.
-	bigVal := bytes.Repeat([]byte("X"), 200)
+	bigVal := bytes.Repeat([]byte("X"), bigLen(200))
 	vp, err := vlog.append(bigVal, 1)
 	if err != nil {
 		t.Fatal(err)
@@ -589,8 +588,8 @@ func TestSlottedPage_DumpWithVLog_LargeValueTruncated(t *testing.T) {
 	if !strings.Contains(out, "...") {
 		t.Error("expected '...' truncation for large value preview")
 	}
-	if !strings.Contains(out, "200B") {
-		t.Error("expected full byte count '200B' even when preview is truncated")
+	if !strings.Contains(out, fmt.Sprintf("%dB", bigLen(200))) {
+		t.Errorf("expected the full byte count '%dB' even when the preview is truncated", bigLen(200))
 	}
 }
 
@@ -606,7 +605,7 @@ func TestSlottedPage_DumpWithVLog_BadVPtr(t *testing.T) {
 	defer vlog.close()
 
 	kvs := []KV{
-		{Key: "bad", Vptr: VPtr{Offset: 99999, Length: 100}, Hlc: 1},
+		{Key: "bad", Vptr: VPtr{Offset: 99999, Length: uint64(bigLen(100))}, Hlc: 1},
 	}
 	encoded := slottedPageEncode(kvs)
 	out := slottedPageDumpWithVLog(encoded, vlog)

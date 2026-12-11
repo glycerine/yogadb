@@ -34,7 +34,7 @@ func openPutVLOGIOTestDB(t *testing.T) (*FlexDB, *countingVLOGFileForTest, vfs.F
 }
 
 func bigVal(key string, gen int) []byte {
-	return []byte(fmt.Sprintf("%s|gen=%d|%0200d", key, gen, gen))
+	return []byte(fmt.Sprintf("%s|gen=%d|%0*d", key, gen, bigLen(200), gen))
 }
 
 // Audit finding: an online Put of a 256B value took 10-12us. Overwriting a

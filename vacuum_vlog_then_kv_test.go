@@ -82,8 +82,8 @@ func TestVacuumVLOGCrashBeforeRenameKeepsOldVLOGReadable(t *testing.T) {
 	}
 	db := openTestDBAt(fs, t, dir, cfg)
 
-	deadVal := "dead-" + makeTestValue(256)
-	liveVal := "live-" + makeTestValue(256)
+	deadVal := "dead-" + makeTestValue(bigLen(256))
+	liveVal := "live-" + makeTestValue(bigLen(256))
 	mustPut(t, db, "a-dead", deadVal)
 	mustPut(t, db, "b-live", liveVal)
 	if err := db.Sync(); err != nil {

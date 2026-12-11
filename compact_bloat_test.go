@@ -91,7 +91,7 @@ func TestVacuumVLOGNoGarbageIsNoop(t *testing.T) {
 	defer db.Close()
 	keys := generateBenchKeysNseed(20_000, 4)
 	val := func(i int) []byte {
-		v := []byte(fmt.Sprintf(`{"i":%d,"pad":"%0200d"}`, i, i))
+		v := []byte(fmt.Sprintf(`{"i":%d,"pad":"%0*d"}`, i, bigLen(200), i))
 		return v
 	}
 	b := db.NewBatch()

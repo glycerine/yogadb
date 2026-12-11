@@ -46,8 +46,9 @@ func testVLOGHeaderRecordsCodec(t *testing.T, codec CompressCodec) {
 	}
 	vl.codec = codec
 	rng := rand.New(rand.NewSource(1))
-	comp := repeatTail64(rng, 256)
-	raw := randomBytes(rng, 256)
+	n := bigLen(256) // a VLOG value: 256 bytes at the default threshold
+	comp := repeatTail64(rng, n)
+	raw := randomBytes(rng, n)
 	vpC, err := vl.append(comp, HLC(1))
 	panicOn(err)
 	vpR, err := vl.append(raw, HLC(2))
@@ -61,23 +62,23 @@ func testVLOGHeaderRecordsCodec(t *testing.T, codec CompressCodec) {
 	if h.codec != codec || CompressCodec(binary.LittleEndian.Uint16(hdr[vlogHdrCodec:])) != codec {
 		t.Fatalf("compressible value: codec %d, want %d", h.codec, codec)
 	}
-	if h.stored >= 200 || h.stored == 0 {
-		t.Fatalf("compressible 256B value stored in %d bytes, want < 200", h.stored)
+	if h.stored >= uint64(n*200/256) || h.stored == 0 {
+		t.Fatalf("compressible %dB value stored in %d bytes, want < %d", n, h.stored, n*200/256)
 	}
 	if vpR.Offset != vpC.Offset+uint64(vlogEntryHeaderSize)+h.stored {
 		t.Fatalf("next entry at %d, want right after the stored bytes (%d)", vpR.Offset, vpC.Offset+uint64(vlogEntryHeaderSize)+h.stored)
 	}
-	if got := binary.LittleEndian.Uint64(hdr[vlogHdrLen:]); got != 256 {
-		t.Fatalf("header value length %d, want the uncompressed 256", got)
+	if got := binary.LittleEndian.Uint64(hdr[vlogHdrLen:]); got != uint64(n) {
+		t.Fatalf("header value length %d, want the uncompressed %d", got, n)
 	}
 
 	panicOn(vl.readAt(hdr, int64(vpR.Offset), "test"))
 	h, err = parseVLOGHeader(hdr, vpR)
 	panicOn(err)
-	if h.codec != CompressNone || h.stored != 256 {
-		t.Fatalf("random value: codec %d stored %d, want raw 256", h.codec, h.stored)
+	if h.codec != CompressNone || h.stored != uint64(n) {
+		t.Fatalf("random value: codec %d stored %d, want raw %d", h.codec, h.stored, n)
 	}
-	if vl.tail != int64(vpR.Offset)+vlogEntryHeaderSize+256 {
+	if vl.tail != int64(vpR.Offset)+vlogEntryHeaderSize+int64(n) {
 		t.Fatalf("tail %d", vl.tail)
 	}
 
@@ -105,7 +106,7 @@ func testVLOGHeaderRecordsCodec(t *testing.T, codec CompressCodec) {
 	panicOn(vl.readAt(hdr, int64(vpN.Offset), "test"))
 	h, err = parseVLOGHeader(hdr, vpN)
 	panicOn(err)
-	if h.codec != CompressNone || h.stored != 256 {
+	if h.codec != CompressNone || h.stored != uint64(n) {
 		t.Fatalf("CompressNone: codec %d stored %d", h.codec, h.stored)
 	}
 }
@@ -134,7 +135,7 @@ func testVLOGCompressDBRoundTrip(t *testing.T, codec CompressCodec) {
 	}
 	for i := 0; i < 50; i++ { // single Puts
 		k := fmt.Sprintf("p%05d", i)
-		v := repeatTail64(rng, 256)
+		v := repeatTail64(rng, bigLen(256))
 		put(k, v)
 		if _, err := db.Put(k, v, 0); err != nil {
 			t.Fatal(err)
@@ -144,7 +145,7 @@ func testVLOGCompressDBRoundTrip(t *testing.T, codec CompressCodec) {
 		b := db.NewBatch()
 		for i := 0; i < 10000; i++ {
 			k := fmt.Sprintf("b%05d", i)
-			v := repeatTail64(rng, 256)
+			v := repeatTail64(rng, bigLen(256))
 			put(k, v)
 			b.Set(k, v, 0)
 		}
@@ -159,7 +160,7 @@ func testVLOGCompressDBRoundTrip(t *testing.T, codec CompressCodec) {
 	b := db.NewBatch()
 	for i := 0; i < 100; i++ {
 		k := fmt.Sprintf("r%05d", i)
-		v := randomBytes(rng, 300)
+		v := randomBytes(rng, bigLen(300))
 		put(k, v)
 		b.Set(k, v, 0)
 	}
@@ -212,7 +213,7 @@ func testVLOGCompressDBRoundTrip(t *testing.T, codec CompressCodec) {
 	b = db.NewBatch()
 	for i := 0; i < 10000; i += 2 {
 		k := fmt.Sprintf("b%05d", i)
-		v := repeatTail64(rng, 256)
+		v := repeatTail64(rng, bigLen(256))
 		want[k] = v
 		b.Set(k, v, 0)
 	}

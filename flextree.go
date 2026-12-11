@@ -216,6 +216,7 @@ type FlexTree struct {
 	FlexTreePagesBytesWritten int64 // FLEXTREE.PAGES + FLEXTREE.COMMIT bytes written to disk
 	FlexTreePagesFsyncs       int64 // FLEXTREE.PAGES Sync/SyncData calls
 	FlexTreeCommitFsyncs      int64 // FLEXTREE.COMMIT Sync/SyncData calls
+	FlexTreePagesGrowths      int64 // FLEXTREE.PAGES enlargements, each one of the FlexTreePagesFsyncs
 
 	// Cumulative counters persisted in cowMeta (set by FlexDB before SyncCoW)
 	totalLogicalBytesWrit  int64 // cumulative user payload bytes (key+value)

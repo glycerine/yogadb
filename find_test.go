@@ -508,7 +508,7 @@ func TestFetchLarge_InlineValue(t *testing.T) {
 func TestFind_LazyLarge(t *testing.T) {
 	db, _ := openTestDB(t, nil)
 
-	bigVal := bytes.Repeat([]byte("x"), 200)
+	bigVal := bytes.Repeat([]byte("x"), bigLen(200))
 	_, err := db.Put("bigkey", bigVal, 0)
 	panicOn(err)
 	db.Sync()
@@ -604,7 +604,7 @@ func TestFind_LazySmall(t *testing.T) {
 	kvc2.Close()
 
 	// LAZY_SMALL|LAZY_LARGE combined with a large value
-	bigVal := bytes.Repeat([]byte("B"), 200)
+	bigVal := bytes.Repeat([]byte("B"), bigLen(200))
 	_, err = db.Put("large001", bigVal, 100)
 	panicOn(err)
 	db.Sync()

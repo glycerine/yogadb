@@ -512,7 +512,7 @@ func TestFlexDB_kv128RoundTrip(t *testing.T) {
 		{Key: string(make([]byte, 100)), Value: make([]byte, 64), Vptr: VPtr{Length: 64}, Hlc: 0x7FFFFFFFFFFFFFFF},
 		{Key: "inline-offset", Value: []byte("typed"), Vptr: VPtr{Offset: 0x12345678, Length: 5}, Hlc: 777},
 		// VPtr case with HLC
-		{Key: "big", Vptr: VPtr{Offset: 1024, Length: 256}, Hlc: 42},
+		{Key: "big", Vptr: VPtr{Offset: 1024, Length: uint64(bigLen(256))}, Hlc: 42},
 	}
 	for _, kv := range cases {
 		buf := kv128Encode(nil, kv)
@@ -2555,7 +2555,7 @@ func TestFlexDB_VacuumVLOGReturnsFlexSpaceUpdateError(t *testing.T) {
 
 func TestDeleteRange_SkipLargeValues(t *testing.T) {
 	// Values > vlogInlineThreshold (64 bytes) go to VLOG -> HasVPtr=true.
-	bigVal := makeTestValue(200)
+	bigVal := makeTestValue(bigLen(200))
 	smallVal := "small"
 
 	t.Run("memtable_only", func(t *testing.T) {
@@ -2719,7 +2719,7 @@ func TestClear(t *testing.T) {
 	})
 
 	t.Run("clear_small_only", func(t *testing.T) {
-		bigVal := makeTestValue(200)
+		bigVal := makeTestValue(bigLen(200))
 		db, _ := openTestDB(t, nil)
 		mustPut(t, db, "a", "small1")
 		mustPut(t, db, "b", bigVal)
@@ -2754,7 +2754,7 @@ func TestClear(t *testing.T) {
 	})
 
 	t.Run("clear_small_after_flush", func(t *testing.T) {
-		bigVal := makeTestValue(200)
+		bigVal := makeTestValue(bigLen(200))
 		db, _ := openTestDB(t, nil)
 		mustPut(t, db, "x", "tiny")
 		mustPut(t, db, "y", bigVal)
@@ -2874,7 +2874,7 @@ func TestLen(t *testing.T) {
 
 	t.Run("put_large_values", func(t *testing.T) {
 		db, _ := openTestDB(t, nil)
-		largeVal := make([]byte, 128) // > vlogInlineThreshold (64)
+		largeVal := make([]byte, bigLen(128)) // > vlogInlineThreshold
 		for i := range largeVal {
 			largeVal[i] = byte(i)
 		}
@@ -2900,7 +2900,7 @@ func TestLen(t *testing.T) {
 		if big, small := db.LenBigSmall(); big != 0 || small != 1 {
 			t.Fatalf("after small put: (%d,%d), want (0,1)", big, small)
 		}
-		largeVal := make([]byte, 128)
+		largeVal := make([]byte, bigLen(128))
 		db.Put(key, largeVal, 0)
 		if n := db.Len(); n != 1 {
 			t.Fatalf("Len() = %d, want 1", n)
@@ -2914,7 +2914,7 @@ func TestLen(t *testing.T) {
 	t.Run("overwrite_big_to_small", func(t *testing.T) {
 		db, _ := openTestDB(t, nil)
 		key := "mykey"
-		largeVal := make([]byte, 128)
+		largeVal := make([]byte, bigLen(128))
 		db.Put(key, largeVal, 0)
 		db.AllowReads()
 		if big, small := db.LenBigSmall(); big != 1 || small != 0 {
@@ -3011,7 +3011,7 @@ func TestLen(t *testing.T) {
 		}
 		db.AllowReads()
 		N := 30
-		largeVal := make([]byte, 128)
+		largeVal := make([]byte, bigLen(128))
 		for i := 0; i < N; i++ {
 			if i%3 == 0 {
 				db.Put(fmt.Sprintf("key%04d", i), largeVal, 0)

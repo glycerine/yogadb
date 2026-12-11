@@ -20,7 +20,7 @@ func (f *countingReadBytesFileForTest) ReadAt(p []byte, off int64) (int, error) 
 }
 
 func scanTestValue(k string, gen int) []byte {
-	return []byte(fmt.Sprintf(`{"k":"%s","gen":%d,"pad":"%0180d"}`, k, gen, gen))
+	return []byte(fmt.Sprintf(`{"k":"%s","gen":%d,"pad":"%0*d"}`, k, gen, bigLen(180), gen))
 }
 
 // loadScanTestDB bulk-loads n keys (random order) with ~220B values (VLOG).

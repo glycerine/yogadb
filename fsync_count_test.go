@@ -5,7 +5,7 @@ import "testing"
 const (
 	fsyncCountBulkTargetBytes = int64(100 << 20)
 	fsyncCountKeyLen          = 27
-	fsyncCountValLen          = 127
+	fsyncCountValLen          = vlogInlineThreshold - 64 + 127 // bigLen(127): a VLOG value
 	fsyncCountBatchSize       = 1024
 )
 
@@ -72,14 +72,16 @@ func TestAllowReadsFsyncCountAfter100MBBulkLoad(t *testing.T) {
 	if m.MemWALFsyncs != 0 {
 		t.Fatalf("MemWALFsyncs = %d, want 0; metrics: %s", m.MemWALFsyncs, m)
 	}
-	if m.FlexTreePagesFsyncs != 1 {
-		t.Fatalf("FlexTreePagesFsyncs = %d, want 1; metrics: %s", m.FlexTreePagesFsyncs, m)
+	// One fdatasync, plus a full fsync for each time the sync had to
+	// enlarge the pages file.
+	if m.FlexTreePagesFsyncs != 1+m.FlexTreePagesGrowths {
+		t.Fatalf("FlexTreePagesFsyncs = %d, want 1 + %d growths; metrics: %s", m.FlexTreePagesFsyncs, m.FlexTreePagesGrowths, m)
 	}
 	if m.FlexTreeCommitFsyncs != 1 {
 		t.Fatalf("FlexTreeCommitFsyncs = %d, want 1; metrics: %s", m.FlexTreeCommitFsyncs, m)
 	}
-	if m.TotalFsyncs != 5 {
-		t.Fatalf("TotalFsyncs = %d, want 5; metrics: %s", m.TotalFsyncs, m)
+	if m.TotalFsyncs != 5+m.FlexTreePagesGrowths {
+		t.Fatalf("TotalFsyncs = %d, want %d; metrics: %s", m.TotalFsyncs, 5+m.FlexTreePagesGrowths, m)
 	}
 	if got := uint64(db.Len()); got != count {
 		t.Fatalf("Len() = %d, want %d", got, count)

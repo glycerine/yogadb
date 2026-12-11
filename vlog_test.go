@@ -146,7 +146,7 @@ func TestValueLogReadRejectsShortReadAtCount(t *testing.T) {
 	}
 	defer vl.close()
 
-	vp, err := vl.append([]byte(makeTestValue(128)), HLC(1))
+	vp, err := vl.append([]byte(makeTestValue(bigLen(128))), HLC(1))
 	if err != nil {
 		t.Fatalf("append: %v", err)
 	}
@@ -347,7 +347,7 @@ func TestViewAscendReturnsErrorForCorruptVLOGValue(t *testing.T) {
 	db := openTestDBAt(fs, t, dir, &Config{DisableBackgroundFlush: true})
 	defer db.Close()
 
-	val := makeTestValue(256)
+	val := makeTestValue(bigLen(256))
 	mustPut(t, db, "large-corrupt", val)
 	if err := db.Sync(); err != nil {
 		t.Fatalf("Sync: %v", err)
@@ -496,14 +496,14 @@ func TestFlexDB_VLOG_VacuumBasic(t *testing.T) {
 	// Put 10 large values.
 	for i := 0; i < 10; i++ {
 		key := fmt.Sprintf("vk%02d", i)
-		mustPut(t, db, key, makeTestValue(200+i))
+		mustPut(t, db, key, makeTestValue(bigLen(200+i)))
 	}
 	db.Sync()
 
 	// Overwrite 5 of them (old values become dead).
 	for i := 0; i < 5; i++ {
 		key := fmt.Sprintf("vk%02d", i)
-		mustPut(t, db, key, makeTestValue(300+i))
+		mustPut(t, db, key, makeTestValue(bigLen(300+i)))
 	}
 	db.Sync()
 
@@ -532,13 +532,13 @@ func TestFlexDB_VLOG_VacuumBasic(t *testing.T) {
 	// Verify all live values are correct.
 	for i := 0; i < 5; i++ {
 		key := fmt.Sprintf("vk%02d", i)
-		mustGet(t, db, key, makeTestValue(300+i))
+		mustGet(t, db, key, makeTestValue(bigLen(300+i)))
 	}
 	mustMiss(t, db, "vk05")
 	mustMiss(t, db, "vk06")
 	for i := 7; i < 10; i++ {
 		key := fmt.Sprintf("vk%02d", i)
-		mustGet(t, db, key, makeTestValue(200+i))
+		mustGet(t, db, key, makeTestValue(bigLen(200+i)))
 	}
 
 	db.Close()
@@ -548,13 +548,13 @@ func TestFlexDB_VLOG_VacuumBasic(t *testing.T) {
 	defer db2.Close()
 	for i := 0; i < 5; i++ {
 		key := fmt.Sprintf("vk%02d", i)
-		mustGet(t, db2, key, makeTestValue(300+i))
+		mustGet(t, db2, key, makeTestValue(bigLen(300+i)))
 	}
 	mustMiss(t, db2, "vk05")
 	mustMiss(t, db2, "vk06")
 	for i := 7; i < 10; i++ {
 		key := fmt.Sprintf("vk%02d", i)
-		mustGet(t, db2, key, makeTestValue(200+i))
+		mustGet(t, db2, key, makeTestValue(bigLen(200+i)))
 	}
 }
 
@@ -620,7 +620,7 @@ func TestFlexDB_VLOG_DedupSameValue(t *testing.T) {
 	numKeys := 50
 	for i := 0; i < numKeys; i++ {
 		key := fmt.Sprintf("dedup_%04d", i)
-		mustPut(t, db, key, makeTestValue(200+i))
+		mustPut(t, db, key, makeTestValue(bigLen(200+i)))
 	}
 	db.Sync()
 	sizeAfterFirstWrite := db.vlog.size()
@@ -643,7 +643,7 @@ func TestFlexDB_VLOG_DedupSameValue(t *testing.T) {
 	// to FlexSpace, so Put appends new VLOG entries (no read-before-write).
 	for i := 0; i < numKeys; i++ {
 		key := fmt.Sprintf("dedup_%04d", i)
-		mustPut(t, db, key, makeTestValue(200+i))
+		mustPut(t, db, key, makeTestValue(bigLen(200+i)))
 	}
 	sizeAfterFlushedRewrite := db.vlog.size()
 	if sizeAfterFlushedRewrite != 2*sizeAfterFirstWrite {
@@ -655,7 +655,7 @@ func TestFlexDB_VLOG_DedupSameValue(t *testing.T) {
 	// dedup must skip every VLOG write.
 	for i := 0; i < numKeys; i++ {
 		key := fmt.Sprintf("dedup_%04d", i)
-		mustPut(t, db, key, makeTestValue(200+i))
+		mustPut(t, db, key, makeTestValue(bigLen(200+i)))
 	}
 	db.Sync()
 	sizeAfterSecondWrite := db.vlog.size()
@@ -680,7 +680,7 @@ func TestFlexDB_VLOG_DedupSameValue(t *testing.T) {
 	// (stored in KV.SLOT_BLOCKS / memtable) must reflect the latest write.
 	for i := 0; i < numKeys; i++ {
 		key := fmt.Sprintf("dedup_%04d", i)
-		mustGet(t, db, key, makeTestValue(200+i))
+		mustGet(t, db, key, makeTestValue(bigLen(200+i)))
 		kv, err := db.GetKV(key)
 		panicOn(err)
 		if kv == nil {
@@ -696,7 +696,7 @@ func TestFlexDB_VLOG_DedupSameValue(t *testing.T) {
 	// Now overwrite with DIFFERENT values — VLOG should grow.
 	for i := 0; i < numKeys; i++ {
 		key := fmt.Sprintf("dedup_%04d", i)
-		mustPut(t, db, key, makeTestValue(300+i))
+		mustPut(t, db, key, makeTestValue(bigLen(300+i)))
 	}
 	db.Sync()
 	sizeAfterThirdWrite := db.vlog.size()
@@ -710,7 +710,7 @@ func TestFlexDB_VLOG_DedupSameValue(t *testing.T) {
 	// Verify updated values.
 	for i := 0; i < numKeys; i++ {
 		key := fmt.Sprintf("dedup_%04d", i)
-		mustGet(t, db, key, makeTestValue(300+i))
+		mustGet(t, db, key, makeTestValue(bigLen(300+i)))
 	}
 
 	db.Close()
@@ -720,7 +720,7 @@ func TestFlexDB_VLOG_DedupSameValue(t *testing.T) {
 	defer db2.Close()
 	for i := 0; i < numKeys; i++ {
 		key := fmt.Sprintf("dedup_%04d", i)
-		mustGet(t, db2, key, makeTestValue(300+i))
+		mustGet(t, db2, key, makeTestValue(bigLen(300+i)))
 	}
 }
 
@@ -816,7 +816,7 @@ func TestValueLogScanSkipsBlake3KeepsCRC(t *testing.T) {
 	}
 	defer vl.close()
 
-	want := []byte(makeTestValue(256))
+	want := []byte(makeTestValue(bigLen(256)))
 	vp, err := vl.append(want, HLC(1))
 	if err != nil {
 		t.Fatalf("append: %v", err)

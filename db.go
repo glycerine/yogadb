@@ -2025,6 +2025,7 @@ func (db *FlexDB) resetFsyncMetricsAfterStartup() {
 		if db.ff.tree != nil {
 			atomic.StoreInt64(&db.ff.tree.FlexTreePagesFsyncs, 0)
 			atomic.StoreInt64(&db.ff.tree.FlexTreeCommitFsyncs, 0)
+			atomic.StoreInt64(&db.ff.tree.FlexTreePagesGrowths, 0)
 		}
 	}
 	if db.vlog != nil {
@@ -2136,6 +2137,7 @@ type Metrics struct {
 	REDOLogFsyncs             int64 // FLEXSPACE.REDO.LOG Sync calls after OpenFlexDB startup
 	FlexTreePagesFsyncs       int64 // FLEXTREE.PAGES Sync/SyncData calls after OpenFlexDB startup
 	FlexTreeCommitFsyncs      int64 // FLEXTREE.COMMIT Sync/SyncData calls after OpenFlexDB startup
+	FlexTreePagesGrowths      int64 // FLEXTREE.PAGES enlargements after startup; each is one of the FlexTreePagesFsyncs
 	VLOGFsyncs                int64 // LARGE.VLOG Sync calls after OpenFlexDB startup
 	TotalFsyncs               int64 // sum of tracked core-file Sync/SyncData calls after startup
 
@@ -2222,6 +2224,7 @@ func (z *Metrics) String() (r string) {
 	r += fmt.Sprintf("              REDOLogSync: %v\n", formatInt64Under(z.REDOLogFsyncs))
 	r += fmt.Sprintf("        FlexTreePagesSync: %v\n", formatInt64Under(z.FlexTreePagesFsyncs))
 	r += fmt.Sprintf("       FlexTreeCommitSync: %v\n", formatInt64Under(z.FlexTreeCommitFsyncs))
+	r += fmt.Sprintf("     FlexTreePagesGrowths: %v\n", formatInt64Under(z.FlexTreePagesGrowths))
 	r += fmt.Sprintf("                 VLOGSync: %v\n", formatInt64Under(z.VLOGFsyncs))
 	r += fmt.Sprintf("\n   -------- lifetime totals over all sessions  --------  \n")
 	r += fmt.Sprintf("    TotalLogical BytesWrit: %v\n", formatInt64Under(z.totalLogicalBytesWrit))
@@ -2281,6 +2284,7 @@ func (db *FlexDB) writeLockHeldSessionMetrics() *Metrics {
 		REDOLogFsyncs:             atomic.LoadInt64(&db.ff.REDOLogFsyncs),
 		FlexTreePagesFsyncs:       atomic.LoadInt64(&db.ff.tree.FlexTreePagesFsyncs),
 		FlexTreeCommitFsyncs:      atomic.LoadInt64(&db.ff.tree.FlexTreeCommitFsyncs),
+		FlexTreePagesGrowths:      atomic.LoadInt64(&db.ff.tree.FlexTreePagesGrowths),
 		LowBlockUtilizationPct:    db.cfg.LowBlockUtilizationPct,
 	}
 	if db.vlog != nil {
@@ -2373,6 +2377,7 @@ func (db *FlexDB) writeLockHeldFinalMetrics(kvFoot, vlogFoot int64) *Metrics {
 		REDOLogFsyncs:             atomic.LoadInt64(&db.ff.REDOLogFsyncs),
 		FlexTreePagesFsyncs:       atomic.LoadInt64(&db.ff.tree.FlexTreePagesFsyncs),
 		FlexTreeCommitFsyncs:      atomic.LoadInt64(&db.ff.tree.FlexTreeCommitFsyncs),
+		FlexTreePagesGrowths:      atomic.LoadInt64(&db.ff.tree.FlexTreePagesGrowths),
 		LowBlockUtilizationPct:    db.cfg.LowBlockUtilizationPct,
 	}
 	if db.vlog != nil {

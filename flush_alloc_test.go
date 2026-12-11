@@ -24,7 +24,7 @@ func flushAllocPerKey(t *testing.T, base, more int, appended, chunked bool) (byt
 		for i := 0; i < n; i += 1000 {
 			b := db.NewBatch()
 			for j := i; j < min(n, i+1000); j++ {
-				panicOn(b.Set(key(j), repeatTail64(rng, 256), 0))
+				panicOn(b.Set(key(j), repeatTail64(rng, bigLen(256)), 0))
 			}
 			_, err := b.Commit(false)
 			panicOn(err)

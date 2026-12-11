@@ -312,6 +312,7 @@ func (t *FlexTree) growNodesFile() {
 		panicf("cow: growNodesFile fsync: %v", err)
 	}
 	atomic.AddInt64(&t.FlexTreePagesFsyncs, 1)
+	atomic.AddInt64(&t.FlexTreePagesGrowths, 1)
 	t.nodesFileCap = newCap
 }
 
