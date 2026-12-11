@@ -1,6 +1,7 @@
 package yogadb
 
 import (
+	"math"
 	"slices"
 	"sort"
 	"strings"
@@ -84,10 +85,23 @@ func (m *memtable) shardsLen() (n int64) {
 
 func (m *memtable) shardsPut(kv KV, x bool) (old KV, replaced bool) {
 	h := xxhash.Sum64String(kv.Key)
-	old, replaced = m.shards[memShardOf(h)].ks.setH(kv, h, x)
-	if !replaced && !m.ordDirty.Load() {
-		m.ordDirty.Store(true)
+	i := memShardOf(h)
+	sh := m.shards[i]
+	old, replaced = sh.ks.setH(kv, h, x)
+	if replaced || m.ordDirty.Load() {
+		return old, replaced
 	}
+	// A new key, and ord has every other key. A writer with exclusive
+	// access (a Batch commit, most of all) adds a key that comes after
+	// them all to the end of ord, so that a load of ascending keys leaves
+	// nothing to put in order. No ordered reader runs meanwhile.
+	slot := len(sh.ks.kvs) - 1
+	if x && sh.merged == slot && (len(m.ord) == 0 || m.ordKey(m.ord[len(m.ord)-1]) < kv.Key) {
+		m.ord = append(m.ord, memOrdEnt{pfx: keyStablePrefix(kv.Key), sh: uint32(i), slot: uint32(slot)})
+		sh.merged = slot + 1
+		return old, replaced
+	}
+	m.ordDirty.Store(true)
 	return old, replaced
 }
 
@@ -112,6 +126,17 @@ func (m *memtable) ordLess(a, b memOrdEnt) bool {
 	return m.ordKey(a) < m.ordKey(b)
 }
 
+// memOrdKeepScratch is the most HLCs of scratch that a memtable keeps for
+// its next ensureOrdered. A load of millions of keys is put in order once;
+// the scratch for it is not worth holding on to.
+const memOrdKeepScratch = 1 << 16
+
+// memOrdFill is how many HLCs of a sub-table ensureOrdered copies to its
+// scratch at a time: enough that the copy reads the sub-table in a run,
+// and few enough that the keys copied are still in the cache when the
+// merge emits them.
+const memOrdFill = 32
+
 // ensureOrdered brings m.ord up to date. The caller has excluded writers.
 func (m *memtable) ensureOrdered(x bool) {
 	if !m.ordDirty.Load() {
@@ -124,31 +149,133 @@ func (m *memtable) ensureOrdered(x bool) {
 			return
 		}
 	}
-	tail := m.ordTail[:0]
+	// Put the new keys in the order they arrived. A sub-table's slots are
+	// in arrival order, and every write has an HLC, so a merge of the
+	// sub-tables by HLC is the arrival order, and costs integer
+	// comparisons only. Keys that arrived in ascending order are then
+	// already in key order, which costs one more comparison each to see,
+	// as when the memtable was one table. The keys of one Batch share an
+	// HLC, so among equal HLCs the merge goes by key: a Batch of ascending
+	// keys comes out in order too.
+	//
+	// The merge reads no key until it emits it, so it reads the keys in
+	// the order they arrived, which is the order a loader allocated them
+	// in. The HLCs of sub-table i's new keys are copied to
+	// hlcs[pos[i]:hi[i]], some at a time (fill): pos[i] is the next key to
+	// merge, got[i] the end of the HLCs copied, and next[i] the HLC at
+	// pos[i].
+	const n = memShardCount
+	const none = HLC(math.MaxInt64)
+	var slotOf, pos, got, hi [n]int
+	var next [n]HLC
+	total := 0
 	for i, sh := range m.shards {
-		kvs := sh.ks.kvs
-		for slot := sh.merged; slot < len(kvs); slot++ {
-			tail = append(tail, memOrdEnt{pfx: keyStablePrefix(kvs[slot].Key), sh: uint32(i), slot: uint32(slot)})
+		slotOf[i] = sh.merged - total // slot = index in hlcs + slotOf[i]
+		pos[i], got[i] = total, total
+		total += len(sh.ks.kvs) - sh.merged
+		hi[i] = total
+		sh.merged = len(sh.ks.kvs)
+	}
+	hlcs := m.ordHLCs
+	if cap(hlcs) < total {
+		hlcs = make([]HLC, total)
+	}
+	hlcs = hlcs[:total]
+	load := func(i int) {
+		if pos[i] == hi[i] {
+			next[i] = none
+			return
 		}
-		sh.merged = len(kvs)
-	}
-	if len(tail) > 1 {
-		m.ordSorted += len(tail)
-	}
-	slices.SortFunc(tail, func(a, b memOrdEnt) int {
-		if a.pfx != b.pfx {
-			if a.pfx < b.pfx {
-				return -1
+		if pos[i] == got[i] {
+			end := min(hi[i], got[i]+memOrdFill)
+			kvs := m.shards[i].ks.kvs[got[i]+slotOf[i] : end+slotOf[i]]
+			for j := range kvs {
+				hlcs[got[i]+j] = kvs[j].Hlc
 			}
-			return 1
+			got[i] = end
 		}
-		return strings.Compare(m.ordKey(a), m.ordKey(b))
-	})
+		next[i] = hlcs[pos[i]]
+	}
+	ent := func(i, at int) memOrdEnt {
+		slot := at + slotOf[i]
+		return memOrdEnt{pfx: keyStablePrefix(m.shards[i].ks.kvs[slot].Key), sh: uint32(i), slot: uint32(slot)}
+	}
+	// tree[1] is the sub-table whose next key arrived first: node k holds
+	// the earlier of its children 2k and 2k+1, and leaf n+i is sub-table i.
+	var tree [2 * n]int32
+	// Which sub-table goes first is as good as random, so the common case
+	// is written for the compiler to make a conditional move of, not a
+	// branch.
+	earlier := func(a, b int32) int32 {
+		na, nb := next[a], next[b]
+		w := a
+		if nb < na {
+			w = b
+		}
+		if nb == na && na != none && m.ordLess(ent(int(b), pos[b]), ent(int(a), pos[a])) {
+			w = b
+		}
+		return w
+	}
+	for i := 0; i < n; i++ {
+		load(i)
+		tree[n+i] = int32(i)
+	}
+	for k := n - 1; k >= 1; k-- {
+		tree[k] = earlier(tree[2*k], tree[2*k+1])
+	}
+	tail := m.ordTail[:0]
+	if cap(tail) < total {
+		tail = make([]memOrdEnt, 0, total)
+	}
+	disorder := 0
+	for len(tail) < total {
+		w := int(tree[1])
+		e := ent(w, pos[w])
+		if len(tail) > 0 && !m.ordLess(tail[len(tail)-1], e) {
+			// Keys that did not arrive in order have to be sorted. When
+			// only a few are out of place the arrival order is still
+			// the best input for the sort. When many are, it is no use,
+			// and the merge stops.
+			disorder++
+			if disorder > 16 && disorder*8 > len(tail) {
+				break
+			}
+		}
+		tail = append(tail, e)
+		pos[w]++
+		load(w)
+		for k := (n + w) / 2; k >= 1; k /= 2 {
+			tree[k] = earlier(tree[2*k], tree[2*k+1])
+		}
+	}
+	if disorder > 0 {
+		for i := 0; i < n; i++ {
+			for at := pos[i]; at < hi[i]; at++ {
+				tail = append(tail, ent(i, at))
+			}
+		}
+		m.ordSorted += len(tail)
+		slices.SortFunc(tail, func(a, b memOrdEnt) int {
+			if a.pfx != b.pfx {
+				if a.pfx < b.pfx {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(m.ordKey(a), m.ordKey(b))
+		})
+	}
+	if cap(hlcs) > memOrdKeepScratch {
+		hlcs = nil
+	}
+	m.ordHLCs = hlcs[:0]
+
 	head := m.ord
 	switch {
-	case len(head) == 0:
-		m.ord = append(head, tail...)
 	case len(tail) == 0:
+	case len(head) == 0:
+		m.ord, tail = tail, head
 	case m.ordLess(head[len(head)-1], tail[0]):
 		m.ord = append(head, tail...)
 	default:

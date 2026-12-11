@@ -63,6 +63,96 @@ func TestMemtableOrder_AscendingPutsNeedNoSort(t *testing.T) {
 	}
 }
 
+// The same for a load in Batches. A Batch commit has exclusive access and
+// adds ascending keys to the end of the index as it goes. When it cannot,
+// because Puts came just before it, the keys wait for the next ordered
+// read like any others; and since the keys of one Batch share an HLC, the
+// HLC alone does not say in what order those arrived.
+func TestMemtableOrder_AscendingBatchesNeedNoSort(t *testing.T) {
+	for _, putFirst := range []bool{false, true} {
+		db := memOrderOpen(t)
+		const n, per = 50000, 1000
+		want := 0
+		for round := 0; round < 2; round++ {
+			if putFirst {
+				// sorts just before the round's first Batch key
+				mustPut(t, db, memOrderKey(round * n)[:11], "v")
+				want++
+			}
+			for i := round * n; i < (round+1)*n; i += per {
+				b := db.NewBatch()
+				for j := i; j < i+per; j++ {
+					panicOn(b.Set(memOrderKey(j), []byte("v"), 0))
+				}
+				_, err := b.Commit(false)
+				panicOn(err)
+			}
+			// a few single Puts after the Batches, still ascending
+			mustPut(t, db, memOrderKey((round+1)*n-1)+"a", "v")
+			mustPut(t, db, memOrderKey((round+1)*n-1)+"b", "v")
+			want += n + 2
+			kvc, _, err := db.Find(GTE, memOrderKey(round*n+500))
+			if err != nil || kvc == nil || kvc.Key != memOrderKey(round*n+500) {
+				t.Fatalf("putFirst=%v round %d: Find(GTE) = %v, %v", putFirst, round, kvc, err)
+			}
+			kvc.Close()
+			if got := db.mt.ordSorted; got != 0 {
+				t.Fatalf("putFirst=%v round %d: %d keys went through a comparison sort, want 0", putFirst, round, got)
+			}
+		}
+		count := 0
+		prev := ""
+		panicOn(db.View(func(ro *ReadOnlyTx) error {
+			ro.Ascend("", func(key string, value []byte, vtyp uint64, hlc HLC) bool {
+				if key <= prev {
+					t.Fatalf("putFirst=%v: scan returned %s after %s", putFirst, key, prev)
+				}
+				prev = key
+				count++
+				return true
+			})
+			return nil
+		}))
+		if count != want {
+			t.Fatalf("putFirst=%v: scan returned %d keys, want %d", putFirst, count, want)
+		}
+		db.Close()
+	}
+}
+
+// A few keys out of place among ascending ones are not a reason to give
+// up on the arrival order, and many are: either way the scan is right.
+func TestMemtableOrder_SortsWhenOutOfOrder(t *testing.T) {
+	for _, late := range []int{1, 2000} {
+		db := memOrderOpen(t)
+		const n = 20000
+		for i := late; i < n; i++ {
+			mustPut(t, db, memOrderKey(i), "v")
+		}
+		for i := late - 1; i >= 0; i-- {
+			mustPut(t, db, memOrderKey(i), "v")
+		}
+		count := 0
+		panicOn(db.View(func(ro *ReadOnlyTx) error {
+			ro.Ascend("", func(key string, value []byte, vtyp uint64, hlc HLC) bool {
+				if key != memOrderKey(count) {
+					t.Fatalf("late=%d: scan position %d is %s", late, count, key)
+				}
+				count++
+				return true
+			})
+			return nil
+		}))
+		if count != n {
+			t.Fatalf("late=%d: scan returned %d keys, want %d", late, count, n)
+		}
+		if got := db.mt.ordSorted; got != n {
+			t.Fatalf("late=%d: %d keys went through a comparison sort, want %d", late, got, n)
+		}
+		db.Close()
+	}
+}
+
 // Whatever order keys are put in, and however the Puts are interleaved
 // with scans, a scan returns every live key once, in key order, and seeks
 // land where they should.
@@ -181,8 +271,17 @@ func TestMemtableOrder_ScansMatchModel(t *testing.T) {
 					k := memOrderKey(perm[rng.IntN(step+1)])
 					panicOn(db.Delete(k))
 					delete(model, k)
+				case step%53 == 7: // a Batch of new keys just after this one
+					b := db.NewBatch()
+					for j := 0; j < 5; j++ {
+						k := fmt.Sprintf("%s~%d", memOrderKey(i), j)
+						panicOn(b.Set(k, []byte(v), 0))
+						model[k] = v
+					}
+					_, err := b.Commit(false)
+					panicOn(err)
 				}
-				if step == len(perm)/3 || step == len(perm)/3+1 || step == 2*len(perm)/3 {
+				if step == len(perm)/3 || step == len(perm)/3+1 || step == 2*len(perm)/3 || step%2500 == 60 {
 					check(fmt.Sprintf("after %d Puts", step+1))
 				}
 			}
@@ -197,7 +296,7 @@ func TestMemtableOrder_ScansMatchModel(t *testing.T) {
 // keys of a load scannable: the first ordered read after the Puts.
 func BenchmarkFirstScanAfterPuts(b *testing.B) {
 	const n = 500000
-	for _, order := range []string{"ascending", "random"} {
+	for _, order := range []string{"ascending", "ascending batches", "random"} {
 		b.Run(order, func(b *testing.B) {
 			keys := make([]string, n)
 			for i := range keys {
@@ -210,9 +309,20 @@ func BenchmarkFirstScanAfterPuts(b *testing.B) {
 			var total time.Duration
 			for i := 0; i < b.N; i++ {
 				db := memOrderOpen(b)
-				for _, k := range keys {
-					if _, err := db.Put(k, val, 0); err != nil {
-						b.Fatal(err)
+				if order == "ascending batches" {
+					for lo := 0; lo < n; lo += 10000 {
+						batch := db.NewBatch()
+						for _, k := range keys[lo : lo+10000] {
+							panicOn(batch.Set(k, val, 0))
+						}
+						_, err := batch.Commit(false)
+						panicOn(err)
+					}
+				} else {
+					for _, k := range keys {
+						if _, err := db.Put(k, val, 0); err != nil {
+							b.Fatal(err)
+						}
 					}
 				}
 				t0 := time.Now()
