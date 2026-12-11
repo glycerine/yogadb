@@ -230,6 +230,10 @@ func (s *keyStable) appendKeyCommon(h uint64) (slotIdx int) {
 		s.ensureHeadmap()
 	}
 	slotIdx = len(s.kvs)
+	if slotIdx == cap(s.kvs) || slotIdx == cap(s.hashes) ||
+		slotIdx == cap(s.nextSameHash) || len(s.sorted) == cap(s.sorted) {
+		s.growSlots()
+	}
 	s.kvs = append(s.kvs, KV{})
 	s.hashes = append(s.hashes, h)
 	s.nextSameHash = append(s.nextSameHash, -1)
@@ -247,6 +251,25 @@ func (s *keyStable) appendKeyCommon(h uint64) (slotIdx int) {
 	s.sorted = append(s.sorted, slotIdx)
 	s.sortedDirty = true
 	return slotIdx
+}
+
+// growSlots doubles the capacity of the per-slot slices. append would add
+// only a quarter at a time at these sizes, and copy everything each time:
+// filling a sub-table allocated five times what it holds.
+func (s *keyStable) growSlots() {
+	c := max(2*cap(s.kvs), 64)
+	kvs := make([]KV, len(s.kvs), c)
+	copy(kvs, s.kvs)
+	s.kvs = kvs
+	hashes := make([]uint64, len(s.hashes), c)
+	copy(hashes, s.hashes)
+	s.hashes = hashes
+	next := make([]int, len(s.nextSameHash), c)
+	copy(next, s.nextSameHash)
+	s.nextSameHash = next
+	sorted := make([]int, len(s.sorted), max(c, 2*cap(s.sorted)))
+	copy(sorted, s.sorted)
+	s.sorted = sorted
 }
 
 // internal: mu or x hold is already handled by our caller.
