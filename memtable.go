@@ -39,6 +39,11 @@ type memtable struct {
 	// metric to update for observability
 	memWalBytesWritten *int64 // points to FlexDB.WALBytesWritten (nil if standalone)
 	memWalFsyncs       *int64 // points to FlexDB.MemWALFsyncs (nil if standalone)
+
+	// beforeWALWrite, if set, runs before buffered WAL records are written
+	// to the file. FlexDB uses it to push buffered VLOG entries to the OS
+	// first, so a WAL record never references VLOG bytes that were lost.
+	beforeWALWrite func() error
 }
 
 func newMemtable(memWalFD vfs.File) *memtable {
@@ -389,6 +394,11 @@ func appendMsgpackByteSlice(dst []byte, b []byte) []byte {
 func (m *memtable) logFlushLocked() error {
 	if len(m.memWalBuf) == 0 {
 		return nil
+	}
+	if m.beforeWALWrite != nil {
+		if err := m.beforeWALWrite(); err != nil {
+			return fmt.Errorf("memtable WAL pre-write hook: %w", err)
+		}
 	}
 	nw, err := m.memWalFD.WriteAt(m.memWalBuf, m.memWalWriteOffset)
 	if err != nil {

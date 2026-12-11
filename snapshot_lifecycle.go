@@ -160,6 +160,9 @@ func (db *FlexDB) reopenSnapshotFiles(readOnly bool) error {
 	return db.bindSnapshotFiles(readOnly, true)
 }
 func (db *FlexDB) bindSnapshotFiles(readOnly, closeOld bool) error {
+	if err := db.flushVLOGBuf(); err != nil {
+		return err
+	}
 	targets := [...]*vfs.File{&db.ff.fdKV128blocks, &db.ff.tree.nodeFD, &db.ff.tree.metaFD, &db.ff.redoLogFD, &db.mt.memWalFD, &db.vlog.fd}
 	var replacement [len(snapshotFiles)]vfs.File
 	for i, name := range snapshotFiles {
@@ -516,6 +519,7 @@ func (db *FlexDB) reloadInstalled(st snapshotState, next *FlexDB) error {
 		return err
 	}
 	db.ff, db.tree, db.cache, db.vlog = next.ff, next.tree, next.cache, next.vlog
+	db.installVLOGOrderingHooks()
 	db.cache.db = db
 	for i := range db.cache.partitions {
 		db.cache.partitions[i].db = db

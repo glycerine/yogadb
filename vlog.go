@@ -87,7 +87,20 @@ type valueLog struct {
 	vfs  vfs.FS
 	fd   vfs.File
 	mu   sync.Mutex // protects writes (appends are serialized)
-	tail int64      // next write offset (also = file size)
+	tail int64      // next write offset (logical end: file size + len(wbuf))
+
+	// wbuf buffers single-entry appends (Put) so each one does not cost a
+	// pwrite syscall. wbuf holds the entries for file offsets
+	// [wbufOff, tail). It is written out (flushBufLocked) before any fsync,
+	// before batch or very large appends, on close, and - via hooks installed
+	// by FlexDB - before any memtable WAL write and any FlexSpace sync, so no
+	// persisted VPtr can reference bytes that never reached the OS.
+	// wbufOff only grows; data below it is always in the file, so readers
+	// check it lock-free and take mu only for offsets that may be buffered.
+	// Writers mutate wbuf holding mu, or holding the exclusive FlexDB lock
+	// (x == true) which excludes all readers.
+	wbuf    []byte
+	wbufOff atomic.Int64
 
 	batchBuf       []byte
 	batchB3s       [][32]byte
@@ -112,11 +125,75 @@ func openValueLog(path string, fs vfs.FS) (*valueLog, error) {
 		fd.Close()
 		return nil, fmt.Errorf("vlog: stat %s: %w", path, err)
 	}
-	return &valueLog{
+	vl := &valueLog{
 		vfs:  fs,
 		fd:   fd,
 		tail: fi.Size(),
-	}, nil
+	}
+	vl.wbufOff.Store(vl.tail)
+	return vl, nil
+}
+
+// vlogWriteBufCap bounds the single-entry append buffer.
+const vlogWriteBufCap = 1 << 20
+
+// flushBuf writes any buffered entries to the file (no fsync).
+func (vl *valueLog) flushBuf() error {
+	vl.mu.Lock()
+	defer vl.mu.Unlock()
+	return vl.flushBufLocked()
+}
+
+// flushBufLocked writes buffered entries to the file. Caller holds mu or the
+// exclusive FlexDB lock.
+func (vl *valueLog) flushBufLocked() error {
+	if len(vl.wbuf) == 0 {
+		return nil
+	}
+	off := vl.wbufOff.Load()
+	if err := writeAtFull(vl.fd, vl.wbuf, off, "vlog buffered"); err != nil {
+		return err
+	}
+	vl.wbufOff.Store(off + int64(len(vl.wbuf)))
+	vl.wbuf = vl.wbuf[:0]
+	return nil
+}
+
+// readAt fills buf from file offset off, serving entries that are still
+// in the append buffer. Safe for concurrent readers.
+func (vl *valueLog) readAt(buf []byte, off int64, what string) error {
+	if off+int64(len(buf)) <= vl.wbufOff.Load() {
+		return readAtFull(vl.fd, buf, off, what)
+	}
+	vl.mu.Lock()
+	if ok := vl.copyFromBufLocked(buf, off); ok {
+		vl.mu.Unlock()
+		return nil
+	}
+	vl.mu.Unlock()
+	return readAtFull(vl.fd, buf, off, what)
+}
+
+// readAtLocked is readAt for callers that already hold mu (or the exclusive
+// FlexDB lock).
+func (vl *valueLog) readAtLocked(buf []byte, off int64, what string) error {
+	if vl.copyFromBufLocked(buf, off) {
+		return nil
+	}
+	return readAtFull(vl.fd, buf, off, what)
+}
+
+func (vl *valueLog) copyFromBufLocked(buf []byte, off int64) bool {
+	start := vl.wbufOff.Load()
+	if len(vl.wbuf) == 0 || off < start {
+		return false
+	}
+	rel := off - start
+	if rel+int64(len(buf)) > int64(len(vl.wbuf)) {
+		return false
+	}
+	copy(buf, vl.wbuf[rel:])
+	return true
 }
 
 // append writes a value to the VLOG and returns a VPtr.
@@ -144,16 +221,28 @@ func (vl *valueLog) appendLockedWithHash(value []byte, hlc HLC, b3 [32]byte) (VP
 	// Entry: [hdrCRC][HLC][length][valCRC][blake3][value...]
 	offset := vl.tail
 	if len(value) > vlogDirectWrite {
+		if err := vl.flushBufLocked(); err != nil {
+			return VPtr{}, err
+		}
 		if err := vl.writeEntryDirect(value, hlc, b3, offset); err != nil {
 			return VPtr{}, err
 		}
+		vl.wbufOff.Store(offset + int64(entrySize))
 	} else {
-		buf := make([]byte, entrySize)
-		encodeVLOGHeader(buf[:vlogEntryHeaderSize], value, hlc, b3)
-		copy(buf[vlogEntryHeaderSize:], value)
-		if err := writeAtFull(vl.fd, buf, offset, "vlog"); err != nil {
-			return VPtr{}, err
+		if len(vl.wbuf)+entrySize > vlogWriteBufCap {
+			if err := vl.flushBufLocked(); err != nil {
+				return VPtr{}, err
+			}
 		}
+		if len(vl.wbuf) == 0 {
+			// The file may have been extended directly (batch appends,
+			// snapshot staging); the buffer always starts at the tail.
+			vl.wbufOff.Store(offset)
+			if vl.wbuf == nil {
+				vl.wbuf = make([]byte, 0, vlogWriteBufCap)
+			}
+		}
+		vl.wbuf = appendVLOGEntryToBuffer(vl.wbuf, value, hlc, b3)
 	}
 	atomic.AddInt64(&vl.VLOGBytesWritten, int64(entrySize))
 	vl.tail = offset + int64(entrySize)
@@ -254,7 +343,7 @@ func (vl *valueLog) appendDedupAndSyncLocked(value []byte, hlc HLC, oldVP VPtr, 
 	// Check if old entry has the same blake3. Length match is implied by
 	// the caller only calling us when oldVP.Length == len(value).
 	if oldVP.Length > 0 {
-		oldB3, err := vl.readBlake3(oldVP)
+		oldB3, err := vl.readBlake3Locked(oldVP)
 		if err == nil && newB3 == oldB3 {
 			// Value unchanged - reuse old VPtr, skip VLOG write.
 			return oldVP, true, nil
@@ -298,6 +387,9 @@ func (vl *valueLog) appendBatchDedupAndSyncLocked(values [][]byte, hlc HLC, oldV
 		b3s[i] = blake3checksum32(v)
 	}
 
+	if err := vl.flushBufLocked(); err != nil {
+		return nil, 0, err
+	}
 	ptrs := make([]VPtr, len(values))
 	dedupHits := 0
 	startOffset := vl.tail
@@ -376,6 +468,7 @@ func (vl *valueLog) appendBatchDedupAndSyncLocked(values [][]byte, hlc HLC, oldV
 	if written > 0 {
 		atomic.AddInt64(&vl.VLOGBytesWritten, written)
 		vl.tail = at
+		vl.wbufOff.Store(at)
 	}
 	if written > 0 && !skipSync {
 		if err := vl.syncFile(); err != nil {
@@ -434,7 +527,7 @@ func (vl *valueLog) markBatchDedupHits(values [][]byte, b3s [][32]byte, oldVPs [
 		}
 
 		for j := start; j < i; j++ {
-			oldB3, err := vl.readBlake3(oldVPs[j])
+			oldB3, err := vl.readBlake3Locked(oldVPs[j])
 			if err == nil && b3s[j] == oldB3 {
 				dedup[j] = true
 			}
@@ -525,7 +618,7 @@ func (vl *valueLog) read(vp VPtr) ([]byte, error) {
 	entrySize := vlogEntryHeaderSize + int(vp.Length)
 	buf := make([]byte, entrySize)
 
-	if err := readAtFull(vl.fd, buf, int64(vp.Offset), "vlog"); err != nil {
+	if err := vl.readAt(buf, int64(vp.Offset), "vlog"); err != nil {
 		return nil, err
 	}
 
@@ -564,11 +657,24 @@ func (vl *valueLog) read(vp VPtr) ([]byte, error) {
 // dedup checks: if the blake3 of the new value matches, we can skip the write.
 func (vl *valueLog) readBlake3(vp VPtr) ([32]byte, error) {
 	var hdr [vlogEntryHeaderSize]byte
-	var b3 [32]byte
-
-	if err := readAtFull(vl.fd, hdr[:], int64(vp.Offset), "vlog readBlake3"); err != nil {
-		return b3, err
+	if err := vl.readAt(hdr[:], int64(vp.Offset), "vlog readBlake3"); err != nil {
+		return [32]byte{}, err
 	}
+	return vlogHeaderBlake3(hdr[:], vp)
+}
+
+// readBlake3Locked is readBlake3 for callers holding mu or the exclusive
+// FlexDB lock.
+func (vl *valueLog) readBlake3Locked(vp VPtr) ([32]byte, error) {
+	var hdr [vlogEntryHeaderSize]byte
+	if err := vl.readAtLocked(hdr[:], int64(vp.Offset), "vlog readBlake3"); err != nil {
+		return [32]byte{}, err
+	}
+	return vlogHeaderBlake3(hdr[:], vp)
+}
+
+func vlogHeaderBlake3(hdr []byte, vp VPtr) ([32]byte, error) {
+	var b3 [32]byte
 
 	// Verify hdrCRC before trusting the blake3 bytes.
 	storedHdrCRC := binary.LittleEndian.Uint32(hdr[0:4])
@@ -587,6 +693,9 @@ func (vl *valueLog) sync() error {
 }
 
 func (vl *valueLog) syncFile() error {
+	if err := vl.flushBufLocked(); err != nil {
+		return err
+	}
 	if err := vl.fd.Sync(); err != nil {
 		return err
 	}
@@ -604,6 +713,9 @@ func (vl *valueLog) close() (onDiskFootprintBytes int64, err error) {
 func (vl *valueLog) closeLocked() (onDiskFootprintBytes int64, err error) {
 	if vl.fd == nil || isNil(vl.fd) {
 		return vl.tail, nil
+	}
+	if err := vl.flushBufLocked(); err != nil {
+		return 0, err
 	}
 	onDiskFootprintBytes = mustStatFileSize(vl.fd)
 	err = vl.fd.Close()
@@ -639,5 +751,7 @@ func (vl *valueLog) reopen(path string) error {
 	}
 	vl.fd = fd
 	vl.tail = fi.Size()
+	vl.wbuf = vl.wbuf[:0]
+	vl.wbufOff.Store(vl.tail)
 	return nil
 }

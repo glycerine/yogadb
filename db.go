@@ -450,7 +450,13 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 						return s.puts[largeIndices[lookupOrder[i]]].Key < s.puts[largeIndices[lookupOrder[j]]].Key
 					})
 					for _, j := range lookupOrder {
-						oldKV, oldFound, oldVP := db.lookupOldKVAndVPtrWithHintNoBloom(s.puts[largeIndices[j]].Key, &nh, x)
+						// Batch commits keep full dedup (unlike single-key
+						// Put): the lookup is needed for key counting anyway,
+						// and re-loading the same data yields adjacent old
+						// VPtrs whose headers markBatchDedupHits reads in
+						// coalesced spans, so identical reloads stay cheap and
+						// do not grow the VLOG.
+						oldKV, oldFound, oldVP, _ := db.lookupOldKVAndVPtrWithHintNoBloom(s.puts[largeIndices[j]].Key, &nh, x)
 						oldVPs[j] = oldVP
 						if oldFound {
 							largeOldStates[j] = kvToState(oldKV)
@@ -1458,30 +1464,25 @@ func (db *FlexDB) lookupOldKVAndVPtrNoBloom(key string, x bool) (KV, bool, VPtr)
 	return kv, ok, VPtr{}
 }
 
-func (db *FlexDB) lookupOldKVAndVPtrWithHint(key string, nh *memSparseIndexTreeHandler, x bool) (KV, bool, VPtr) {
-	if !db.keyBloomMayExistLocked(key, x) {
-		return KV{}, false, VPtr{}
-	}
-	return db.lookupOldKVAndVPtrWithHintNoBloom(key, nh, x)
-}
-
-func (db *FlexDB) lookupOldKVAndVPtrWithHintNoBloom(key string, nh *memSparseIndexTreeHandler, x bool) (KV, bool, VPtr) {
+// lookupOldKVAndVPtrWithHintNoBloom returns the key's current version from
+// the memtable or else FlexSpace; fromMem reports which.
+func (db *FlexDB) lookupOldKVAndVPtrWithHintNoBloom(key string, nh *memSparseIndexTreeHandler, x bool) (kv KV, found bool, vp VPtr, fromMem bool) {
 	// Check memtable first (most likely hit for repeated overwrites).
 	if kv, ok := db.mt.get(key, x); ok {
 		if kv.HasVPtr() {
-			return kv, true, kv.Vptr
+			return kv, true, kv.Vptr, true
 		}
-		return kv, true, VPtr{}
+		return kv, true, VPtr{}, true
 	}
-	// Check FlexSpace (loads interval cache if needed).
+	// Check FlexSpace.
 	if db.ff.Size() == 0 {
-		return KV{}, false, VPtr{}
+		return KV{}, false, VPtr{}, false
 	}
 	kv, ok, _ := db.getPassthroughKVWithHint(key, nh, x)
 	if ok && kv.HasVPtr() {
-		return kv, true, kv.Vptr
+		return kv, true, kv.Vptr, false
 	}
-	return kv, ok, VPtr{}
+	return kv, ok, VPtr{}, false
 }
 
 // lookupOldFlexSpaceVPtr searches only the already-materialized FlexSpace.
@@ -1788,6 +1789,7 @@ func openFlexEngine(path string, cfg Config, fs vfs.FS, passive bool) (*FlexDB, 
 		db.cache.partitions[i].db = db
 	}
 	db.mt = *newMemtableWithKind(walFD, cfg.MemtableKind)
+	db.installVLOGOrderingHooks()
 	db.mt.memWalBytesWritten = &db.MemWALBytesWritten
 	db.mt.memWalFsyncs = &db.MemWALFsyncs
 
@@ -3765,12 +3767,30 @@ func (db *FlexDB) writeLockHeldPutWithHook(beforeWrite func() error, key string,
 		kv.Vptr.Length = rawVlenTombstone
 	}
 
+	// For a large value, the key's previous version is looked up once,
+	// here, and reused below for the key counters and auto-vacuum
+	// accounting (which need it anyway) instead of probing FlexSpace twice.
+	var flexOldKV KV
+	var flexOldFound, flexOldLooked bool
 	if db.vlog != nil && value != nil && len(value) > vlogInlineThreshold {
-		// Look up old VPtr for blake3 dedup. Check memtable first (cheap),
-		// then FlexSpace (loads interval cache). If the old value has the
-		// same blake3 checksum, we reuse the old VPtr and skip the VLOG write.
+		// Blake3 dedup against the old VLOG entry is attempted only when the
+		// old version is still in the memtable (a hot rewrite). An old
+		// version already flushed to FlexSpace is not deduped: reading its
+		// VLOG header costs a random read on every overwrite to save a write
+		// only in the rare unchanged-value case; an unchanged rewrite there
+		// leaves a dead VLOG entry that VacuumVLOG reclaims.
 		// See "HLC STALENESS IN VLOG HEADERS" in vlog.go.
-		oldVP := db.lookupOldVPtr(key, x)
+		var oldVP VPtr
+		if memOld, ok := db.mt.get(key, x); ok {
+			if memOld.HasVPtr() {
+				oldVP = memOld.Vptr
+			}
+		} else if db.ff.Size() != 0 && db.keyBloomMayExistLocked(key, x) {
+			flexOldKV, flexOldFound, _ = db.getPassthroughKV(key, x)
+			flexOldLooked = true
+		} else {
+			flexOldLooked = true // known absent from FlexSpace
+		}
 		vp, _, err := db.vlog.appendDedupAndSync(value, hlcVal, oldVP, db.cfg.OmitMemWalFsync, x)
 		if err != nil {
 			return 0, fmt.Errorf("flexdb: vlog append: %w", err)
@@ -3838,6 +3858,11 @@ func (db *FlexDB) writeLockHeldPutWithHook(beforeWrite func() error, key string,
 	oldKVFound := replaced
 	if replaced {
 		oldState = kvToState(old)
+	} else if flexOldLooked {
+		oldKV, oldKVFound = flexOldKV, flexOldFound
+		if oldKVFound {
+			oldState = kvToState(oldKV)
+		}
 	} else {
 		if db.ff.Size() != 0 && db.keyBloomMayExistLocked(key, x) {
 			var getErr error
@@ -4642,6 +4667,7 @@ func (db *FlexDB) writeLockHeldDeleteAll() error {
 		return fmt.Errorf("yogadb: DeleteAll: reopen FlexSpace: %w", err)
 	}
 	db.ff = ff
+	db.installVLOGOrderingHooks()
 
 	// 6. Reinitialize sparse index tree and cache.
 	db.tree = memSparseIndexTreeCreate()
@@ -6708,4 +6734,24 @@ func (db *FlexDB) AllowReads() {
 	}
 	db.allowReads.Store(true)
 	db.startFlushWorkerLocked()
+}
+
+// flushVLOGBuf writes buffered VLOG appends to the file (no fsync).
+func (db *FlexDB) flushVLOGBuf() error {
+	if db.vlog == nil {
+		return nil
+	}
+	return db.vlog.flushBuf()
+}
+
+// installVLOGOrderingHooks makes the memtable WAL and FlexSpace push buffered
+// VLOG appends to the OS before they persist anything that may reference
+// them. The hooks read db.vlog / db.ff at call time, so they survive VLOG
+// vacuum and snapshot restore swapping those objects; reinstall after
+// replacing db.ff.
+func (db *FlexDB) installVLOGOrderingHooks() {
+	db.mt.beforeWALWrite = db.flushVLOGBuf
+	if db.ff != nil {
+		db.ff.beforeSync = func() { panicOn(db.flushVLOGBuf()) }
+	}
 }

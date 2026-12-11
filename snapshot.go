@@ -330,6 +330,10 @@ func snapshotIOError(errp *error) {
 }
 
 func openSnapshotStorage(db *FlexDB, state snapshotState, root snapshotRoot) (*activeSnapshot, error) {
+	// Snapshot machinery reads and wraps db.vlog.fd and db.vlog.tail directly.
+	if err := db.flushVLOGBuf(); err != nil {
+		return nil, err
+	}
 	if root.ID != state.ID || !validSnapshotID(state.ID) || state.SegmentSize <= 0 || state.SegmentSize > 1<<32 || root.Address < 0 || root.Address > root.Pages || root.Changes < 0 || root.Values < 0 || root.Pages < 0 || root.Groups < 0 || root.Big < 0 || root.Small < 0 {
 		return nil, errors.New("invalid snapshot storage descriptor")
 	}

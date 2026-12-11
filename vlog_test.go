@@ -97,7 +97,12 @@ func TestValueLogAppendRejectsShortWriteAt(t *testing.T) {
 	defer vl.close()
 	vl.fd = shortWriteAtFileForTest{File: vl.fd}
 
+	// Small appends are buffered; the short write surfaces when the buffer
+	// is written out (before any WAL write, FlexSpace sync, or fsync).
 	_, err = vl.append([]byte(makeTestValue(128)), HLC(1))
+	if err == nil {
+		err = vl.flushBuf()
+	}
 	if err == nil {
 		t.Fatal("valueLog.append accepted a short WriteAt with nil error")
 	}
@@ -143,6 +148,7 @@ func TestValueLogReadRejectsShortReadAtCount(t *testing.T) {
 	if err != nil {
 		t.Fatalf("append: %v", err)
 	}
+	panicOn(vl.flushBuf()) // so the read goes to the file, not the append buffer
 	vl.fd = shortCountReadAtFileForTest{File: vl.fd}
 
 	const x = false
@@ -598,12 +604,15 @@ func TestVacuumVLOGTruncatesStaleTempFile(t *testing.T) {
 	mustMiss(t, db, "dead")
 }
 
-// TestFlexDB_VLOG_DedupSameValue verifies that overwriting keys with the
-// same large value does NOT grow the VLOG. The blake3 checksum in the VLOG
-// header is used to detect identical values and skip the write.
+// TestFlexDB_VLOG_DedupSameValue verifies single-key Put dedup: rewriting a
+// key with the same large value does NOT grow the VLOG while the previous
+// version is still in the memtable (the blake3 in the VLOG header detects
+// the identical value). Against a version already flushed to FlexSpace,
+// Put does not dedup (that would cost a random VLOG header read on every
+// overwrite); the duplicate entry is dead space that VacuumVLOG reclaims.
 func TestFlexDB_VLOG_DedupSameValue(t *testing.T) {
 	fs, dir := newTestFS(t)
-	db := openTestDBAt(fs, t, dir, nil)
+	db := openTestDBAt(fs, t, dir, &Config{DisableBackgroundFlush: true})
 
 	// Write 50 keys with large values (> vlogInlineThreshold).
 	numKeys := 50
@@ -628,20 +637,41 @@ func TestFlexDB_VLOG_DedupSameValue(t *testing.T) {
 		kv.Close()
 	}
 
-	// Overwrite ALL keys with the SAME values. The VLOG should NOT grow
-	// because blake3 dedup detects that each value is unchanged.
+	// Rewrite ALL keys with the SAME values. The old versions were flushed
+	// to FlexSpace, so Put appends new VLOG entries (no read-before-write).
+	for i := 0; i < numKeys; i++ {
+		key := fmt.Sprintf("dedup_%04d", i)
+		mustPut(t, db, key, makeTestValue(200+i))
+	}
+	sizeAfterFlushedRewrite := db.vlog.size()
+	if sizeAfterFlushedRewrite != 2*sizeAfterFirstWrite {
+		t.Fatalf("rewrite of flushed keys: VLOG %d -> %d, want %d (no dedup against FlexSpace)",
+			sizeAfterFirstWrite, sizeAfterFlushedRewrite, 2*sizeAfterFirstWrite)
+	}
+
+	// Rewrite again while those versions are hot in the memtable: blake3
+	// dedup must skip every VLOG write.
 	for i := 0; i < numKeys; i++ {
 		key := fmt.Sprintf("dedup_%04d", i)
 		mustPut(t, db, key, makeTestValue(200+i))
 	}
 	db.Sync()
 	sizeAfterSecondWrite := db.vlog.size()
-	t.Logf("VLOG size after second write (same values): %d", sizeAfterSecondWrite)
+	t.Logf("VLOG size after hot rewrite (same values): %d", sizeAfterSecondWrite)
 
-	if sizeAfterSecondWrite != sizeAfterFirstWrite {
-		t.Fatalf("VLOG grew from %d to %d on identical overwrite; dedup failed",
-			sizeAfterFirstWrite, sizeAfterSecondWrite)
+	if sizeAfterSecondWrite != sizeAfterFlushedRewrite {
+		t.Fatalf("VLOG grew from %d to %d on identical hot overwrite; dedup failed",
+			sizeAfterFlushedRewrite, sizeAfterSecondWrite)
 	}
+
+	// The flushed-rewrite duplicates are dead space; VacuumVLOG reclaims it.
+	db.AllowReads()
+	vst, err := db.VacuumVLOG()
+	panicOn(err)
+	if vst.NewVLOGSize != sizeAfterFirstWrite {
+		t.Fatalf("VacuumVLOG left %d bytes, want %d", vst.NewVLOGSize, sizeAfterFirstWrite)
+	}
+	sizeAfterSecondWrite = vst.NewVLOGSize
 
 	// Verify all values are correct AND that the HLC has advanced.
 	// Even though the VLOG entry is reused, the KV's authoritative HLC

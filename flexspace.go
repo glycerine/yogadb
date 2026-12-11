@@ -391,6 +391,12 @@ func bmInit(bm *blockManager, tree *FlexTree, fd ...vfs.File) {
 // essentially a log-structured store at the block level - writes
 // always go to the current block, never overwrite in place.
 type FlexSpace struct {
+	// beforeSync, if set, runs at the start of every sync, before any
+	// FlexSpace data, redo log, or tree checkpoint is written. FlexDB uses it
+	// to push buffered VLOG entries to the OS first, so persisted VPtrs never
+	// reference VLOG bytes that were lost.
+	beforeSync func()
+
 	Path          string
 	vfs           vfs.FS
 	tree          *FlexTree
@@ -748,6 +754,9 @@ func (ff *FlexSpace) syncR(isGC bool) {
 }
 
 func (ff *FlexSpace) syncRWithCheckpoint(isGC bool, forceCheckpoint bool) {
+	if ff.beforeSync != nil {
+		ff.beforeSync()
+	}
 	ff.bm.flush(isGC) // does fsync on FLEXSPACE.KV128.BLOCKS
 	// so this is redundant
 	//panicOn(ff.fdKV128blocks.Sync())
