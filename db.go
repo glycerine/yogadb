@@ -3721,6 +3721,13 @@ func recoverIterIOErr(errp *error) {
 // Batch.SetBytes, and Batch.Delete only.
 func (db *FlexDB) Put(key string, value []byte, vtyp uint64) (hlc HLC, err error) {
 	db.requireReadsAllowed()
+	if w, ok, err := db.beginWrite(); err != nil {
+		return 0, err
+	} else if ok {
+		hlc, err = db.putWithHook(false, nil, key, value, vtyp, false)
+		db.endWrite(w)
+		return hlc, err
+	}
 	db.lockSnapshotWriter()
 	autoVacuumHandoff := false
 	defer func() {
@@ -3734,8 +3741,89 @@ func (db *FlexDB) Put(key string, value []byte, vtyp uint64) (hlc HLC, err error
 	return db.writeLockHeldPutWithHook(nil, key, value, vtyp, false)
 }
 
-func (db *FlexDB) writeLockHeldPutWithHook(beforeWrite func() error, key string, value []byte, vtyp uint64, doDelete bool) (HLC, error) {
+// beginWrite takes the locks of a Put, Delete or Merge: the writers are
+// stopped and one read stripe is held, so the caller may read every layer
+// and write the active memtable, while point reads go on. endWrite releases
+// them.
+//
+// ok is false, and nothing is held, when the write has to be done under the
+// exclusive lock instead: a snapshot or a restore is in progress, the
+// database is closed, or auto-vacuum is configured (its trigger is
+// evaluated, and the lock handed to the vacuum, by an exclusive holder).
+func (db *FlexDB) beginWrite() (w uint32, ok bool, err error) {
+	if db.cfg.AutoVacuumPct > 0 {
+		return 0, false, nil
+	}
+	for {
+		w = db.topMutRW.lockStopWriters()
+		if db.snap != nil || db.restoreID != "" || db.snapshotFault != nil || db.closed {
+			db.topMutRW.unlockStopWriters(w)
+			return 0, false, nil
+		}
+		if db.mt.size < memtableCap {
+			return w, true, nil
+		}
+		db.topMutRW.unlockStopWriters(w)
+		if err := db.makeRoom(); err != nil {
+			return 0, false, err
+		}
+	}
+}
+
+func (db *FlexDB) endWrite(w uint32) {
+	db.topMutRW.unlockStopWriters(w)
+}
+
+// makeRoom flushes a full active memtable into FlexSpace. It waits for a
+// flush that is under way. Caller holds no lock.
+func (db *FlexDB) makeRoom() error {
+	db.lockMaint()
+	defer db.topMutRW.Unlock()
+	if db.snap != nil || db.restoreID != "" || db.snapshotFault != nil || db.closed {
+		return nil // the exclusive write path deals with these
+	}
+	if db.mt.size < memtableCap {
+		return nil
+	}
+	return db.inlineFlushXLocked()
+}
+
+// inlineFlushXLocked flushes the full active memtable into FlexSpace and
+// empties it. Caller holds the exclusive lock, and there is no frozen
+// memtable.
+func (db *FlexDB) inlineFlushXLocked() error {
 	const x = true
+	if err := db.mt.logFlush(); err != nil {
+		return fmt.Errorf("flexdb: Put inline flush memwal: %w", err)
+	}
+	if db.ff.omitRedoLog {
+		if err := db.mt.markInlineReplay(); err != nil {
+			return err
+		}
+	}
+	if err := db.flushMemtable(x); err != nil {
+		return fmt.Errorf("flexdb: Put inline flush memtable: %w", err)
+	}
+	if err := db.cache.flushDirtyPages(); err != nil {
+		return fmt.Errorf("flexdb: Put inline flush dirty pages: %w", err)
+	}
+	db.persistCounters()
+	db.ff.Sync()
+
+	db.mt.clearData(x)
+	db.flushSeq++
+	return nil
+}
+
+// writeLockHeldPutWithHook is putWithHook for a caller that holds the
+// exclusive lock.
+func (db *FlexDB) writeLockHeldPutWithHook(beforeWrite func() error, key string, value []byte, vtyp uint64, doDelete bool) (HLC, error) {
+	return db.putWithHook(true, beforeWrite, key, value, vtyp, doDelete)
+}
+
+// putWithHook writes one key to the active memtable and its MEMWAL. With x
+// the caller holds the exclusive lock; without it, the locks of beginWrite.
+func (db *FlexDB) putWithHook(x bool, beforeWrite func() error, key string, value []byte, vtyp uint64, doDelete bool) (HLC, error) {
 	if doDelete && len(value) > 0 {
 		return 0, fmt.Errorf("flexdb API use error: cannot supply a value and also delete it's key, this is a contradiction. Do not set a value on delete of a key: '%v'.", key)
 	}
@@ -3803,32 +3891,17 @@ func (db *FlexDB) writeLockHeldPutWithHook(beforeWrite func() error, key string,
 	// and giving the user a clear error is a better user experience
 	// than crashing on them in a random place because we have
 	// run out of memory.
-	if db.mt.size >= memtableCap {
+	// Without the exclusive lock, beginWrite made the room.
+	if x && db.mt.size >= memtableCap {
 		if beforeWrite != nil {
 			return 0, fmt.Errorf("flexdb error: write transaction exceeds memtable capacity; split it into smaller transactions. limit is memtableCap=%v", memtableCap)
 		}
 		// Inline flush when memtable is full.
-		if db.mt.size >= memtableCap {
-			// Inline flush when memtable is full.
-			if err := db.mt.logFlush(); err != nil {
-				return 0, fmt.Errorf("flexdb: Put inline flush memwal: %w", err)
-			}
-			if db.ff.omitRedoLog {
-				if err := db.mt.markInlineReplay(); err != nil {
-					return 0, err
-				}
-			}
-			if err := db.flushMemtable(x); err != nil {
-				return 0, fmt.Errorf("flexdb: Put inline flush memtable: %w", err)
-			}
-			if err := db.cache.flushDirtyPages(); err != nil {
-				return 0, fmt.Errorf("flexdb: Put inline flush dirty pages: %w", err)
-			}
-			db.persistCounters()
-			db.ff.Sync()
-
-			db.mt.clearData(x)
-			db.flushSeq++
+		if err := db.drainFrozenXLocked(); err != nil {
+			return 0, fmt.Errorf("flexdb: Put inline flush: %w", err)
+		}
+		if err := db.inlineFlushXLocked(); err != nil {
+			return 0, err
 		}
 	}
 	if beforeWrite != nil {
@@ -4372,6 +4445,13 @@ func (db *FlexDB) someLockHeldGet(key string, x bool) (val []byte, found bool, v
 // Delete removes key from the store. Delete requires AllowReads.
 func (db *FlexDB) Delete(key string) error {
 	db.requireReadsAllowed()
+	if w, ok, err := db.beginWrite(); err != nil {
+		return err
+	} else if ok {
+		_, err = db.putWithHook(false, nil, key, nil, 0, true)
+		db.endWrite(w)
+		return err
+	}
 	db.lockSnapshotWriter()
 	_, err := db.writeLockHeldPutWithHook(nil, key, nil, 0, true)
 	autoVacuumHandoff := false
@@ -5111,6 +5191,14 @@ func deleteRangeDedup(kvs []KV) []KV {
 // Merge requires AllowReads.
 func (db *FlexDB) Merge(key string, fn func(oldVal []byte, exists bool, oldVtyp uint64) (newVal []byte, write bool, doDelete bool, newVtyp uint64)) (err error) {
 	db.requireReadsAllowed()
+	if w, ok, err := db.beginWrite(); err != nil {
+		return err
+	} else if ok {
+		// fn runs with the writers stopped, so the read and the write
+		// are one step.
+		defer db.endWrite(w)
+		return db.mergeWithHook(false, nil, key, fn)
+	}
 	db.lockSnapshotWriter()
 	autoVacuumHandoff := false
 	defer func() {
@@ -5131,6 +5219,12 @@ func (db *FlexDB) writeLockHeldMerge(key string, fn func(oldVal []byte, exists b
 }
 
 func (db *FlexDB) writeLockHeldMergeWithHook(beforeWrite func() error, key string, fn func(oldVal []byte, exists bool, oldVtyp uint64) (newVal []byte, write bool, doDelete bool, newVtyp uint64)) error {
+	return db.mergeWithHook(true, beforeWrite, key, fn)
+}
+
+// mergeWithHook is Merge. With x the caller holds the exclusive lock;
+// without it, the locks of beginWrite.
+func (db *FlexDB) mergeWithHook(x bool, beforeWrite func() error, key string, fn func(oldVal []byte, exists bool, oldVtyp uint64) (newVal []byte, write bool, doDelete bool, newVtyp uint64)) error {
 	if db.snapshotFault != nil {
 		return db.snapshotFault
 	}
@@ -5143,7 +5237,6 @@ func (db *FlexDB) writeLockHeldMergeWithHook(beforeWrite func() error, key strin
 	var exists bool
 	var oldVtyp uint64
 	var shadowedByMemtable bool
-	const x = true
 
 	if kv, ok := db.memGet(key, x); ok {
 		shadowedByMemtable = true
@@ -5182,11 +5275,11 @@ func (db *FlexDB) writeLockHeldMergeWithHook(beforeWrite func() error, key strin
 	}
 
 	if doDelete {
-		_, err := db.writeLockHeldPutWithHook(beforeWrite, key, nil, 0, true)
+		_, err := db.putWithHook(x, beforeWrite, key, nil, 0, true)
 		return err
 	}
 
-	_, err := db.writeLockHeldPutWithHook(beforeWrite, key, newVal, newVtyp, false)
+	_, err := db.putWithHook(x, beforeWrite, key, newVal, newVtyp, false)
 	return err
 }
 
