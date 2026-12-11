@@ -36,6 +36,7 @@ CONSTANTS Writers, Mergers, Getters, Viewers, Finders, Maints, Flusher, Group,
           RotateSweepsWriters,     \* rotation waits for in-flight writers
           MergeHoldsShard,         \* a Merge keeps its shard lock from read to insert
           UseTurnstile,            \* T1: the viewTurn mutex
+          SweepWaitsForReaders,    \* R1: no read-stripe sweep while a reader waits at the gate
           AllowAbort               \* a flush may fail between chunks and retry
 
 VARIABLES
@@ -72,7 +73,9 @@ VARIABLES
   gseen,         \* [getter -> values its key held during the Get] (ghost)
   snap,          \* [viewer or finder -> layers as first read] (ghost)
   crashed, recovered,
-  overtook       \* somebody was admitted to flushMu while the flusher waited (ghost)
+  overtook,      \* somebody was admitted to flushMu while the flusher waited (ghost)
+  gateWait,      \* threads registered at the read gate: a sweep held them up
+  rpassed        \* a read-stripe sweep was announced while one waited there (ghost)
 
 GateVars  == <<viewTurn, viewMu, viewCount>>
 BigVars   == <<flushMu, writeMu>>
@@ -83,9 +86,10 @@ DataVars  == <<active, activeN, frozen, frozenPresent, frozenLeft, lower, C>>
 DurVars   == <<walA, walASynced, walF, walFSynced, lowerDur, pendingInst>>
 GhostVars == <<hist, acked, gseen, snap, recovered, overtook>>
 LocalVars == <<started, tkey, tent, tread>>
+TurnVars  == <<gateWait, rpassed>>
 
 vars == <<pc, crashed, GateVars, BigVars, WSVars, RSVars, MiscVars, DataVars,
-          DurVars, GhostVars, LocalVars>>
+          DurVars, GhostVars, LocalVars, TurnVars>>
 
 Threads == Writers \cup Getters \cup Viewers \cup Finders \cup Maints \cup {Flusher}
 
@@ -138,6 +142,7 @@ Init ==
   /\ snap = [t \in Viewers \cup Finders |-> <<>>]
   /\ crashed = FALSE /\ recovered = Empty
   /\ overtook = FALSE
+  /\ gateWait = {} /\ rpassed = FALSE
 
 Goto(t, s) == pc' = [pc EXCEPT ![t] = s]
 
@@ -147,6 +152,14 @@ CanShare == stripeX = None /\ ~sweepPending
 CanShareW == wstripeX = None /\ ~wsweepPending
 
 FlusherWaits == pc[Flusher] = "f_lock"
+
+\* A thread about to take a read stripe finds a sweep announced, and
+\* registers at the gate. (StripedLock.tla has the two steps this is.)
+AtGate(t) == /\ sweepPending /\ t \notin gateWait
+             /\ gateWait' = gateWait \cup {t}
+\* Rule R1: a read-stripe sweep is not announced while a thread is
+\* registered at the gate.
+MayAnnounce == SweepWaitsForReaders => gateWait = {}
 
 -----------------------------------------------------------------------------
 (* Writer: Put or Delete. Any number run at once.                          *)
@@ -162,7 +175,7 @@ WStart(w) ==
      \/ /\ ~CanShareW \/ wstripeR # {}
         /\ wstripeR' = wstripeR
         /\ Goto(w, "w_turn")
-  /\ UNCHANGED <<crashed, GateVars, BigVars, wstripeX, wsweepPending, RSVars,
+  /\ UNCHANGED <<crashed, TurnVars, GateVars, BigVars, wstripeX, wsweepPending, RSVars,
                  MiscVars, DataVars, DurVars, GhostVars, tkey, tent, tread>>
 
 WTurn(w) ==
@@ -170,7 +183,7 @@ WTurn(w) ==
   /\ IF UseTurnstile THEN viewTurn = None /\ viewTurn' = w
                      ELSE viewTurn' = viewTurn
   /\ Goto(w, "w_gate")
-  /\ UNCHANGED <<crashed, viewMu, viewCount, BigVars, WSVars, RSVars,
+  /\ UNCHANGED <<crashed, TurnVars, viewMu, viewCount, BigVars, WSVars, RSVars,
                  MiscVars, DataVars, DurVars, GhostVars, LocalVars>>
 
 \* Holding the turnstile, wait for the write stripes to be free; take one.
@@ -179,7 +192,7 @@ WGate(w) ==
   /\ wstripeR' = wstripeR \cup {w}
   /\ viewTurn' = IF UseTurnstile THEN None ELSE viewTurn
   /\ Goto(w, "w_have")
-  /\ UNCHANGED <<crashed, viewMu, viewCount, BigVars, wstripeX,
+  /\ UNCHANGED <<crashed, TurnVars, viewMu, viewCount, BigVars, wstripeX,
                  wsweepPending, RSVars, MiscVars, DataVars, DurVars,
                  GhostVars, LocalVars>>
 
@@ -200,22 +213,28 @@ WCheck(w) ==
             /\ Goto(w, IF w \in Mergers THEN "w_rstripe"
                         ELSE IF HoldShardAcrossWal THEN "w_shard" ELSE "w_wal")
             /\ UNCHANGED <<wstripeR, started>>
-  /\ UNCHANGED <<crashed, GateVars, BigVars, wstripeX, wsweepPending, RSVars,
+  /\ UNCHANGED <<crashed, TurnVars, GateVars, BigVars, wstripeX, wsweepPending, RSVars,
                  MiscVars, DataVars, DurVars, GhostVars, tread>>
 
 WRoom(w) ==
   /\ activeN < Cap
   /\ \/ pc[w] = "w_room" /\ Goto(w, "idle")
      \/ pc[w] = "w_roomheld" /\ Goto(w, "w_have")
-  /\ UNCHANGED <<crashed, GateVars, BigVars, WSVars, RSVars, MiscVars,
+  /\ UNCHANGED <<crashed, TurnVars, GateVars, BigVars, WSVars, RSVars, MiscVars,
                  DataVars, DurVars, GhostVars, LocalVars>>
 
 \* A Merge reads the lower layer, so it also takes a read stripe.
+WRGate(w) ==
+  /\ pc[w] = "w_rstripe" /\ AtGate(w)
+  /\ UNCHANGED <<pc, crashed, rpassed, GateVars, BigVars, WSVars, RSVars,
+                 MiscVars, DataVars, DurVars, GhostVars, LocalVars>>
+
 WRStripe(w) ==
   /\ pc[w] = "w_rstripe" /\ CanShare
   /\ stripeR' = stripeR \cup {w}
+  /\ gateWait' = gateWait \ {w}
   /\ Goto(w, "w_shard")
-  /\ UNCHANGED <<crashed, GateVars, BigVars, WSVars, stripeX, sweepPending,
+  /\ UNCHANGED <<crashed, rpassed, GateVars, BigVars, WSVars, stripeX, sweepPending,
                  MiscVars, DataVars, DurVars, GhostVars, LocalVars>>
 
 WShard(w) ==
@@ -224,7 +243,7 @@ WShard(w) ==
   /\ shardMu' = [shardMu EXCEPT ![tkey[w]] = w]
   /\ Goto(w, IF pc[w] = "w_shard" /\ w \in Mergers THEN "w_mread"
               ELSE IF HoldShardAcrossWal THEN "w_wal" ELSE "w_ins")
-  /\ UNCHANGED <<crashed, GateVars, BigVars, WSVars, RSVars, flushWaiting,
+  /\ UNCHANGED <<crashed, TurnVars, GateVars, BigVars, WSVars, RSVars, flushWaiting,
                  DataVars, DurVars, GhostVars, LocalVars>>
 
 \* A Merge reads its key's current value under the shard lock. The bug
@@ -235,7 +254,7 @@ WMRead(w) ==
   /\ IF MergeHoldsShard
        THEN shardMu' = shardMu /\ Goto(w, "w_wal")
        ELSE shardMu' = [shardMu EXCEPT ![tkey[w]] = None] /\ Goto(w, "w_shard2")
-  /\ UNCHANGED <<crashed, GateVars, BigVars, WSVars, RSVars, flushWaiting,
+  /\ UNCHANGED <<crashed, TurnVars, GateVars, BigVars, WSVars, RSVars, flushWaiting,
                  DataVars, DurVars, GhostVars, started, tkey, tent>>
 
 \* Under the MEMWAL mutex: assign the version (the HLC) and append.
@@ -247,7 +266,7 @@ WWal(w) ==
   /\ walA' = Append(walA, <<tkey[w], e>>)
   /\ hist' = Append(hist, <<tkey[w], e>>)
   /\ Goto(w, IF HoldShardAcrossWal THEN "w_ins" ELSE "w_shard")
-  /\ UNCHANGED <<crashed, GateVars, BigVars, WSVars, RSVars, MiscVars,
+  /\ UNCHANGED <<crashed, TurnVars, GateVars, BigVars, WSVars, RSVars, MiscVars,
                  DataVars, walASynced, walF, walFSynced, lowerDur,
                  pendingInst, acked, gseen, snap, recovered, overtook,
                  started, tkey, tread>>
@@ -268,7 +287,7 @@ WInsert(w) ==
                  IF pc[g] # "idle" /\ tkey[g] = k THEN gseen[g] \cup {e} ELSE gseen[g]]
   /\ shardMu' = [shardMu EXCEPT ![k] = None]
   /\ Goto(w, "w_rel")
-  /\ UNCHANGED <<crashed, GateVars, BigVars, WSVars, RSVars, flushWaiting,
+  /\ UNCHANGED <<crashed, TurnVars, GateVars, BigVars, WSVars, RSVars, flushWaiting,
                  frozen, frozenPresent, frozenLeft, lower, DurVars, hist,
                  acked, snap, recovered, overtook, LocalVars>>
 
@@ -282,26 +301,33 @@ WRelease(w) ==
   /\ tkey' = [tkey EXCEPT ![w] = None] /\ tent' = [tent EXCEPT ![w] = NoEnt]
   /\ tread' = [tread EXCEPT ![w] = NoEnt]
   /\ Goto(w, "idle")
-  /\ UNCHANGED <<crashed, GateVars, BigVars, wstripeX, wsweepPending,
+  /\ UNCHANGED <<crashed, TurnVars, GateVars, BigVars, wstripeX, wsweepPending,
                  stripeX, sweepPending, MiscVars, DataVars, walA, walF,
                  walFSynced, lowerDur, pendingInst, hist, gseen, snap,
                  recovered, overtook, started>>
 
-WriterNext(w) == WStart(w) \/ WTurn(w) \/ WGate(w) \/ WCheck(w) \/ WRoom(w)
+WriterNext(w) == WRGate(w) \/ WStart(w) \/ WTurn(w) \/ WGate(w) \/ WCheck(w) \/ WRoom(w)
                  \/ WRStripe(w) \/ WShard(w) \/ WMRead(w) \/ WWal(w)
                  \/ WInsert(w) \/ WRelease(w)
 
 -----------------------------------------------------------------------------
 (* Getter.                                                                 *)
 
+GGate(g) ==
+  /\ pc[g] = "idle" /\ AtGate(g)
+  /\ Goto(g, "g_gate")
+  /\ UNCHANGED <<crashed, rpassed, GateVars, BigVars, WSVars, RSVars, MiscVars,
+                 DataVars, DurVars, GhostVars, LocalVars>>
+
 GStart(g) ==
-  /\ pc[g] = "idle" /\ CanShare
+  /\ pc[g] \in {"idle", "g_gate"} /\ CanShare
   /\ stripeR' = stripeR \cup {g}
+  /\ gateWait' = gateWait \ {g}
   /\ \E k \in Keys :
        /\ tkey' = [tkey EXCEPT ![g] = k]
        /\ gseen' = [gseen EXCEPT ![g] = {View(k)}]
   /\ Goto(g, "g_shard")
-  /\ UNCHANGED <<crashed, GateVars, BigVars, WSVars, stripeX, sweepPending,
+  /\ UNCHANGED <<crashed, rpassed, GateVars, BigVars, WSVars, stripeX, sweepPending,
                  MiscVars, DataVars, DurVars, hist, acked, snap, recovered,
                  overtook, started, tent, tread>>
 
@@ -310,7 +336,7 @@ GShard(g) ==
   /\ shardMu[tkey[g]] = None
   /\ shardMu' = [shardMu EXCEPT ![tkey[g]] = g]
   /\ Goto(g, "g_read")
-  /\ UNCHANGED <<crashed, GateVars, BigVars, WSVars, RSVars, flushWaiting,
+  /\ UNCHANGED <<crashed, TurnVars, GateVars, BigVars, WSVars, RSVars, flushWaiting,
                  DataVars, DurVars, GhostVars, LocalVars>>
 
 GRead(g) ==
@@ -318,7 +344,7 @@ GRead(g) ==
   /\ tent' = [tent EXCEPT ![g] = active[tkey[g]]]
   /\ shardMu' = [shardMu EXCEPT ![tkey[g]] = None]
   /\ Goto(g, "g_below")
-  /\ UNCHANGED <<crashed, GateVars, BigVars, WSVars, RSVars, flushWaiting,
+  /\ UNCHANGED <<crashed, TurnVars, GateVars, BigVars, WSVars, RSVars, flushWaiting,
                  DataVars, DurVars, GhostVars, started, tkey, tread>>
 
 GBelow(g) ==
@@ -329,7 +355,7 @@ GBelow(g) ==
                 ELSE IF Present(frozen[k]) THEN frozen[k] ELSE lower[k]]
   /\ stripeR' = stripeR \ {g}
   /\ Goto(g, "g_done")
-  /\ UNCHANGED <<crashed, GateVars, BigVars, WSVars, stripeX, sweepPending,
+  /\ UNCHANGED <<crashed, TurnVars, GateVars, BigVars, WSVars, stripeX, sweepPending,
                  MiscVars, DataVars, DurVars, GhostVars, started, tkey,
                  tread>>
 
@@ -338,11 +364,11 @@ GDone(g) ==
   /\ tkey' = [tkey EXCEPT ![g] = None] /\ tent' = [tent EXCEPT ![g] = NoEnt]
   /\ gseen' = [gseen EXCEPT ![g] = {}]
   /\ Goto(g, "idle")
-  /\ UNCHANGED <<crashed, GateVars, BigVars, WSVars, RSVars, MiscVars,
+  /\ UNCHANGED <<crashed, TurnVars, GateVars, BigVars, WSVars, RSVars, MiscVars,
                  DataVars, DurVars, hist, acked, snap, recovered, overtook,
                  started, tread>>
 
-GetterNext(g) == GStart(g) \/ GShard(g) \/ GRead(g) \/ GBelow(g) \/ GDone(g)
+GetterNext(g) == GGate(g) \/ GStart(g) \/ GShard(g) \/ GRead(g) \/ GBelow(g) \/ GDone(g)
 
 -----------------------------------------------------------------------------
 (* Viewer. Open Views form a group that holds flushMu, writeMu and every   *)
@@ -353,14 +379,14 @@ VTurn(v) ==
   /\ pc[v] = "idle"
   /\ UseTurnstile => viewTurn = None
   /\ Goto(v, "v_mu")
-  /\ UNCHANGED <<crashed, GateVars, BigVars, WSVars, RSVars, MiscVars,
+  /\ UNCHANGED <<crashed, TurnVars, GateVars, BigVars, WSVars, RSVars, MiscVars,
                  DataVars, DurVars, GhostVars, LocalVars>>
 
 VMu(v) ==
   /\ pc[v] = "v_mu" /\ viewMu = None
   /\ viewMu' = v
   /\ Goto(v, "v_in")
-  /\ UNCHANGED <<crashed, viewTurn, viewCount, BigVars, WSVars, RSVars,
+  /\ UNCHANGED <<crashed, TurnVars, viewTurn, viewCount, BigVars, WSVars, RSVars,
                  MiscVars, DataVars, DurVars, GhostVars, LocalVars>>
 
 \* Holding viewMu: back off for a waiting flusher, join an open group, or
@@ -378,14 +404,14 @@ VIn(v) ==
               /\ Goto(v, "v_read")
          ELSE /\ Goto(v, IF ViewTakesFlushMu THEN "v_open_f" ELSE "v_open_w")
               /\ UNCHANGED <<viewMu, viewCount, snap, overtook>>
-  /\ UNCHANGED <<crashed, viewTurn, BigVars, WSVars, RSVars, MiscVars,
+  /\ UNCHANGED <<crashed, TurnVars, viewTurn, BigVars, WSVars, RSVars, MiscVars,
                  DataVars, DurVars, hist, acked, gseen, recovered, LocalVars>>
 
 VOpenF(v) ==
   /\ pc[v] = "v_open_f" /\ flushMu = None
   /\ flushMu' = Group
   /\ Goto(v, "v_open_chk")
-  /\ UNCHANGED <<crashed, GateVars, writeMu, WSVars, RSVars, MiscVars,
+  /\ UNCHANGED <<crashed, TurnVars, GateVars, writeMu, WSVars, RSVars, MiscVars,
                  DataVars, DurVars, GhostVars, LocalVars>>
 
 VOpenChk(v) ==
@@ -395,7 +421,7 @@ VOpenChk(v) ==
             /\ UNCHANGED overtook
        ELSE /\ UNCHANGED <<flushMu, viewMu>> /\ Goto(v, "v_open_w")
             /\ overtook' = (overtook \/ FlusherWaits)
-  /\ UNCHANGED <<crashed, viewTurn, viewCount, writeMu, WSVars, RSVars,
+  /\ UNCHANGED <<crashed, TurnVars, viewTurn, viewCount, writeMu, WSVars, RSVars,
                  MiscVars, DataVars, DurVars, hist, acked, gseen, snap,
                  recovered, LocalVars>>
 
@@ -404,7 +430,7 @@ VOpenW(v) ==
   /\ writeMu' = Group
   /\ wsweepPending' = TRUE
   /\ Goto(v, "v_open_s")
-  /\ UNCHANGED <<crashed, GateVars, flushMu, wstripeR, wstripeX, RSVars,
+  /\ UNCHANGED <<crashed, TurnVars, GateVars, flushMu, wstripeR, wstripeX, RSVars,
                  MiscVars, DataVars, DurVars, GhostVars, LocalVars>>
 
 \* The write-stripe sweep completes: the group is open.
@@ -415,14 +441,14 @@ VOpenS(v) ==
   /\ snap' = [snap EXCEPT ![v] = Phys]
   /\ viewMu' = None
   /\ Goto(v, "v_read")
-  /\ UNCHANGED <<crashed, viewTurn, BigVars, wstripeR, wsweepPending, RSVars,
+  /\ UNCHANGED <<crashed, TurnVars, viewTurn, BigVars, wstripeR, wsweepPending, RSVars,
                  MiscVars, DataVars, DurVars, hist, acked, gseen, recovered,
                  overtook, LocalVars>>
 
 VRead(v) ==
   /\ pc[v] = "v_read"
   /\ Goto(v, "v_read2")
-  /\ UNCHANGED <<crashed, GateVars, BigVars, WSVars, RSVars, MiscVars,
+  /\ UNCHANGED <<crashed, TurnVars, GateVars, BigVars, WSVars, RSVars, MiscVars,
                  DataVars, DurVars, GhostVars, LocalVars>>
 
 \* Leave, under viewMu. The last one out releases the group's locks.
@@ -435,7 +461,7 @@ VExit(v) ==
             /\ flushMu' = IF ViewTakesFlushMu THEN None ELSE flushMu
        ELSE UNCHANGED <<wstripeX, wsweepPending, writeMu, flushMu>>
   /\ Goto(v, "idle")
-  /\ UNCHANGED <<crashed, viewTurn, viewMu, wstripeR, RSVars, MiscVars,
+  /\ UNCHANGED <<crashed, TurnVars, viewTurn, viewMu, wstripeR, RSVars, MiscVars,
                  DataVars, DurVars, hist, acked, gseen, recovered, overtook,
                  LocalVars>>
 
@@ -451,7 +477,7 @@ FiTurn(f) ==
   /\ IF UseTurnstile THEN viewTurn = None /\ viewTurn' = f
                      ELSE viewTurn' = viewTurn
   /\ Goto(f, "fi_w")
-  /\ UNCHANGED <<crashed, viewMu, viewCount, BigVars, WSVars, RSVars,
+  /\ UNCHANGED <<crashed, TurnVars, viewMu, viewCount, BigVars, WSVars, RSVars,
                  MiscVars, DataVars, DurVars, GhostVars, LocalVars>>
 
 FiWrite(f) ==
@@ -460,22 +486,28 @@ FiWrite(f) ==
   /\ viewTurn' = IF UseTurnstile THEN None ELSE viewTurn
   /\ wsweepPending' = TRUE
   /\ Goto(f, "fi_ws")
-  /\ UNCHANGED <<crashed, viewMu, viewCount, flushMu, wstripeR, wstripeX,
+  /\ UNCHANGED <<crashed, TurnVars, viewMu, viewCount, flushMu, wstripeR, wstripeX,
                  RSVars, MiscVars, DataVars, DurVars, GhostVars, LocalVars>>
 
 FiWSweep(f) ==
   /\ pc[f] = "fi_ws" /\ wstripeR = {} /\ wstripeX = None
   /\ wstripeX' = f
   /\ Goto(f, "fi_stripe")
-  /\ UNCHANGED <<crashed, GateVars, BigVars, wstripeR, wsweepPending, RSVars,
+  /\ UNCHANGED <<crashed, TurnVars, GateVars, BigVars, wstripeR, wsweepPending, RSVars,
+                 MiscVars, DataVars, DurVars, GhostVars, LocalVars>>
+
+FiGate(f) ==
+  /\ pc[f] = "fi_stripe" /\ AtGate(f)
+  /\ UNCHANGED <<pc, crashed, rpassed, GateVars, BigVars, WSVars, RSVars,
                  MiscVars, DataVars, DurVars, GhostVars, LocalVars>>
 
 FiStripe(f) ==
   /\ pc[f] = "fi_stripe" /\ CanShare
   /\ stripeR' = stripeR \cup {f}
+  /\ gateWait' = gateWait \ {f}
   /\ snap' = [snap EXCEPT ![f] = Phys]
   /\ Goto(f, "fi_read")
-  /\ UNCHANGED <<crashed, GateVars, BigVars, WSVars, stripeX, sweepPending,
+  /\ UNCHANGED <<crashed, rpassed, GateVars, BigVars, WSVars, stripeX, sweepPending,
                  MiscVars, DataVars, DurVars, hist, acked, gseen, recovered,
                  overtook, LocalVars>>
 
@@ -485,20 +517,22 @@ FiDone(f) ==
   /\ wstripeX' = None /\ wsweepPending' = FALSE /\ writeMu' = None
   /\ snap' = [snap EXCEPT ![f] = <<>>]
   /\ Goto(f, "idle")
-  /\ UNCHANGED <<crashed, GateVars, flushMu, wstripeR, stripeX, sweepPending,
+  /\ UNCHANGED <<crashed, TurnVars, GateVars, flushMu, wstripeR, stripeX, sweepPending,
                  MiscVars, DataVars, DurVars, hist, acked, gseen, recovered,
                  overtook, LocalVars>>
 
-FinderNext(f) == FiTurn(f) \/ FiWrite(f) \/ FiWSweep(f) \/ FiStripe(f) \/ FiDone(f)
+FinderNext(f) == FiTurn(f) \/ FiWrite(f) \/ FiWSweep(f) \/ FiGate(f) \/ FiStripe(f)
+                 \/ FiDone(f)
 
 -----------------------------------------------------------------------------
 (* Read-stripe sweep steps, shared by the flusher and maintenance.         *)
 
 SweepAnnounce(t, here, next) ==
-  /\ pc[t] = here
+  /\ pc[t] = here /\ MayAnnounce
   /\ sweepPending' = TRUE
+  /\ rpassed' = (rpassed \/ gateWait # {})
   /\ Goto(t, next)
-  /\ UNCHANGED <<crashed, GateVars, BigVars, WSVars, stripeR, stripeX,
+  /\ UNCHANGED <<crashed, gateWait, GateVars, BigVars, WSVars, stripeR, stripeX,
                  MiscVars, DataVars, DurVars, GhostVars, LocalVars>>
 
 SweepTake(t, here, next) ==
@@ -506,7 +540,7 @@ SweepTake(t, here, next) ==
   /\ stripeR = {} /\ stripeX = None
   /\ stripeX' = t
   /\ Goto(t, next)
-  /\ UNCHANGED <<crashed, GateVars, BigVars, WSVars, stripeR, sweepPending,
+  /\ UNCHANGED <<crashed, TurnVars, GateVars, BigVars, WSVars, stripeR, sweepPending,
                  MiscVars, DataVars, DurVars, GhostVars, LocalVars>>
 
 \* Install frozen entry k into the lower layer (D3, C2).
@@ -524,7 +558,7 @@ FWant ==
   /\ frozenPresent \/ active # Empty
   /\ flushWaiting' = TRUE
   /\ Goto(Flusher, "f_lock")
-  /\ UNCHANGED <<crashed, GateVars, BigVars, WSVars, RSVars, shardMu,
+  /\ UNCHANGED <<crashed, TurnVars, GateVars, BigVars, WSVars, RSVars, shardMu,
                  DataVars, DurVars, GhostVars, LocalVars>>
 
 FLock ==
@@ -532,7 +566,7 @@ FLock ==
   /\ flushMu = None /\ flushMu' = Flusher
   /\ flushWaiting' = FALSE
   /\ Goto(Flusher, "f_have")
-  /\ UNCHANGED <<crashed, GateVars, writeMu, WSVars, RSVars, shardMu,
+  /\ UNCHANGED <<crashed, TurnVars, GateVars, writeMu, WSVars, RSVars, shardMu,
                  DataVars, DurVars, GhostVars, LocalVars>>
 
 FHave ==
@@ -540,7 +574,7 @@ FHave ==
   /\ IF frozenPresent THEN Goto(Flusher, "f_chunk") /\ flushMu' = flushMu
      ELSE IF active # Empty THEN Goto(Flusher, "f_rot_w") /\ flushMu' = flushMu
      ELSE Goto(Flusher, "idle") /\ flushMu' = None
-  /\ UNCHANGED <<crashed, GateVars, writeMu, WSVars, RSVars, MiscVars,
+  /\ UNCHANGED <<crashed, TurnVars, GateVars, writeMu, WSVars, RSVars, MiscVars,
                  DataVars, DurVars, GhostVars, LocalVars>>
 
 \* Rotation, step 1: take writeMu and announce a write-stripe sweep.
@@ -550,7 +584,7 @@ FRotWrite ==
   /\ IF RotateSweepsWriters
        THEN wsweepPending' = TRUE /\ Goto(Flusher, "f_rot_ws")
        ELSE wsweepPending' = wsweepPending /\ Goto(Flusher, "f_rot_sync")
-  /\ UNCHANGED <<crashed, GateVars, flushMu, wstripeR, wstripeX, RSVars,
+  /\ UNCHANGED <<crashed, TurnVars, GateVars, flushMu, wstripeR, wstripeX, RSVars,
                  MiscVars, DataVars, DurVars, GhostVars, LocalVars>>
 
 \* Rotation, step 2: every in-flight writer has finished.
@@ -558,7 +592,7 @@ FRotWSweep ==
   /\ pc[Flusher] = "f_rot_ws" /\ wstripeR = {} /\ wstripeX = None
   /\ wstripeX' = Flusher
   /\ Goto(Flusher, "f_rot_sync")
-  /\ UNCHANGED <<crashed, GateVars, BigVars, wstripeR, wsweepPending, RSVars,
+  /\ UNCHANGED <<crashed, TurnVars, GateVars, BigVars, wstripeR, wsweepPending, RSVars,
                  MiscVars, DataVars, DurVars, GhostVars, LocalVars>>
 
 \* Rotation, step 3: fsync the outgoing MEMWAL (W2).
@@ -566,7 +600,7 @@ FRotSync ==
   /\ pc[Flusher] = "f_rot_sync"
   /\ walASynced' = IF SyncWalAtRotate THEN Len(walA) ELSE walASynced
   /\ Goto(Flusher, "f_rot_ann")
-  /\ UNCHANGED <<crashed, GateVars, BigVars, WSVars, RSVars, MiscVars,
+  /\ UNCHANGED <<crashed, TurnVars, GateVars, BigVars, WSVars, RSVars, MiscVars,
                  DataVars, walA, walF, walFSynced, lowerDur, pendingInst,
                  GhostVars, LocalVars>>
 
@@ -581,23 +615,29 @@ FRotate ==
   /\ stripeX' = None /\ sweepPending' = FALSE
   /\ wstripeX' = None /\ wsweepPending' = FALSE /\ writeMu' = None
   /\ Goto(Flusher, "f_chunk")
-  /\ UNCHANGED <<crashed, GateVars, flushMu, wstripeR, stripeR, MiscVars,
+  /\ UNCHANGED <<crashed, TurnVars, GateVars, flushMu, wstripeR, stripeR, MiscVars,
                  lower, C, lowerDur, pendingInst, GhostVars, LocalVars>>
 
+\* Between two chunks the flusher holds flushMu and nothing else
+\* (BetweenChunks). It takes this step when it likes: the turn it leaves
+\* the readers in doFlush is the flusher not taking it yet, and adds no
+\* behavior to the model. What it may not do is take it while a reader its
+\* last chunk held up is still at the gate (R1).
 FChunk ==
   /\ pc[Flusher] = "f_chunk"
   /\ \/ /\ frozenLeft = {}
         /\ Goto(Flusher, "f_sync")
-        /\ UNCHANGED <<flushMu, sweepPending>>
-     \/ /\ frozenLeft # {}
+        /\ UNCHANGED <<flushMu, sweepPending, rpassed>>
+     \/ /\ frozenLeft # {} /\ MayAnnounce
         /\ sweepPending' = TRUE
+        /\ rpassed' = (rpassed \/ gateWait # {})
         /\ Goto(Flusher, "f_chunk_take")
         /\ UNCHANGED flushMu
      \/ /\ frozenLeft # {} /\ AllowAbort    \* the flush fails; retry later
         /\ flushMu' = None
         /\ Goto(Flusher, "idle")
-        /\ UNCHANGED sweepPending
-  /\ UNCHANGED <<crashed, GateVars, writeMu, WSVars, stripeR, stripeX,
+        /\ UNCHANGED <<sweepPending, rpassed>>
+  /\ UNCHANGED <<crashed, gateWait, GateVars, writeMu, WSVars, stripeR, stripeX,
                  MiscVars, DataVars, DurVars, GhostVars, LocalVars>>
 
 FInstall ==
@@ -605,7 +645,7 @@ FInstall ==
   /\ \E k \in frozenLeft : InstallFrozen(k)
   /\ stripeX' = None /\ sweepPending' = FALSE
   /\ Goto(Flusher, "f_chunk")
-  /\ UNCHANGED <<crashed, GateVars, BigVars, WSVars, stripeR, MiscVars,
+  /\ UNCHANGED <<crashed, TurnVars, GateVars, BigVars, WSVars, stripeR, MiscVars,
                  active, activeN, frozen, frozenPresent, walA, walASynced,
                  walF, walFSynced, lowerDur, GhostVars, LocalVars>>
 
@@ -623,7 +663,7 @@ FSync ==
         /\ lowerDur' = lower /\ pendingInst' = <<>>
         /\ UNCHANGED <<walF, walFSynced>>
         /\ Goto(Flusher, "f_drop_ann")
-  /\ UNCHANGED <<crashed, GateVars, BigVars, WSVars, RSVars, MiscVars,
+  /\ UNCHANGED <<crashed, TurnVars, GateVars, BigVars, WSVars, RSVars, MiscVars,
                  DataVars, walA, walASynced, GhostVars, LocalVars>>
 
 \* Under the sweep: drop the frozen memtable (D4).
@@ -632,7 +672,7 @@ FDrop ==
   /\ frozen' = Empty /\ frozenPresent' = FALSE
   /\ stripeX' = None /\ sweepPending' = FALSE
   /\ Goto(Flusher, "f_del")
-  /\ UNCHANGED <<crashed, GateVars, BigVars, WSVars, stripeR, MiscVars,
+  /\ UNCHANGED <<crashed, TurnVars, GateVars, BigVars, WSVars, stripeR, MiscVars,
                  active, activeN, frozenLeft, lower, C, DurVars, GhostVars,
                  LocalVars>>
 
@@ -642,7 +682,7 @@ FDel ==
   /\ walF' = <<>> /\ walFSynced' = 0
   /\ flushMu' = None
   /\ Goto(Flusher, "idle")
-  /\ UNCHANGED <<crashed, GateVars, writeMu, WSVars, RSVars, MiscVars,
+  /\ UNCHANGED <<crashed, TurnVars, GateVars, writeMu, WSVars, RSVars, MiscVars,
                  DataVars, walA, walASynced, lowerDur, pendingInst,
                  GhostVars, LocalVars>>
 
@@ -669,7 +709,7 @@ MTurn(m) ==
   /\ IF UseTurnstile THEN viewTurn = None /\ viewTurn' = m
                      ELSE viewTurn' = viewTurn
   /\ Goto(m, "m_f")
-  /\ UNCHANGED <<crashed, viewMu, viewCount, BigVars, WSVars, RSVars,
+  /\ UNCHANGED <<crashed, TurnVars, viewMu, viewCount, BigVars, WSVars, RSVars,
                  MiscVars, DataVars, DurVars, GhostVars, LocalVars>>
 
 MFlush(m) ==
@@ -677,7 +717,7 @@ MFlush(m) ==
   /\ flushMu' = m
   /\ viewTurn' = IF UseTurnstile THEN None ELSE viewTurn
   /\ Goto(m, "m_chk")
-  /\ UNCHANGED <<crashed, viewMu, viewCount, writeMu, WSVars, RSVars,
+  /\ UNCHANGED <<crashed, TurnVars, viewMu, viewCount, writeMu, WSVars, RSVars,
                  MiscVars, DataVars, DurVars, GhostVars, LocalVars>>
 
 MChk(m) ==
@@ -686,7 +726,7 @@ MChk(m) ==
        THEN flushMu' = None /\ Goto(m, "idle") /\ UNCHANGED overtook
        ELSE /\ flushMu' = flushMu /\ Goto(m, "m_write")
             /\ overtook' = (overtook \/ FlusherWaits)
-  /\ UNCHANGED <<crashed, GateVars, writeMu, WSVars, RSVars, MiscVars,
+  /\ UNCHANGED <<crashed, TurnVars, GateVars, writeMu, WSVars, RSVars, MiscVars,
                  DataVars, DurVars, hist, acked, gseen, snap, recovered,
                  LocalVars>>
 
@@ -695,14 +735,14 @@ MWrite(m) ==
   /\ writeMu' = m
   /\ wsweepPending' = TRUE
   /\ Goto(m, "m_ws")
-  /\ UNCHANGED <<crashed, GateVars, flushMu, wstripeR, wstripeX, RSVars,
+  /\ UNCHANGED <<crashed, TurnVars, GateVars, flushMu, wstripeR, wstripeX, RSVars,
                  MiscVars, DataVars, DurVars, GhostVars, LocalVars>>
 
 MWSweep(m) ==
   /\ pc[m] = "m_ws" /\ wstripeR = {} /\ wstripeX = None
   /\ wstripeX' = m
   /\ Goto(m, "m_ann")
-  /\ UNCHANGED <<crashed, GateVars, BigVars, wstripeR, wsweepPending, RSVars,
+  /\ UNCHANGED <<crashed, TurnVars, GateVars, BigVars, wstripeR, wsweepPending, RSVars,
                  MiscVars, DataVars, DurVars, GhostVars, LocalVars>>
 
 \* fsync both MEMWALs before anything is installed.
@@ -710,7 +750,7 @@ MWalSync(m) ==
   /\ pc[m] = "m_in"
   /\ walASynced' = Len(walA) /\ walFSynced' = Len(walF)
   /\ Goto(m, "m_frozen")
-  /\ UNCHANGED <<crashed, GateVars, BigVars, WSVars, RSVars, MiscVars,
+  /\ UNCHANGED <<crashed, TurnVars, GateVars, BigVars, WSVars, RSVars, MiscVars,
                  DataVars, walA, walF, lowerDur, pendingInst, GhostVars,
                  LocalVars>>
 
@@ -722,7 +762,7 @@ MFrozen(m) ==
        ELSE /\ frozen' = Empty /\ frozenPresent' = FALSE
             /\ Goto(m, "m_active")
             /\ UNCHANGED <<lower, C, frozenLeft, pendingInst>>
-  /\ UNCHANGED <<crashed, GateVars, BigVars, WSVars, RSVars, MiscVars,
+  /\ UNCHANGED <<crashed, TurnVars, GateVars, BigVars, WSVars, RSVars, MiscVars,
                  active, activeN, walA, walASynced, walF, walFSynced,
                  lowerDur, GhostVars, LocalVars>>
 
@@ -738,7 +778,7 @@ MActive(m) ==
        ELSE /\ activeN' = 0
             /\ Goto(m, "m_sync")
             /\ UNCHANGED <<lower, C, active, pendingInst>>
-  /\ UNCHANGED <<crashed, GateVars, BigVars, WSVars, RSVars, MiscVars,
+  /\ UNCHANGED <<crashed, TurnVars, GateVars, BigVars, WSVars, RSVars, MiscVars,
                  frozen, frozenPresent, frozenLeft, walA, walASynced, walF,
                  walFSynced, lowerDur, GhostVars, LocalVars>>
 
@@ -746,7 +786,7 @@ MSync(m) ==
   /\ pc[m] = "m_sync"
   /\ lowerDur' = lower /\ pendingInst' = <<>>
   /\ Goto(m, "m_rel")
-  /\ UNCHANGED <<crashed, GateVars, BigVars, WSVars, RSVars, MiscVars,
+  /\ UNCHANGED <<crashed, TurnVars, GateVars, BigVars, WSVars, RSVars, MiscVars,
                  DataVars, walA, walASynced, walF, walFSynced, GhostVars,
                  LocalVars>>
 
@@ -758,7 +798,7 @@ MRelease(m) ==
   /\ wstripeX' = None /\ wsweepPending' = FALSE
   /\ writeMu' = None /\ flushMu' = None
   /\ Goto(m, "idle")
-  /\ UNCHANGED <<crashed, GateVars, wstripeR, stripeR, MiscVars, DataVars,
+  /\ UNCHANGED <<crashed, TurnVars, GateVars, wstripeR, stripeR, MiscVars, DataVars,
                  lowerDur, pendingInst, hist, gseen, snap, recovered,
                  overtook, LocalVars>>
 
@@ -778,8 +818,8 @@ Crash ==
        recovered' = ApplySeq(ApplySeq(lowerDur, Prefix(pendingInst, n)),
                              Prefix(walF, walFSynced) \o Prefix(walA, walASynced))
   /\ crashed' = TRUE
-  /\ UNCHANGED <<pc, GateVars, BigVars, WSVars, RSVars, MiscVars, DataVars,
-                 DurVars, hist, acked, gseen, snap, overtook, LocalVars>>
+  /\ UNCHANGED <<pc, TurnVars, GateVars, BigVars, WSVars, RSVars, MiscVars,
+                 DataVars, DurVars, hist, acked, gseen, snap, overtook, LocalVars>>
 
 Next ==
   \/ /\ ~crashed
@@ -809,6 +849,23 @@ Fairness ==
 
 LiveSpec == Spec /\ Fairness
 
+\* The same, except that a thread registered at the read gate is only
+\* weakly fair about taking its stripe: if sweeps keep being announced it
+\* can wait for ever. With rule R1 they are not, and it does not.
+GateFairness ==
+  /\ \A w \in Writers : /\ SF_vars(~crashed /\ pc[w] # "idle" /\ w \notin gateWait /\ WriterNext(w))
+                        /\ WF_vars(~crashed /\ w \in gateWait /\ WRStripe(w))
+  /\ \A g \in Getters : /\ SF_vars(~crashed /\ pc[g] \notin {"idle", "g_gate"} /\ GetterNext(g))
+                        /\ WF_vars(~crashed /\ pc[g] = "g_gate" /\ GStart(g))
+  /\ \A v \in Viewers : SF_vars(~crashed /\ pc[v] # "idle" /\ ViewerNext(v))
+  /\ \A f \in Finders : /\ SF_vars(~crashed /\ pc[f] # "idle" /\ f \notin gateWait /\ FinderNext(f))
+                        /\ WF_vars(~crashed /\ f \in gateWait /\ FiStripe(f))
+  /\ \A m \in Maints : SF_vars(~crashed /\ pc[m] # "idle" /\ MaintNext(m))
+  /\ SF_vars(~crashed /\ FlusherRest)
+  /\ WF_vars(~crashed /\ FLock)
+
+GateLiveSpec == Spec /\ GateFairness
+
 -----------------------------------------------------------------------------
 (* Invariants.                                                             *)
 
@@ -826,6 +883,7 @@ TypeOK ==
   /\ frozenLeft \subseteq Keys
   /\ walASynced \in 0..Len(walA) /\ walFSynced \in 0..Len(walF)
   /\ acked \in 0..Len(hist)
+  /\ gateWait \subseteq Threads /\ rpassed \in BOOLEAN
 
 \* The read stripes, and rule L2: only the flushMu holder sweeps them.
 StripeExclusion ==
@@ -915,6 +973,19 @@ RecoveryOK ==
 \* is admitted, while the flusher waits for flushMu.
 NoOvertake == ~overtook
 
+\* Rule R1: no read-stripe sweep is announced while a thread waits at the
+\* gate for the last one to be over.
+ReaderNotPassed == ~rpassed
+\* Only a thread about to take a read stripe is registered at the gate.
+GateWaitOK == \A t \in gateWait : pc[t] \in {"g_gate", "w_rstripe", "fi_stripe"}
+\* Between two chunks the flusher holds flushMu alone, and no sweep is
+\* announced: whatever it does there, for however long, it is in nobody's
+\* way but that of a View or a maintenance operation.
+BetweenChunks ==
+  pc[Flusher] = "f_chunk" =>
+     /\ flushMu = Flusher /\ stripeX = None /\ ~sweepPending
+     /\ writeMu # Flusher /\ wstripeX # Flusher
+
 -----------------------------------------------------------------------------
 (* Liveness (checked with LiveSpec).                                       *)
 
@@ -926,4 +997,7 @@ FlushCompletes == frozenPresent ~> (~frozenPresent \/ crashed)
 \* see a stuck subset of threads while any other thread can still move;
 \* this property can.
 AllFinish == \A t \in Threads : (pc[t] # "idle") ~> (pc[t] = "idle" \/ crashed)
+\* A thread registered at the read gate gets its stripe (checked with
+\* GateLiveSpec, which gives it no strong fairness there).
+GateWaiterGetsIn == \A t \in Threads : (t \in gateWait) ~> (t \in stripeR \/ crashed)
 =============================================================================

@@ -121,6 +121,12 @@ inductive YLock (W S N : Nat) where
   | writeMu
   | wsweepGate
   | wstripe (i : Fin W)
+  /-- Rule R1. Not a mutex: it is "held" by the readers registered at the
+  read gate, from when one registers until it has its stripe, and a
+  sweeper of the read stripes waits for it to be free before it locks
+  the gate. Like a lock of the view group, it is attributed to any one of
+  the threads that hold it. -/
+  | readTurn
   | sweepGate
   | stripe (i : Fin S)
   | shard (j : Fin N)
@@ -135,10 +141,11 @@ def YLock.rank {W S N : Nat} : YLock W S N → Nat
   | .writeMu => 3
   | .wsweepGate => 4
   | .wstripe i => 5 + i.val
-  | .sweepGate => 5 + W
-  | .stripe i => 6 + W + i.val
-  | .shard _ => 6 + W + S
-  | .leaf _ => 7 + W + S
+  | .readTurn => 5 + W
+  | .sweepGate => 6 + W
+  | .stripe i => 7 + W + i.val
+  | .shard _ => 7 + W + S
+  | .leaf _ => 8 + W + S
 
 /-- Every write stripe, in index order: a write-stripe sweep. -/
 def allW (W S N : Nat) : List (YLock W S N) := (List.finRange W).map YLock.wstripe
@@ -170,21 +177,27 @@ inductive Op (W S N : Nat) where
 open YLock in
 /-- The locks an operation takes, in the order it takes them. A thread on a
 slow path locks `viewTurn` first; a thread that sees a sweep announced locks
-and unlocks the matching gate before its stripe. -/
+and unlocks the matching gate before its stripe, and at the read gate it
+registers first (`readTurn`). A sweeper of the read stripes waits for
+`readTurn` before the gate (rule R1). -/
 def Op.plan {W S N : Nat} : Op W S N → List (YLock W S N)
   | .putVlog i c => [viewTurn, wsweepGate, wstripe i, leaf c]
   | .put i j c => [viewTurn, wsweepGate, wstripe i, shard j, leaf c]
-  | .merge i r j c => [viewTurn, wsweepGate, wstripe i, sweepGate, stripe r, shard j, leaf c]
-  | .get r j c => [sweepGate, stripe r, shard j, leaf c]
+  | .merge i r j c =>
+      [viewTurn, wsweepGate, wstripe i, readTurn, sweepGate, stripe r, shard j, leaf c]
+  | .get r j c => [readTurn, sweepGate, stripe r, shard j, leaf c]
   | .stopWriters r j c =>
-      [viewTurn, writeMu, wsweepGate] ++ allW W S N ++ [sweepGate, stripe r, shard j, leaf c]
+      [viewTurn, writeMu, wsweepGate] ++ allW W S N
+        ++ [readTurn, sweepGate, stripe r, shard j, leaf c]
   | .viewOpen => [viewTurn, viewMu, flushMu, writeMu, wsweepGate] ++ allW W S N
   | .viewJoin => [viewTurn, viewMu]
   | .viewBody j c => [flushMu, writeMu, wsweepGate] ++ allW W S N ++ [shard j, leaf c]
-  | .install => [flushMu, sweepGate] ++ allS W S N
-  | .rotate => [flushMu, writeMu, wsweepGate] ++ allW W S N ++ [sweepGate] ++ allS W S N
+  | .install => [flushMu, readTurn, sweepGate] ++ allS W S N
+  | .rotate =>
+      [flushMu, writeMu, wsweepGate] ++ allW W S N ++ [readTurn, sweepGate] ++ allS W S N
   | .maintenance =>
-      [viewTurn, flushMu, writeMu, wsweepGate] ++ allW W S N ++ [sweepGate] ++ allS W S N
+      [viewTurn, flushMu, writeMu, wsweepGate] ++ allW W S N
+        ++ [readTurn, sweepGate] ++ allS W S N
 
 /-- A segment: a rank-sorted list whose ranks all lie in `[lo, hi)`. -/
 def Seg {W S N : Nat} (lo hi : Nat) (l : List (YLock W S N)) : Prop :=
@@ -234,7 +247,7 @@ theorem segW (W S N : Nat) : Seg 5 (5 + W) (allW W S N) := by
     omega
 
 /-- A read-stripe sweep is a segment. -/
-theorem segS (W S N : Nat) : Seg (6 + W) (6 + W + S) (allS W S N) := by
+theorem segS (W S N : Nat) : Seg (7 + W) (7 + W + S) (allS W S N) := by
   refine ⟨?_, ?_⟩
   · unfold allS
     rw [List.pairwise_map]
@@ -255,12 +268,12 @@ theorem Seg.thenW {W S N : Nat} {lo hi : Nat} {l : List (YLock W S N)}
   Seg.append ((segW W S N).weaken hlo (Nat.le_refl _)) h (by omega) hhi
 
 theorem Seg.thenS {W S N : Nat} {lo hi : Nat} {l : List (YLock W S N)}
-    (h : Seg (6 + W + S) hi l) (hlo : lo ≤ 6 + W) (hhi : 6 + W + S ≤ hi) :
+    (h : Seg (7 + W + S) hi l) (hlo : lo ≤ 7 + W) (hhi : 7 + W + S ≤ hi) :
     Seg lo hi (allS W S N ++ l) :=
   Seg.append ((segS W S N).weaken hlo (Nat.le_refl _)) h (by omega) hhi
 
 /-- Every plan is one segment. -/
-theorem plan_seg {W S N : Nat} (op : Op W S N) : Seg 0 (8 + W + S) op.plan := by
+theorem plan_seg {W S N : Nat} (op : Op W S N) : Seg 0 (9 + W + S) op.plan := by
   cases op <;>
     simp only [Op.plan, List.cons_append, List.nil_append, List.append_assoc] <;>
     repeat (first
