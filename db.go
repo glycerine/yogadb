@@ -1520,9 +1520,9 @@ func (db *FlexDB) lookupOldFlexSpaceVPtrWithHint(key string, nh *memSparseIndexT
 // Goroutine safe.
 func (db *FlexDB) Len() int64 {
 	db.requireReadsAllowed()
-	db.topMutRW.RLock()
+	w := db.topMutRW.lockStopWriters()
 	v, _, _ := db.liveCounts()
-	db.topMutRW.RUnlock()
+	db.topMutRW.unlockStopWriters(w)
 	return v
 }
 
@@ -1533,9 +1533,9 @@ func (db *FlexDB) Len() int64 {
 // Goroutine safe.
 func (db *FlexDB) LenBigSmall() (big int64, small int64) {
 	db.requireReadsAllowed()
-	db.topMutRW.RLock()
+	w := db.topMutRW.lockStopWriters()
 	_, big, small = db.liveCounts()
-	db.topMutRW.RUnlock()
+	db.topMutRW.unlockStopWriters(w)
 	return
 }
 
@@ -2267,8 +2267,8 @@ func (db *FlexDB) writeLockHeldFinalMetrics(kvFoot, vlogFoot int64) *Metrics {
 // user payload stored (it includes kv128 encoding overhead of ~10-20 bytes
 // per entry; values separated to VLOG are represented by 16-byte VPtrs).
 func (db *FlexDB) CumulativeMetrics() *Metrics {
-	db.topMutRW.RLock()
-	defer db.topMutRW.RUnlock()
+	w := db.topMutRW.lockStopWriters()
+	defer db.topMutRW.unlockStopWriters(w)
 
 	m := &Metrics{}
 
@@ -4108,9 +4108,12 @@ func (db *FlexDB) Find(smod SearchModifier, key string) (kvc *KVcloser, exact bo
 		}
 		return db.findExact(smod, key)
 	}
-	db.topMutRW.RLock()
+	// An ordered search reads the active memtable in key order, which
+	// needs the writers stopped. It does not need a View: a flush may run
+	// between two Finds, and point reads go on.
+	w := db.topMutRW.lockStopWriters()
 	const x = false
-	defer db.topMutRW.RUnlock()
+	defer db.topMutRW.unlockStopWriters(w)
 	defer recoverIterIOErr(&err)
 	if db.snapshotFault != nil {
 		return nil, false, db.snapshotFault
