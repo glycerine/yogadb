@@ -49,11 +49,13 @@ const (
 	CompressS2 CompressCodec = 2
 )
 
-// vlogDefaultCodec compresses every new VLOG value with s2 (s2.Encode).
-// On 256B-4KB values it compresses about like minlz level Fastest, at
-// ~1.4-4.7 GB/s, and decodes ~30% faster (~4-5 GB/s); incompressible
-// values are stored raw.
-const vlogDefaultCodec = CompressS2
+// vlogDefaultCodec compresses every new VLOG value with minlz level
+// Fastest, at ~1.3-8 GB/s on 256B-4KB values, decoding at ~3.3 GB/s;
+// incompressible values are stored raw. CompressS2 compressed as well
+// and decoded ~30% faster in isolation, but end to end (1M x 256B
+// values) the two were level: both ~+9% batch writes, ~-10% scattered
+// scans and 48% less VLOG than no compression.
+const vlogDefaultCodec = CompressMinLZFast
 
 const (
 	vlogEntryHeaderSize = 66
