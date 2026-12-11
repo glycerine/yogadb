@@ -1,0 +1,5 @@
+name = "NewLocking"
+defaultTargets = ["NewLocking"]
+
+[[lean_lib]]
+name = "NewLocking"
