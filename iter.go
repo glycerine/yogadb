@@ -167,10 +167,6 @@ type Iter struct {
 
 	// Sequential VLOG readahead for value scans (see vlogReadahead).
 	ra vlogReadahead
-
-	// vScratch is reused by FetchVAppend to read one whole VLOG entry
-	// (header + value) for verification without a per-value allocation.
-	vScratch []byte
 }
 
 // PathCounts returns diagnostic counters showing which Next() code paths were taken.
@@ -1665,7 +1661,9 @@ func (it *Iter) FetchVAppend(dst []byte) (val []byte, vtyp uint64, hlc HLC, err 
 	if it.db.vlog == nil {
 		return dst, 0, 0, fmt.Errorf("flexdb: VPtr but VLOG is nil")
 	}
-	val, it.vScratch, err = it.db.vlog.readAppend(dst, kv.Vptr, it.vScratch)
+	// Through the iterator's readahead window: values that sit close
+	// together in the VLOG, in scan order, come from one large read.
+	val, err = it.db.vlog.readAheadAppend(dst, kv.Vptr, &it.ra, it.dir < 0)
 	return val, kv.Vtyp(), kv.Hlc, err
 }
 

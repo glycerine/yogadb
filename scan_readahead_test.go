@@ -255,3 +255,77 @@ func TestScanReadaheadCorrectWithInterleavedWrites(t *testing.T) {
 	panicOn(db.Sync())
 	checkScanValues(t, db, want, "interleaved, flushed")
 }
+
+// FetchVAppend scans (the Iter API, not Ascend/Descend) must also read a
+// key-ordered VLOG in chunks, in both directions, with correct values and
+// no per-value allocation once dst is reused.
+func TestFetchVAppendReadsKeyOrderedVLOGInChunks(t *testing.T) {
+	const n = 20_000
+	db, keys := loadScanTestDB(t, n)
+	defer db.Close()
+	want := make(map[string][]byte, n)
+	for _, k := range keys {
+		want[string(k)] = scanTestValue(string(k), 0)
+	}
+	makeVLOGGarbage(db, keys, want)
+	_, err := db.VacuumVLOG()
+	panicOn(err)
+
+	cf := &countingReadBytesFileForTest{File: db.vlog.fd}
+	db.vlog.fd = cf
+	defer func() { db.vlog.fd = cf.File }()
+
+	for _, backward := range []bool{false, true} {
+		cf.reads.Store(0)
+		cnt := 0
+		var buf []byte
+		var allocs float64
+		db.View(func(ro *ReadOnlyTx) error {
+			it := ro.NewIter()
+			defer it.Close()
+			step := func() {
+				if backward {
+					it.Prev()
+				} else {
+					it.Next()
+				}
+			}
+			if backward {
+				it.SeekLast()
+			} else {
+				it.SeekFirst()
+			}
+			for ; it.Valid(); step() {
+				buf, _, _, err = it.FetchVAppend(buf[:0])
+				if err != nil {
+					t.Fatalf("FetchVAppend %q: %v", it.Key(), err)
+				}
+				if string(buf) != string(want[it.Key()]) {
+					t.Fatalf("FetchVAppend %q = %q, want %q", it.Key(), buf, want[it.Key()])
+				}
+				cnt++
+			}
+			// Zero allocations per fetch, measured over part of a scan.
+			if backward {
+				it.SeekLast()
+			} else {
+				it.SeekFirst()
+			}
+			allocs = testing.AllocsPerRun(1000, func() {
+				buf, _, _, _ = it.FetchVAppend(buf[:0])
+				step()
+			})
+			return nil
+		})
+		if cnt != n {
+			t.Fatalf("backward=%v: scanned %d, want %d", backward, cnt, n)
+		}
+		if r := cf.reads.Load(); r > n/50+50 {
+			t.Fatalf("backward=%v: FetchVAppend scan of %d key-ordered values did %d VLOG reads; want chunked (<= %d)",
+				backward, n, r, n/50+50)
+		}
+		if allocs != 0 {
+			t.Fatalf("backward=%v: FetchVAppend with reused dst: %v allocs/op, want 0", backward, allocs)
+		}
+	}
+}

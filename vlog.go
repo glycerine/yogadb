@@ -685,29 +685,6 @@ func (vl *valueLog) read(vp VPtr) ([]byte, error) {
 	return vlogVerifyEntry(buf, vp)
 }
 
-// readAppend is read without the per-call allocation: the entry is read
-// into scratch (grown if needed, and returned for reuse), verified, and its
-// value appended to dst. Pass dst == nil for a fresh value slice, or
-// buf[:0] to reuse buf's capacity. scratch must not alias dst.
-func (vl *valueLog) readAppend(dst []byte, vp VPtr, scratch []byte) (val, newScratch []byte, err error) {
-	if err := validateVPtrForRead(vp); err != nil {
-		return dst, scratch, err
-	}
-	entrySize := vlogEntryHeaderSize + int(vp.Length)
-	if cap(scratch) < entrySize {
-		scratch = make([]byte, entrySize)
-	}
-	buf := scratch[:entrySize]
-	if err := vl.readAt(buf, int64(vp.Offset), "vlog"); err != nil {
-		return dst, scratch, err
-	}
-	v, err := vlogVerifyEntry(buf, vp)
-	if err != nil {
-		return dst, scratch, err
-	}
-	return append(dst, v...), scratch, nil
-}
-
 // vlogVerifyEntry checks one whole entry (header + value bytes) against vp
 // and its checksums (header CRC, value CRC, blake3) and returns the value,
 // a subslice of buf.
@@ -879,8 +856,17 @@ const (
 // readAhead returns vp's value (a fresh copy the caller may keep), reading
 // through ra. backward is the scan direction (descending keys).
 func (vl *valueLog) readAhead(vp VPtr, ra *vlogReadahead, backward bool) ([]byte, error) {
+	return vl.readAheadAppend(nil, vp, ra, backward)
+}
+
+// readAheadAppend is readAhead that appends vp's value to dst and returns
+// the extended slice: pass nil for a fresh slice, or buf[:0] to reuse
+// buf. A value that is not served from the readahead window is read into
+// ra.buf (reused as scratch), so neither path allocates once ra.buf and
+// dst are large enough. dst must not alias ra.buf.
+func (vl *valueLog) readAheadAppend(dst []byte, vp VPtr, ra *vlogReadahead, backward bool) ([]byte, error) {
 	if err := validateVPtrForRead(vp); err != nil {
-		return nil, err
+		return dst, err
 	}
 	start := int64(vp.Offset)
 	end := start + vlogEntryHeaderSize + int64(vp.Length)
@@ -890,7 +876,7 @@ func (vl *valueLog) readAhead(vp VPtr, ra *vlogReadahead, backward bool) ([]byte
 	}
 	if ra.n > 0 && start >= ra.off && end <= ra.off+ra.n {
 		ra.lastStart, ra.lastEnd, ra.have = start, end, true
-		return vlogCopyVerified(ra.buf[start-ra.off:end-ra.off], vp)
+		return vlogAppendVerified(dst, ra.buf[start-ra.off:end-ra.off], vp)
 	}
 
 	seq := false
@@ -909,10 +895,21 @@ func (vl *valueLog) readAhead(vp VPtr, ra *vlogReadahead, backward bool) ([]byte
 	ra.lastStart, ra.lastEnd, ra.have = start, end, true
 
 	// Only the already-written region of the file is read in chunks;
-	// entries still in the append buffer take the normal path.
+	// entries still in the append buffer take the single-entry path.
 	limit := vl.wbufOff.Load()
 	if ra.win == 0 || end > limit {
-		return vl.read(vp)
+		// Single-entry read into ra.buf as scratch. The window is not
+		// kept (ra.n = 0): the entry may have come from the append buffer.
+		need := int(end - start)
+		if cap(ra.buf) < need {
+			ra.buf = make([]byte, need)
+		}
+		ra.buf = ra.buf[:need]
+		ra.n = 0
+		if err := vl.readAt(ra.buf, start, "vlog"); err != nil {
+			return dst, err
+		}
+		return vlogAppendVerified(dst, ra.buf, vp)
 	}
 	var cs, ce int64
 	if backward {
@@ -929,18 +926,18 @@ func (vl *valueLog) readAhead(vp VPtr, ra *vlogReadahead, backward bool) ([]byte
 	ra.buf = ra.buf[:need]
 	if err := readAtFull(vl.fd, ra.buf, cs, "vlog readahead"); err != nil {
 		ra.n = 0
-		return nil, err
+		return dst, err
 	}
 	ra.off, ra.n = cs, int64(need)
-	return vlogCopyVerified(ra.buf[start-cs:end-cs], vp)
+	return vlogAppendVerified(dst, ra.buf[start-cs:end-cs], vp)
 }
 
-func vlogCopyVerified(entry []byte, vp VPtr) ([]byte, error) {
+// vlogAppendVerified verifies one whole entry against vp and appends its
+// value to dst.
+func vlogAppendVerified(dst, entry []byte, vp VPtr) ([]byte, error) {
 	val, err := vlogVerifyEntry(entry, vp)
 	if err != nil {
-		return nil, err
+		return dst, err
 	}
-	out := make([]byte, len(val))
-	copy(out, val)
-	return out, nil
+	return append(dst, val...), nil
 }
