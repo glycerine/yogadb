@@ -11,6 +11,7 @@ require (
 	github.com/glycerine/porcupine v1.2.8-jea
 	github.com/glycerine/uart v0.12.16
 	github.com/glycerine/vfs v0.4.2
+	github.com/minio/minlz v1.3.3
 )
 
 require (
@@ -18,5 +19,6 @@ require (
 	github.com/glycerine/one_tree_rwmut v1.0.0 // indirect
 	github.com/klauspost/compress v1.20.5 // indirect
 	github.com/klauspost/cpuid/v2 v2.4.2 // indirect
+	github.com/zeebo/xxh3 v1.1.1-0.20261202184556-c6fdb4dbc380 // indirect
 	golang.org/x/sys v0.44.0 // indirect
 )
