@@ -110,45 +110,58 @@ func (db *FlexDB) mustDrainFrozenXLocked() {
 }
 
 // canRotateXLocked reports whether the active memtable can become the
-// frozen one. Caller holds the exclusive lock.
+// frozen one. Caller holds flushMu and has stopped the writers.
 func (db *FlexDB) canRotateXLocked() bool {
 	m := db.mt
-	return db.frozen == nil && db.allowReads.Load() && db.snap == nil && db.restoreID == "" &&
+	return db.frozen == nil && !db.closed && db.allowReads.Load() &&
+		db.snap == nil && db.restoreID == "" && db.snapshotFault == nil &&
 		m.snapshot == nil && m.bulk.count == 0 && !m.empty.Load()
 }
 
 // rotateXLocked makes the active memtable the frozen one and installs an
-// empty active memtable with a new MEMWAL file. Caller holds the exclusive
-// lock, and canRotateXLocked is true.
+// empty active memtable with a new MEMWAL file. Caller holds every lock,
+// and canRotateXLocked is true.
+func (db *FlexDB) rotateXLocked() error {
+	nm, err := db.rotatePrepare()
+	if err != nil {
+		return err
+	}
+	db.rotateSwap(nm)
+	return nil
+}
+
+// rotatePrepare does the file work of a rotation and returns the next
+// active memtable. Caller holds flushMu and has stopped the writers; point
+// reads may be running.
 //
 // Each memtable generation has its own MEMWAL file (rule W1). The active
 // one is always FLEXDB.MEMWAL; at rotation that file is renamed to
 // FLEXDB.MEMWAL.FROZEN and a new FLEXDB.MEMWAL is created. Recovery replays
 // the frozen file, if there is one, and then the active one (rule W4).
-func (db *FlexDB) rotateXLocked() error {
+func (db *FlexDB) rotatePrepare() (*memtable, error) {
 	old := db.mt
 
 	// Rule W2: the outgoing MEMWAL is completely durable before any write
 	// goes to the next one. Otherwise a crash could keep a later write and
 	// lose an earlier one.
 	if err := old.logFlush(); err != nil {
-		return fmt.Errorf("flush memwal: %w", err)
+		return nil, fmt.Errorf("flush memwal: %w", err)
 	}
 	if err := old.memWalFD.Sync(); err != nil {
-		return fmt.Errorf("sync memwal: %w", err)
+		return nil, fmt.Errorf("sync memwal: %w", err)
 	}
 	atomic.AddInt64(&db.MemWALFsyncs, 1)
 
 	walPath := filepath.Join(db.Path, memWalName)
 	frozenPath := filepath.Join(db.Path, memWalFrozenName)
 	if err := db.vfs.Rename(walPath, frozenPath); err != nil {
-		return fmt.Errorf("rename memwal: %w", err)
+		return nil, fmt.Errorf("rename memwal: %w", err)
 	}
 	fd, err := db.vfs.OpenReadWrite(walPath, vfs.WriteCategoryUnspecified)
 	if err != nil {
 		// Put the name back; the old memtable stays active.
 		_ = db.vfs.Rename(frozenPath, walPath)
-		return fmt.Errorf("create memwal: %w", err)
+		return nil, fmt.Errorf("create memwal: %w", err)
 	}
 	nm := db.spare
 	db.spare = nil
@@ -174,13 +187,18 @@ func (db *FlexDB) rotateXLocked() error {
 		nm.memWalFD = nil
 		db.spare = nm
 		_ = db.vfs.Rename(frozenPath, walPath)
-		return fmt.Errorf("start memwal: %w", err)
+		return nil, fmt.Errorf("start memwal: %w", err)
 	}
+	return nm, nil
+}
 
+// rotateSwap makes the active memtable the frozen one and nm the active
+// one. Caller holds every lock.
+func (db *FlexDB) rotateSwap(nm *memtable) {
+	old := db.mt
 	old.immutable = true
 	db.frozen = old
 	db.mt = nm
-	return nil
 }
 
 // drainFrozenXLocked installs what is left of the frozen memtable, syncs
@@ -197,28 +215,54 @@ func (db *FlexDB) drainFrozenXLocked() error {
 }
 
 // finishFrozenFlushXLocked makes the fully installed frozen memtable
-// durable in FlexSpace and drops it. Caller holds the exclusive lock.
+// durable in FlexSpace and drops it. Caller holds every lock.
 func (db *FlexDB) finishFrozenFlushXLocked() error {
 	if err := db.cache.flushDirtyPages(); err != nil {
 		return fmt.Errorf("flush dirty pages: %w", err)
 	}
 	db.persistCounters()
 	db.ff.Sync()
-
 	fz := db.frozen
+	db.frozen = nil
+	db.flushSeq++
+	return db.retireFrozen(fz)
+}
+
+// finishFrozenFlush is finishFrozenFlushXLocked for the flusher, which
+// holds flushMu and stops the point reads only while it changes what they
+// read.
+func (db *FlexDB) finishFrozenFlush() error {
+	L := &db.topMutRW
+	L.sweepR()
+	err := db.cache.flushDirtyPages()
+	if err != nil {
+		L.unsweepR()
+		return fmt.Errorf("flush dirty pages: %w", err)
+	}
+	db.persistCounters()
+	db.ff.Sync()
+	fz := db.frozen
+	db.frozen = nil
+	db.flushSeq++
+	L.unsweepR()
+	return db.retireFrozen(fz)
+}
+
+// retireFrozen removes the MEMWAL of a dropped frozen memtable and keeps
+// the memtable for the next rotation. Nobody else can reach fz any more.
+// Caller holds flushMu.
+func (db *FlexDB) retireFrozen(fz *memtable) error {
 	// Rule W3: only now, with every entry in synced FlexSpace, may the
 	// frozen MEMWAL go.
 	if err := db.removeFrozenMemWAL(fz.memWalFD); err != nil {
 		return err
 	}
-	db.frozen = nil
 	fz.memWalFD = nil
 	fz.immutable = false
 	fz.clearData(true)
 	fz.memWalBuf = fz.memWalBuf[:0]
 	fz.memWalWriteOffset = memWalHeaderSize
 	db.spare = fz
-	db.flushSeq++
 	return nil
 }
 

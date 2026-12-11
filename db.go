@@ -1273,7 +1273,9 @@ type FlexDB struct {
 	tree  *memSparseIndexTree // in-memory sparse index (rebuilt on open)
 	cache *intervalCache
 
-	topMutRW sync.RWMutex
+	// topMutRW is the locking of NEW_LOCKING.md (locks.go). The name is
+	// from the sync.RWMutex it replaced.
+	topMutRW dbLocks
 
 	allowReads atomic.Bool
 
@@ -1777,6 +1779,7 @@ func openFlexEngine(path string, cfg Config, fs vfs.FS, passive bool) (*FlexDB, 
 		flushTrigger: make(chan struct{}, 1),
 		flushHalt:    idem.NewHalterNamed("flushWorker-orig"),
 	}
+	db.topMutRW.init()
 	db.cache.db = db
 	for i := range db.cache.partitions {
 		db.cache.partitions[i].db = db
@@ -5982,16 +5985,77 @@ func (db *FlexDB) doAutoVacuumLocked() error {
 // only called by the flushWorker goroutine.
 //
 // doFlush rotates the active memtable into the frozen position and installs
-// the frozen memtable into FlexSpace a chunk at a time, giving up the lock
-// between chunks so that reads and writes continue during the flush
-// (memtable_frozen.go).
+// the frozen memtable into FlexSpace a chunk at a time (memtable_frozen.go).
+// It holds flushMu throughout, which keeps Views and maintenance out; it
+// stops the writers only for the rotation, and the point reads only for
+// one chunk at a time. NEW_LOCKING.md section 6, "Flush".
 func (db *FlexDB) doFlush() (err error) {
-	db.topMutRW.Lock()
+	L := &db.topMutRW
+	L.lockFlush()
+
+	if db.frozen == nil {
+		L.flusherStopWriters()
+		if !db.canRotateXLocked() {
+			// Nothing to rotate, or a state in which the memtable must
+			// be flushed with everyone held out.
+			L.sweepR()
+			return db.doFlushExclusive()
+		}
+		nm, err := db.rotatePrepare()
+		if err == nil {
+			L.sweepR()
+			db.rotateSwap(nm)
+			L.unsweepR()
+		}
+		L.flusherResumeWriters()
+		if err != nil {
+			L.unlockFlush()
+			return fmt.Errorf("doFlush rotate: %w", err)
+		}
+	}
+
+	fz := db.frozen
+	for {
+		L.sweepR()
+		done, err := db.flushMemtableChunk(fz, false, flushChunkBudget)
+		L.unsweepR()
+		if err != nil {
+			L.unlockFlush()
+			return fmt.Errorf("doFlush flush memtable: %w", err)
+		}
+		if done {
+			break
+		}
+		runtime.Gosched()
+	}
+	if err := db.finishFrozenFlush(); err != nil {
+		L.unlockFlush()
+		return fmt.Errorf("doFlush: %w", err)
+	}
+	if db.cfg.PiggybackGC_on_SyncOrFlush {
+		L.sweepR()
+		db.maybePiggybackGC()
+		L.unsweepR()
+	}
+	if db.cfg.AutoVacuumPct <= 0 {
+		L.unlockFlush()
+		return nil
+	}
+	// An auto-vacuum needs everyone held out; it takes over our locks.
+	L.flusherStopWriters()
+	L.sweepR()
+	if !db.maybeStartAutoVacuumXLocked() {
+		L.Unlock()
+	}
+	return nil
+}
+
+// doFlushExclusive is doFlush for the states that cannot rotate. The caller
+// holds every lock, and they are released (or handed to an auto-vacuum)
+// here.
+func (db *FlexDB) doFlushExclusive() (err error) {
 	autoVacuumHandoff := false
 	defer func() {
-		if false {
-			vv("end of doFlush: sessionMetrics() = '%v'", db.writeLockHeldSessionMetrics())
-		}
 		if err == nil {
 			autoVacuumHandoff = db.maybeStartAutoVacuumXLocked()
 		}
@@ -6009,47 +6073,17 @@ func (db *FlexDB) doFlush() (err error) {
 		_ = db.forceSnapshot()
 		return nil
 	}
-	if db.frozen == nil {
-		if db.mt.empty.Load() {
-			return nil
-		}
-		if !db.allowReads.Load() && db.mt.bulk.count > 0 {
-			// During the read-disabled bulk-load phase, background flushes can turn
-			// a pristine initial load into repeated reload merges. Keep this phase
-			// under explicit user control: Sync flushes it, and AllowReads performs
-			// the required transition.
-			return nil
-		}
-		if !db.canRotateXLocked() {
-			return db.flushWholeXLocked()
-		}
-		if err := db.rotateXLocked(); err != nil {
-			return fmt.Errorf("doFlush rotate: %w", err)
-		}
+	if db.mt.empty.Load() {
+		return nil
 	}
-
-	fz := db.frozen
-	for {
-		done, err := db.flushMemtableChunk(fz, true, flushChunkBudget)
-		if err != nil {
-			return fmt.Errorf("doFlush flush memtable: %w", err)
-		}
-		if done {
-			break
-		}
-		db.topMutRW.Unlock()
-		runtime.Gosched()
-		db.topMutRW.Lock()
-		if db.frozen != fz {
-			// Whoever held the lock finished this flush.
-			return nil
-		}
+	if !db.allowReads.Load() && db.mt.bulk.count > 0 {
+		// During the read-disabled bulk-load phase, background flushes can turn
+		// a pristine initial load into repeated reload merges. Keep this phase
+		// under explicit user control: Sync flushes it, and AllowReads performs
+		// the required transition.
+		return nil
 	}
-	if err := db.finishFrozenFlushXLocked(); err != nil {
-		return fmt.Errorf("doFlush: %w", err)
-	}
-	db.maybePiggybackGC()
-	return nil
+	return db.flushWholeXLocked()
 }
 
 // flushWholeXLocked flushes the active memtable into FlexSpace in one step,
