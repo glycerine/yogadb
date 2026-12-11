@@ -57,6 +57,7 @@ func (m *memtable) initShards() {
 		m.shards[i] = &memShard{ks: makeKeyStable(64)}
 	}
 	m.ord = m.ord[:0]
+	m.ordSorted = 0
 	m.ordDirty.Store(false)
 }
 
@@ -70,6 +71,7 @@ func (m *memtable) clearShards(x bool) {
 		sh.merged = 0
 	}
 	m.ord = m.ord[:0]
+	m.ordSorted = 0
 	m.ordDirty.Store(false)
 }
 
@@ -129,6 +131,9 @@ func (m *memtable) ensureOrdered(x bool) {
 			tail = append(tail, memOrdEnt{pfx: keyStablePrefix(kvs[slot].Key), sh: uint32(i), slot: uint32(slot)})
 		}
 		sh.merged = len(kvs)
+	}
+	if len(tail) > 1 {
+		m.ordSorted += len(tail)
 	}
 	slices.SortFunc(tail, func(a, b memOrdEnt) int {
 		if a.pfx != b.pfx {

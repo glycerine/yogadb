@@ -28,7 +28,10 @@ type memtable struct {
 	ord      []memOrdEnt // every key, in ascending key order
 	ordDirty atomic.Bool // keys were added since ord was built
 	ordTail  []memOrdEnt // scratch
-	ordMerge []memOrdEnt // scratch
+	// ordSorted counts the keys that ensureOrdered has put through a
+	// comparison sort. Keys that arrive in ascending order need none.
+	ordSorted int
+	ordMerge  []memOrdEnt // scratch
 
 	// bulk is used only for pristine initial batch loads. It
 	// avoid per-key sorted-table insertion until a read requires materialization or
