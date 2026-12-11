@@ -1,8 +1,10 @@
 package yogadb
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"path/filepath"
 	"strings"
@@ -787,4 +789,86 @@ func TestFlexDB_VLOG_DedupBatch(t *testing.T) {
 	}
 
 	db.Close()
+}
+
+// corruptReadAtFileForTest returns file bytes with mutate applied to what
+// was read, simulating on-disk corruption at a known spot.
+type corruptReadAtFileForTest struct {
+	vfs.File
+	mutate func(p []byte, off int64)
+}
+
+func (f corruptReadAtFileForTest) ReadAt(p []byte, off int64) (int, error) {
+	n, err := f.File.ReadAt(p, off)
+	if n > 0 {
+		f.mutate(p[:n], off)
+	}
+	return n, err
+}
+
+// Scans (the readahead path) skip the blake3 check but keep the CRC
+// checks; point reads (valueLog.read) keep all of them.
+func TestValueLogScanSkipsBlake3KeepsCRC(t *testing.T) {
+	fs, dir := newTestFS(t)
+	vl, err := openValueLog(filepath.Join(dir, "LARGE.VLOG"), fs)
+	if err != nil {
+		t.Fatalf("openValueLog: %v", err)
+	}
+	defer vl.close()
+
+	want := []byte(makeTestValue(256))
+	vp, err := vl.append(want, HLC(1))
+	if err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	panicOn(vl.flushBuf()) // reads go to the file, through the wrapper
+	clean := vl.fd
+	defer func() { vl.fd = clean }()
+
+	// at applies fn to the entry bytes in p, given p was read at off.
+	at := func(fn func(entry []byte)) func(p []byte, off int64) {
+		return func(p []byte, off int64) {
+			start := int64(vp.Offset) - off
+			end := start + vlogEntryHeaderSize + int64(vp.Length)
+			if start >= 0 && end <= int64(len(p)) {
+				fn(p[start:end])
+			}
+		}
+	}
+
+	// 1. Stored blake3 is wrong but the header CRC matches it (so only the
+	// blake3 check can notice): point read rejects, scan read accepts.
+	vl.fd = corruptReadAtFileForTest{File: clean, mutate: at(func(e []byte) {
+		e[24] ^= 0xff
+		binary.LittleEndian.PutUint32(e[0:4], crc32.Checksum(e[4:56], crc32cTable))
+	})}
+	if _, err := vl.read(vp); err == nil || !strings.Contains(err.Error(), "blake3 mismatch") {
+		t.Fatalf("point read with bad blake3: err=%v, want blake3 mismatch", err)
+	}
+	var ra vlogReadahead
+	got, err := vl.readAheadAppend(nil, vp, &ra, false)
+	if err != nil || string(got) != string(want) {
+		t.Fatalf("scan read with bad blake3: err=%v, value ok=%v; want the value (blake3 skipped)", err, string(got) == string(want))
+	}
+
+	// 2. A flipped value byte: both paths reject it via the value CRC.
+	vl.fd = corruptReadAtFileForTest{File: clean, mutate: at(func(e []byte) {
+		e[vlogEntryHeaderSize+100] ^= 0x01
+	})}
+	if _, err := vl.read(vp); err == nil || !strings.Contains(err.Error(), "value CRC mismatch") {
+		t.Fatalf("point read with flipped value byte: err=%v, want value CRC mismatch", err)
+	}
+	ra = vlogReadahead{}
+	if _, err := vl.readAheadAppend(nil, vp, &ra, false); err == nil || !strings.Contains(err.Error(), "value CRC mismatch") {
+		t.Fatalf("scan read with flipped value byte: err=%v, want value CRC mismatch", err)
+	}
+
+	// 3. A corrupted header field: both paths reject it via the header CRC.
+	vl.fd = corruptReadAtFileForTest{File: clean, mutate: at(func(e []byte) {
+		e[5] ^= 0x01 // inside the HLC
+	})}
+	ra = vlogReadahead{}
+	if _, err := vl.readAheadAppend(nil, vp, &ra, false); err == nil || !strings.Contains(err.Error(), "header CRC mismatch") {
+		t.Fatalf("scan read with corrupted header: err=%v, want header CRC mismatch", err)
+	}
 }

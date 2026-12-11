@@ -1627,6 +1627,10 @@ func (it *Iter) Large() bool {
 // bytes and any error from the VLOG read. If the value is
 // inline and not large, it will still be returned
 // (and the error will be nil).
+//
+// Like all iterator value reads, a VLOG value is verified by its header
+// and value CRC32Cs but not by its blake3 hash, which point reads
+// (Get, FetchLarge) still check; see vlogVerifyEntryCRC.
 func (it *Iter) FetchV() (val []byte, vtyp uint64, hlc HLC, err error) {
 	if !it.valid || it.pKV == nil || it.skipValues {
 		return nil, 0, 0, nil
@@ -1637,7 +1641,9 @@ func (it *Iter) FetchV() (val []byte, vtyp uint64, hlc HLC, err error) {
 	if !it.pKV.HasVPtr() {
 		return it.Vin(), it.pKV.Vtyp(), it.pKV.Hlc, nil
 	}
-	return it.db.resolveVPtr(*it.pKV, it.x)
+	// A fresh copy, read like FetchVAppend: through the scan's readahead
+	// window, with CRC (not blake3) verification.
+	return it.FetchVAppend(nil)
 }
 
 // FetchVAppend is FetchV that appends the current value to dst and

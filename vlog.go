@@ -689,6 +689,26 @@ func (vl *valueLog) read(vp VPtr) ([]byte, error) {
 // and its checksums (header CRC, value CRC, blake3) and returns the value,
 // a subslice of buf.
 func vlogVerifyEntry(buf []byte, vp VPtr) ([]byte, error) {
+	value, err := vlogVerifyEntryCRC(buf, vp)
+	if err != nil {
+		return nil, err
+	}
+	// Verify blake3 checksum of value bytes matches stored blake3.
+	storedB3 := buf[24:56]
+	computedB3 := blake3checksum32(value)
+	if !equal32(storedB3, computedB3[:]) {
+		return nil, fmt.Errorf("vlog: blake3 mismatch at offset %d", vp.Offset)
+	}
+	return value, nil
+}
+
+// vlogVerifyEntryCRC is vlogVerifyEntry without the blake3 check: it
+// verifies the length, the header CRC and the value CRC (CRC32C over the
+// value bytes), and returns the value, a subslice of buf. Scans use it
+// (see vlogReadahead): blake3 of a 256-byte value costs ~420ns, about 77%
+// of a full-scan row, while the CRC32Cs cost ~26ns and still detect
+// on-disk corruption. Point reads (Get, FetchLarge) keep the blake3 check.
+func vlogVerifyEntryCRC(buf []byte, vp VPtr) ([]byte, error) {
 	// Verify length field.
 	storedLen := binary.LittleEndian.Uint64(buf[12:20])
 	if storedLen != vp.Length {
@@ -706,17 +726,7 @@ func vlogVerifyEntry(buf []byte, vp VPtr) ([]byte, error) {
 	if computedValCRC != storedValCRC {
 		return nil, fmt.Errorf("vlog: value CRC mismatch at offset %d: stored %08x, computed %08x", vp.Offset, storedValCRC, computedValCRC)
 	}
-
-	value := buf[vlogEntryHeaderSize:]
-
-	// Verify blake3 checksum of value bytes matches stored blake3.
-	storedB3 := buf[24:56]
-	computedB3 := blake3checksum32(value)
-	if !equal32(storedB3, computedB3[:]) {
-		return nil, fmt.Errorf("vlog: blake3 mismatch at offset %d", vp.Offset)
-	}
-
-	return value, nil
+	return buf[vlogEntryHeaderSize:], nil
 }
 
 // readBlake3 reads just the 56-byte header of a VLOG entry and returns the
@@ -831,8 +841,9 @@ func (vl *valueLog) reopen(path string) error {
 // VacuumVLOG, which lays live values out in key order - the window doubles
 // up to vlogReadaheadMax, and later values are served from one large read.
 // A non-sequential access drops back to single-entry reads, so a scattered
-// VLOG is never over-read. Every entry is fully verified (CRCs + blake3)
-// before its value is returned. Not safe for concurrent use: one per
+// VLOG is never over-read. Every entry's length, header CRC and value CRC
+// are verified before its value is returned; the blake3 check is skipped
+// on scans (see vlogVerifyEntryCRC). Not safe for concurrent use: one per
 // iterator.
 type vlogReadahead struct {
 	buf       []byte
@@ -932,10 +943,10 @@ func (vl *valueLog) readAheadAppend(dst []byte, vp VPtr, ra *vlogReadahead, back
 	return vlogAppendVerified(dst, ra.buf[start-cs:end-cs], vp)
 }
 
-// vlogAppendVerified verifies one whole entry against vp and appends its
-// value to dst.
+// vlogAppendVerified verifies one whole entry against vp (CRCs, not
+// blake3: it serves scans) and appends its value to dst.
 func vlogAppendVerified(dst, entry []byte, vp VPtr) ([]byte, error) {
-	val, err := vlogVerifyEntry(entry, vp)
+	val, err := vlogVerifyEntryCRC(entry, vp)
 	if err != nil {
 		return dst, err
 	}
