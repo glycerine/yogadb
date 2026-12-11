@@ -861,6 +861,7 @@ func (roTx *ReadOnlyTx) DescendRange(lessOrEqual, greaterThan string, callback f
 func (db *FlexDB) Update(fn func(rw *WriteTx) error) (err error) {
 	db.requireReadsAllowed()
 	db.lockSnapshotWriter()
+	db.mustDrainFrozenXLocked()
 	tx, err := db.beginWriteTxLocked(true)
 	if err != nil {
 		db.topMutRW.Unlock()
@@ -947,6 +948,7 @@ func (db *FlexDB) View(fn func(ro *ReadOnlyTx) error) (err error) {
 func (db *FlexDB) BeginUpdate() (*WriteTx, error) {
 	db.requireReadsAllowed()
 	db.lockSnapshotWriter()
+	db.mustDrainFrozenXLocked()
 	tx, err := db.beginWriteTxLocked(false)
 	if err != nil {
 		db.topMutRW.Unlock()

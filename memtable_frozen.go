@@ -1,5 +1,15 @@
 package yogadb
 
+import (
+	"errors"
+	"fmt"
+	"path/filepath"
+	"sync/atomic"
+	"time"
+
+	"github.com/glycerine/vfs"
+)
+
 // The frozen memtable. See NEW_LOCKING.md.
 //
 // A background flush does not write the active memtable into FlexSpace
@@ -73,4 +83,201 @@ func (db *FlexDB) memSeekLE(target string, strict bool, x bool) (KV, bool) {
 		return a, okA
 	}
 	return f, true
+}
+
+const (
+	memWalName       = "FLEXDB.MEMWAL"
+	memWalFrozenName = "FLEXDB.MEMWAL.FROZEN"
+)
+
+// flushChunkBudget bounds how long one chunk of a background flush holds
+// everyone else out.
+const flushChunkBudget = 500 * time.Microsecond
+
+// lockMaint takes the exclusive lock for an operation that works on
+// FlexSpace directly, and finishes any background flush first. Such an
+// operation then finds the two layers it has always had: one memtable and
+// FlexSpace.
+func (db *FlexDB) lockMaint() {
+	db.topMutRW.Lock()
+	db.mustDrainFrozenXLocked()
+}
+
+func (db *FlexDB) mustDrainFrozenXLocked() {
+	if err := db.drainFrozenXLocked(); err != nil {
+		panicf("flexdb: finishing the background flush: %v", err)
+	}
+}
+
+// canRotateXLocked reports whether the active memtable can become the
+// frozen one. Caller holds the exclusive lock.
+func (db *FlexDB) canRotateXLocked() bool {
+	m := db.mt
+	return db.frozen == nil && db.allowReads.Load() && db.snap == nil && db.restoreID == "" &&
+		m.snapshot == nil && m.bulk.count == 0 && !m.empty.Load()
+}
+
+// rotateXLocked makes the active memtable the frozen one and installs an
+// empty active memtable with a new MEMWAL file. Caller holds the exclusive
+// lock, and canRotateXLocked is true.
+//
+// Each memtable generation has its own MEMWAL file (rule W1). The active
+// one is always FLEXDB.MEMWAL; at rotation that file is renamed to
+// FLEXDB.MEMWAL.FROZEN and a new FLEXDB.MEMWAL is created. Recovery replays
+// the frozen file, if there is one, and then the active one (rule W4).
+func (db *FlexDB) rotateXLocked() error {
+	old := db.mt
+
+	// Rule W2: the outgoing MEMWAL is completely durable before any write
+	// goes to the next one. Otherwise a crash could keep a later write and
+	// lose an earlier one.
+	if err := old.logFlush(); err != nil {
+		return fmt.Errorf("flush memwal: %w", err)
+	}
+	if err := old.memWalFD.Sync(); err != nil {
+		return fmt.Errorf("sync memwal: %w", err)
+	}
+	atomic.AddInt64(&db.MemWALFsyncs, 1)
+
+	walPath := filepath.Join(db.Path, memWalName)
+	frozenPath := filepath.Join(db.Path, memWalFrozenName)
+	if err := db.vfs.Rename(walPath, frozenPath); err != nil {
+		return fmt.Errorf("rename memwal: %w", err)
+	}
+	fd, err := db.vfs.OpenReadWrite(walPath, vfs.WriteCategoryUnspecified)
+	if err != nil {
+		// Put the name back; the old memtable stays active.
+		_ = db.vfs.Rename(frozenPath, walPath)
+		return fmt.Errorf("create memwal: %w", err)
+	}
+	nm := db.spare
+	db.spare = nil
+	if nm == nil {
+		nm = newMemtableWithKind(fd, db.cfg.MemtableKind)
+	} else {
+		nm.memWalFD = fd
+	}
+	nm.beforeWALWrite = db.flushVLOGBuf
+	nm.memWalBytesWritten = &db.MemWALBytesWritten
+	nm.memWalFsyncs = &db.MemWALFsyncs
+
+	// Tree version 0 in the header: recovery always replays this MEMWAL.
+	// FlexSpace checkpoints taken while it fills (the frozen memtable's
+	// flush ends with one) do not contain its entries.
+	ts := uint64(time.Now().UnixNano())
+	err = nm.logTruncateSyncWithVersion(ts, 0)
+	if err == nil {
+		err = syncDir(db.vfs, db.Path)
+	}
+	if err != nil {
+		fd.Close()
+		nm.memWalFD = nil
+		db.spare = nm
+		_ = db.vfs.Rename(frozenPath, walPath)
+		return fmt.Errorf("start memwal: %w", err)
+	}
+
+	old.immutable = true
+	db.frozen = old
+	db.mt = nm
+	return nil
+}
+
+// drainFrozenXLocked installs what is left of the frozen memtable, syncs
+// FlexSpace and drops the frozen memtable. Caller holds the exclusive lock.
+func (db *FlexDB) drainFrozenXLocked() error {
+	fz := db.frozen
+	if fz == nil {
+		return nil
+	}
+	if _, err := db.flushMemtableChunk(fz, true, 0); err != nil {
+		return fmt.Errorf("flush frozen memtable: %w", err)
+	}
+	return db.finishFrozenFlushXLocked()
+}
+
+// finishFrozenFlushXLocked makes the fully installed frozen memtable
+// durable in FlexSpace and drops it. Caller holds the exclusive lock.
+func (db *FlexDB) finishFrozenFlushXLocked() error {
+	if err := db.cache.flushDirtyPages(); err != nil {
+		return fmt.Errorf("flush dirty pages: %w", err)
+	}
+	db.persistCounters()
+	db.ff.Sync()
+
+	fz := db.frozen
+	// Rule W3: only now, with every entry in synced FlexSpace, may the
+	// frozen MEMWAL go.
+	if err := db.removeFrozenMemWAL(fz.memWalFD); err != nil {
+		return err
+	}
+	db.frozen = nil
+	fz.memWalFD = nil
+	fz.immutable = false
+	fz.clearData(true)
+	fz.memWalBuf = fz.memWalBuf[:0]
+	fz.memWalWriteOffset = memWalHeaderSize
+	db.spare = fz
+	db.flushSeq++
+	return nil
+}
+
+// removeFrozenMemWAL empties and removes FLEXDB.MEMWAL.FROZEN. fd is the
+// open file, or nil to open it by name. The file is emptied and synced
+// before it is unlinked, so a crash that loses the unlink leaves an empty
+// file and not a stale generation that recovery would replay over newer
+// data.
+func (db *FlexDB) removeFrozenMemWAL(fd vfs.File) error {
+	frozenPath := filepath.Join(db.Path, memWalFrozenName)
+	if fd == nil {
+		if !fileExists(db.vfs, frozenPath) {
+			return nil
+		}
+		var err error
+		fd, err = db.vfs.OpenReadWrite(frozenPath, vfs.WriteCategoryUnspecified)
+		if err != nil {
+			return fmt.Errorf("open frozen memwal: %w", err)
+		}
+	}
+	err := fd.Truncate(0)
+	if err == nil {
+		err = fd.Sync()
+	}
+	err = errors.Join(err, fd.Close())
+	if err != nil {
+		return fmt.Errorf("empty frozen memwal: %w", err)
+	}
+	if err := db.vfs.Remove(frozenPath); err != nil {
+		return fmt.Errorf("remove frozen memwal: %w", err)
+	}
+	return nil
+}
+
+// recoverFrozenMemWAL replays FLEXDB.MEMWAL.FROZEN into FlexSpace, if the
+// file exists and holds records. The file is removed later, once FlexSpace
+// has been synced.
+func (db *FlexDB) recoverFrozenMemWAL() (replayed bool, err error) {
+	frozenPath := filepath.Join(db.Path, memWalFrozenName)
+	if !fileExists(db.vfs, frozenPath) {
+		return false, nil
+	}
+	fd, err := db.vfs.OpenReadWrite(frozenPath, vfs.WriteCategoryUnspecified)
+	if err != nil {
+		return false, fmt.Errorf("flexdb: recovery open frozen memwal: %w", err)
+	}
+	defer fd.Close()
+	fi, err := fd.Stat()
+	if err != nil {
+		return false, fmt.Errorf("flexdb: recovery inspect frozen memwal: %w", err)
+	}
+	if fi.Size() <= memWalHeaderSize {
+		return false, nil
+	}
+	if err := db.logRedo(fd, fi.Size()); err != nil {
+		return false, fmt.Errorf("flexdb: recovery frozen memwal: %w", err)
+	}
+	if err := db.cache.flushDirtyPages(); err != nil {
+		return false, fmt.Errorf("flexdb: recovery flush dirty pages: %w", err)
+	}
+	return true, nil
 }

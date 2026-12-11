@@ -704,6 +704,8 @@ func (db *FlexDB) MergeFromWithOptions(src *FlexDB, opts MergeOptions) (*MergeSt
 	defer first.topMutRW.Unlock()
 	defer second.topMutRW.Unlock()
 	const x = true
+	db.mustDrainFrozenXLocked()
+	src.mustDrainFrozenXLocked()
 	if err := db.prepareSnapshotMutation(); err != nil {
 		return nil, err
 	}

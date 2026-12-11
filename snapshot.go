@@ -456,7 +456,7 @@ func (db *FlexDB) writeSnapshotState(st snapshotState) error {
 // BeginSnapshot returns a caller-owned inventory of files frozen at one durable
 // checkpoint. EndSnapshot releases the freeze after the caller has copied them.
 func (db *FlexDB) BeginSnapshot() (info Snapshot, err error) {
-	db.topMutRW.Lock()
+	db.lockMaint()
 	defer db.topMutRW.Unlock()
 	defer snapshotIOError(&err)
 	if db.closed || !db.allowReads.Load() {

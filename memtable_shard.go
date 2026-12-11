@@ -91,7 +91,8 @@ func (m *memtable) shardsPut(kv KV, x bool) (old KV, replaced bool) {
 
 func (m *memtable) shardsGet(key string, x bool) (KV, bool) {
 	h := xxhash.Sum64String(key)
-	return m.shards[memShardOf(h)].ks.getH(key, h, x)
+	// Nobody writes an immutable memtable, so its readers need no lock.
+	return m.shards[memShardOf(h)].ks.getH(key, h, x || m.immutable)
 }
 
 func (m *memtable) ordKey(e memOrdEnt) string {

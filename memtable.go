@@ -63,6 +63,14 @@ type memtable struct {
 	pendingResolved int
 	pendingDelta    keyCountDelta
 
+	// immutable is set while this is the frozen memtable.
+	immutable bool
+
+	// Progress of a chunked flush of this memtable while it is frozen:
+	// entries with keys <= flushThrough are in FlexSpace.
+	flushThrough string
+	flushAny     bool
+
 	// Flush progress of the deferred corrections (keys <= Through applied),
 	// so a retried flush after a failure does not apply them twice.
 	flushCorrectedThrough string
@@ -128,6 +136,8 @@ func (m *memtable) clearData(x bool) {
 	m.size = 0
 	m.bulk.reset()
 	m.resetPendingKeyStatesLocked()
+	m.flushThrough = ""
+	m.flushAny = false
 }
 
 func (m *memtable) activeLen() int64 {

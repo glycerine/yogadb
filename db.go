@@ -19,6 +19,7 @@ import (
 	"math/bits"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -1286,6 +1287,10 @@ type FlexDB struct {
 	// FlexSpace. See NEW_LOCKING.md and memtable_frozen.go.
 	frozen *memtable
 
+	// spare is a dropped frozen memtable, emptied and kept for the next
+	// rotation so its buffers are reused.
+	spare *memtable
+
 	flushSeq      uint64 // incremented on each memtable flush (inline or background)
 	dirSyncNeeded bool
 
@@ -1720,7 +1725,7 @@ func openFlexEngine(path string, cfg Config, fs vfs.FS, passive bool) (*FlexDB, 
 	}
 
 	// Open the single 20-byte-header MEMWAL.
-	walPath := filepath.Join(path, "FLEXDB.MEMWAL")
+	walPath := filepath.Join(path, memWalName)
 	walFD, err := fs.OpenReadWrite(walPath, vfs.WriteCategoryUnspecified)
 	if err != nil {
 		ff.closeWithoutCheckpoint()
@@ -1826,7 +1831,7 @@ func openFlexEngine(path string, cfg Config, fs vfs.FS, passive bool) (*FlexDB, 
 		db.resetFsyncMetricsAfterStartup()
 		return db, nil
 	}
-	if ffSize > 0 || walSize > memWalHeaderSize {
+	if ffSize > 0 || walSize > memWalHeaderSize || fileExists(fs, filepath.Join(path, memWalFrozenName)) {
 		if err := db.recovery(); err != nil {
 			ff.closeWithoutCheckpoint()
 			walFD.Close()
@@ -1894,7 +1899,7 @@ func (db *FlexDB) Close() *Metrics {
 		<-db.flushHalt.Done.Chan
 	}
 
-	db.topMutRW.Lock()
+	db.lockMaint()
 	const x = true
 	defer db.topMutRW.Unlock()
 
@@ -2461,7 +2466,7 @@ func (z *VacuumVLOGStats) String() (r string) {
 // VacuumVLOG requires AllowReads.
 func (db *FlexDB) VacuumVLOG() (*VacuumVLOGStats, error) {
 	db.requireReadsAllowed()
-	db.topMutRW.Lock()
+	db.lockMaint()
 	defer db.topMutRW.Unlock()
 	return db.vacuumVLOGXLocked()
 }
@@ -2824,7 +2829,7 @@ func (z *VacuumKVStats) String() (r string) {
 // .
 func (db *FlexDB) VacuumKV() (*VacuumKVStats, error) {
 	db.requireReadsAllowed()
-	db.topMutRW.Lock()
+	db.lockMaint()
 	defer db.topMutRW.Unlock()
 	return db.vacuumKVLocked()
 }
@@ -3158,7 +3163,7 @@ func (db *FlexDB) extraAnchorTagsInInterval(anchorLoff uint64, psize uint64) []u
 // Returns nil if no errors found.
 func (db *FlexDB) CheckIntegrity() []IntegrityError {
 	db.requireReadsAllowed()
-	db.topMutRW.Lock()
+	db.lockMaint()
 	const x = true
 	defer db.topMutRW.Unlock()
 
@@ -3458,7 +3463,7 @@ func (db *FlexDB) CheckIntegrity() []IntegrityError {
 // disk in FLEXSPACE.KV128.BLOCKS and fsyncs it.
 // Users must call Sync after Puts for them to be durable.
 func (db *FlexDB) Sync() (err error) {
-	db.topMutRW.Lock()
+	db.lockMaint()
 	autoVacuumHandoff := false
 	defer func() {
 		if err == nil {
@@ -4340,6 +4345,7 @@ func (db *FlexDB) Delete(key string) error {
 func (db *FlexDB) DeleteRange(includeLarge bool, begKey, endKey string, begInclusive, endInclusive bool) (n int64, allGone bool, err error) {
 	db.requireReadsAllowed()
 	db.lockSnapshotWriter()
+	db.mustDrainFrozenXLocked()
 	autoVacuumHandoff := false
 	defer func() {
 		if err == nil {
@@ -4440,6 +4446,7 @@ func (db *FlexDB) writeLockHeldDeleteRangeWithHook(beforeWrite func() error, inc
 func (db *FlexDB) Clear(includeLarge bool) (allGone bool, err error) {
 	db.requireReadsAllowed()
 	db.lockSnapshotWriter()
+	db.mustDrainFrozenXLocked()
 	autoVacuumHandoff := false
 	defer func() {
 		if err == nil {
@@ -5650,6 +5657,17 @@ func (db *FlexDB) recovery() error {
 		db.rebuildAnchorsFromTags(false)
 	}
 
+	// Replay the MEMWAL of a memtable that was frozen, and being flushed,
+	// when the process stopped. It is the older generation, so it goes
+	// first (NEW_LOCKING.md, rule W4).
+	frozenReplayed, err := db.recoverFrozenMemWAL()
+	if err != nil {
+		return err
+	}
+	if frozenReplayed {
+		needRecount = true
+	}
+
 	// Replay WAL.
 	treeVer := db.ff.tree.PersistentVersion
 
@@ -5684,6 +5702,9 @@ func (db *FlexDB) recovery() error {
 	}
 
 	db.ff.Sync()
+	if err := db.removeFrozenMemWAL(nil); err != nil {
+		return fmt.Errorf("flexdb: recovery: %w", err)
+	}
 	return nil
 }
 
@@ -5932,6 +5953,9 @@ func (db *FlexDB) doAutoVacuumLocked() error {
 	if db.closed || !db.autoVacuumShouldRunLocked() {
 		return nil
 	}
+	if err := db.drainFrozenXLocked(); err != nil {
+		return fmt.Errorf("autovacuum finish flush: %w", err)
+	}
 
 	var err error
 	if atomic.LoadInt64(&db.autoVacuumVLOGDeletedBytes) > 0 && db.vlog != nil {
@@ -5956,9 +5980,13 @@ func (db *FlexDB) doAutoVacuumLocked() error {
 }
 
 // only called by the flushWorker goroutine.
+//
+// doFlush rotates the active memtable into the frozen position and installs
+// the frozen memtable into FlexSpace a chunk at a time, giving up the lock
+// between chunks so that reads and writes continue during the flush
+// (memtable_frozen.go).
 func (db *FlexDB) doFlush() (err error) {
 	db.topMutRW.Lock()
-	x := true
 	autoVacuumHandoff := false
 	defer func() {
 		if false {
@@ -5968,7 +5996,6 @@ func (db *FlexDB) doFlush() (err error) {
 			autoVacuumHandoff = db.maybeStartAutoVacuumXLocked()
 		}
 		if !autoVacuumHandoff {
-			x = false
 			db.topMutRW.Unlock()
 		}
 	}()
@@ -5982,16 +6009,53 @@ func (db *FlexDB) doFlush() (err error) {
 		_ = db.forceSnapshot()
 		return nil
 	}
-	if db.mt.empty.Load() {
-		return nil
+	if db.frozen == nil {
+		if db.mt.empty.Load() {
+			return nil
+		}
+		if !db.allowReads.Load() && db.mt.bulk.count > 0 {
+			// During the read-disabled bulk-load phase, background flushes can turn
+			// a pristine initial load into repeated reload merges. Keep this phase
+			// under explicit user control: Sync flushes it, and AllowReads performs
+			// the required transition.
+			return nil
+		}
+		if !db.canRotateXLocked() {
+			return db.flushWholeXLocked()
+		}
+		if err := db.rotateXLocked(); err != nil {
+			return fmt.Errorf("doFlush rotate: %w", err)
+		}
 	}
-	if !db.allowReads.Load() && db.mt.bulk.count > 0 {
-		// During the read-disabled bulk-load phase, background flushes can turn
-		// a pristine initial load into repeated reload merges. Keep this phase
-		// under explicit user control: Sync flushes it, and AllowReads performs
-		// the required transition.
-		return nil
+
+	fz := db.frozen
+	for {
+		done, err := db.flushMemtableChunk(fz, true, flushChunkBudget)
+		if err != nil {
+			return fmt.Errorf("doFlush flush memtable: %w", err)
+		}
+		if done {
+			break
+		}
+		db.topMutRW.Unlock()
+		runtime.Gosched()
+		db.topMutRW.Lock()
+		if db.frozen != fz {
+			// Whoever held the lock finished this flush.
+			return nil
+		}
 	}
+	if err := db.finishFrozenFlushXLocked(); err != nil {
+		return fmt.Errorf("doFlush: %w", err)
+	}
+	db.maybePiggybackGC()
+	return nil
+}
+
+// flushWholeXLocked flushes the active memtable into FlexSpace in one step,
+// with everyone else held out. Used when the memtable cannot be rotated.
+func (db *FlexDB) flushWholeXLocked() error {
+	const x = true
 
 	// Flush WAL to disk
 	if err := db.mt.logFlush(); err != nil {
@@ -6026,6 +6090,10 @@ func (db *FlexDB) doFlush() (err error) {
 }
 
 func (db *FlexDB) flushMemtable(x bool) error {
+	// The frozen memtable is older than the active one: it goes first.
+	if err := db.drainFrozenXLocked(); err != nil {
+		return err
+	}
 	m := db.mt
 	if !db.allowReads.Load() && m.bulk.count > 0 && db.ff.Size() > 0 {
 		// This path does not apply the deferred key-count corrections
@@ -6044,14 +6112,33 @@ func (db *FlexDB) flushMemtable(x bool) error {
 }
 
 func (db *FlexDB) flushMemtableByAnchor(m *memtable, x bool) error {
+	_, err := db.flushMemtableChunk(m, x, 0)
+	return err
+}
+
+// flushMemtableChunk writes entries of m into FlexSpace in key order, a
+// group of neighbors under one anchor at a time. With a budget it stops
+// after the first group that ends past the budget and returns done=false;
+// the next call continues after the last key written. Only an immutable
+// (frozen) memtable is resumed; any other is written from its first key.
+func (db *FlexDB) flushMemtableChunk(m *memtable, x bool, budget time.Duration) (done bool, err error) {
 	if db.tree == nil || db.tree.root == nil {
-		return nil
+		return true, nil
+	}
+	var deadline time.Time
+	if budget > 0 {
+		deadline = time.Now().Add(budget)
+	}
+	resume := m.immutable && m.flushAny
+	start := ""
+	if resume {
+		start = m.flushThrough
 	}
 
 	group := make([]KV, 0, memtableFlushBatch)
 	var groupEnd string
 	var haveGroupEnd bool
-	var err error
+	stopped := false
 
 	nextAnchorKey := func(nh *memSparseIndexTreeHandler) (string, bool) {
 		if nh == nil || nh.node == nil {
@@ -6089,19 +6176,28 @@ func (db *FlexDB) flushMemtableByAnchor(m *memtable, x bool) error {
 		if err = db.putPassthroughBatch(group, &nh); err != nil {
 			return false
 		}
+		m.flushThrough = group[len(group)-1].Key
+		m.flushAny = true
 		group = group[:0]
 		groupEnd = ""
 		haveGroupEnd = false
 		return true
 	}
 
-	m.ascend("", x, func(item KV) bool {
+	m.ascend(start, x, func(item KV) bool {
+		if resume && item.Key <= start {
+			return true // written by an earlier chunk
+		}
 		if len(group) == 0 {
 			startGroup(item)
 			return true
 		}
 		if len(group) >= flexdbSparseIntervalCount || (haveGroupEnd && item.Key >= groupEnd) {
 			if !flushGroup() {
+				return false
+			}
+			if budget > 0 && time.Now().After(deadline) {
+				stopped = true
 				return false
 			}
 			startGroup(item)
@@ -6111,12 +6207,17 @@ func (db *FlexDB) flushMemtableByAnchor(m *memtable, x bool) error {
 		return true
 	})
 	if err != nil {
-		return err
+		return false, err
+	}
+	if stopped {
+		return false, nil
 	}
 	if !flushGroup() {
-		return err
+		return false, err
 	}
-	return nil
+	m.flushAny = false
+	m.flushThrough = ""
+	return true, nil
 }
 
 func (db *FlexDB) putPassthroughBatch(kvs []KV, nh *memSparseIndexTreeHandler) error {
@@ -6701,7 +6802,7 @@ func (db *FlexDB) AllowReads() {
 
 	// Must grab the write lock because the first AllowReads call is the
 	// transition from read-disabled bulk loading into normal readable mode.
-	db.topMutRW.Lock()
+	db.lockMaint()
 	defer db.topMutRW.Unlock()
 
 	if db.allowReads.Load() {

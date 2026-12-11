@@ -662,7 +662,7 @@ func (db *FlexDB) EndSnapshot() (absPaths []string, err error) {
 			_ = db.vfs.RemoveAll(db.vfs.PathJoin(cleanupDir, name))
 		}
 	}()
-	db.topMutRW.Lock()
+	db.lockMaint()
 	locked := true
 	defer func() {
 		if !locked {
@@ -805,7 +805,7 @@ func (db *FlexDB) InjestSnapshotWAL(absPaths []string) (err error) {
 			_ = db.vfs.RemoveAll(cleanupDir)
 		}
 	}()
-	db.topMutRW.Lock()
+	db.lockMaint()
 	defer db.topMutRW.Unlock()
 	defer snapshotIOError(&err)
 	if db.closed || !db.allowReads.Load() {
