@@ -512,6 +512,7 @@ func (db *FlexDB) BeginSnapshot() (info Snapshot, err error) {
 	if err = db.vfs.MkdirAll(dir, 0700); err != nil {
 		return Snapshot{}, err
 	}
+	db.foldPendingKeyStatesXLocked()
 	r := snapshotRoot{Physical: db.totalPhysicalBytesWrit(), AutoDeleted: atomic.LoadInt64(&db.autoVacuumDeletedBytes), AutoVLOG: atomic.LoadInt64(&db.autoVacuumVLOGDeletedBytes), ID: id, Big: db.liveBigKeys, Small: db.liveSmallKeys, Logical: db.totalLogicalBytesWrit(), Clock: db.hlc.Aload()}
 	if _, err = writeSnapshotMeta(db.vfs, filepath.Join(dir, "ROOT"), r); err != nil {
 		return Snapshot{}, err

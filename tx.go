@@ -344,6 +344,7 @@ func (tx *WriteTx) rollbackOpen() error {
 }
 
 func (tx *WriteTx) resetRollbackBaseline() {
+	tx.db.foldPendingKeyStatesXLocked()
 	if tx.db.snap != nil {
 		tx.snapshotBaseline = tx.db.snapshotSavepoint()
 	}
@@ -497,7 +498,8 @@ func (tx *WriteTx) Len() int64 {
 		panic(err)
 	}
 	tx.db.requireReadsAllowed()
-	return tx.db.liveKeys
+	live, _, _ := tx.db.liveCounts()
+	return live
 }
 
 // LenBigSmall returns live key counts partitioned by storage (VLOG vs inline).
@@ -506,7 +508,8 @@ func (tx *WriteTx) LenBigSmall() (big, small int64) {
 		panic(err)
 	}
 	tx.db.requireReadsAllowed()
-	return tx.db.liveBigKeys, tx.db.liveSmallKeys
+	_, big, small = tx.db.liveCounts()
+	return
 }
 
 // DeleteRange deletes keys in the range [begKey, endKey] with configurable
@@ -745,7 +748,8 @@ func (roTx *ReadOnlyTx) NewIter() *Iter {
 // See also LenBigSmall to get the count partitioned by
 // the size class (small inline, large in the VLOG).
 func (roTx *ReadOnlyTx) Len() int64 {
-	return roTx.db.liveKeys
+	live, _, _ := roTx.db.liveCounts()
+	return live
 }
 
 // LenBigSmall returns live key counts partitioned by size
@@ -753,7 +757,8 @@ func (roTx *ReadOnlyTx) Len() int64 {
 // while small gives the number of keys with inline values.
 // See also Len to get the total directly.
 func (roTx *ReadOnlyTx) LenBigSmall() (big, small int64) {
-	return roTx.db.liveBigKeys, roTx.db.liveSmallKeys
+	_, big, small = roTx.db.liveCounts()
+	return
 }
 
 // Ascend iterates keys >= pivot in ascending order until callback returns false.
@@ -902,6 +907,7 @@ func (db *FlexDB) beginWriteTxLocked(managedByUpdate bool) (*WriteTx, error) {
 	if err := db.writeLockHeldSync(); err != nil {
 		return nil, fmt.Errorf("flexdb: begin write transaction sync: %w", err)
 	}
+	db.foldPendingKeyStatesXLocked() // (normally a no-op: the sync above flushed)
 	tx := &WriteTx{
 		txBase:          txBase{db: db},
 		managedByUpdate: managedByUpdate,

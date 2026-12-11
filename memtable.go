@@ -44,6 +44,14 @@ type memtable struct {
 	// to the file. FlexDB uses it to push buffered VLOG entries to the OS
 	// first, so a WAL record never references VLOG bytes that were lost.
 	beforeWALWrite func() error
+
+	// Deferred old-version lookups for the live-key counters; see
+	// pending_keystate.go. Appended under the exclusive FlexDB lock;
+	// resolution fields are guarded by pendingMu.
+	pendingKS       []pendingKeyState
+	pendingMu       sync.Mutex
+	pendingResolved int
+	pendingDelta    keyCountDelta
 }
 
 func newMemtable(memWalFD vfs.File) *memtable {
@@ -104,6 +112,7 @@ func (m *memtable) clearData(x bool) {
 	m.empty.Store(true)
 	m.size = 0
 	m.bulk.reset()
+	m.resetPendingKeyStatesLocked()
 }
 
 func (m *memtable) activeLen() int64 {
