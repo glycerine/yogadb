@@ -1282,6 +1282,12 @@ type FlexDB struct {
 	// writers read it; see refreshBelowMaybe.
 	belowMaybe atomic.Bool
 
+	// exclEpoch counts releases of the exclusive lock. sharedWritesOff
+	// is set, at each release, when writes have to take the exclusive
+	// lock (beginWrite), so a Put can tell before it holds anything.
+	exclEpoch       atomic.Uint64
+	sharedWritesOff atomic.Bool
+
 	// wscratch[w] belongs to the holder of write stripe w.
 	wscratch []writeScratch
 
@@ -1812,6 +1818,8 @@ func openFlexEngine(path string, cfg Config, fs vfs.FS, passive bool) (*FlexDB, 
 		if vl := db.vlog; vl != nil {
 			vl.syncedTo.Store(0)
 		}
+		db.exclEpoch.Add(1)
+		db.sharedWritesOff.Store(db.cfg.AutoVacuumPct > 0 || (db.mt != nil && db.writerNeedsExclusive()))
 	}
 	db.cache.db = db
 	for i := range db.cache.partitions {
@@ -3757,11 +3765,17 @@ func recoverIterIOErr(errp *error) {
 // Batch.SetBytes, and Batch.Delete only.
 func (db *FlexDB) Put(key string, value []byte, vtyp uint64) (hlc HLC, err error) {
 	db.requireReadsAllowed()
+	var ahead valueAhead
+	if len(value) > vlogInlineThreshold && !db.sharedWritesOff.Load() {
+		if ahead, err = db.putValueAhead(key, value); err != nil {
+			return 0, err
+		}
+	}
 	if w, ok, err := db.beginWrite(); err != nil {
 		return 0, err
 	} else if ok {
 		var spilled bool
-		hlc, spilled, err = db.sharedPut(w, key, value, vtyp, false)
+		hlc, spilled, err = db.sharedPut(w, key, value, vtyp, false, ahead)
 		db.endWrite(w)
 		if spilled && err == nil {
 			err = db.makeWalRoom()
@@ -4440,7 +4454,7 @@ func (db *FlexDB) Delete(key string) error {
 		return err
 	} else if ok {
 		var spilled bool
-		_, spilled, err = db.sharedPut(w, key, nil, 0, true)
+		_, spilled, err = db.sharedPut(w, key, nil, 0, true, valueAhead{})
 		db.endWrite(w)
 		if spilled && err == nil {
 			err = db.makeWalRoom()

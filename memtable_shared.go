@@ -343,13 +343,13 @@ func (db *FlexDB) makeRoom() error {
 
 // sharedPut is Put and Delete for a caller that holds one write stripe.
 // spilled is as for logAppendRecord.
-func (db *FlexDB) sharedPut(w uint32, key string, value []byte, vtyp uint64, doDelete bool) (hlc HLC, spilled bool, err error) {
+func (db *FlexDB) sharedPut(w uint32, key string, value []byte, vtyp uint64, doDelete bool, ahead valueAhead) (hlc HLC, spilled bool, err error) {
 	if err := validateUserKey(key); err != nil {
 		return 0, false, err
 	}
 	m := db.mt
 	h := memHash(key)
-	kv, err := db.sharedBuildKV(m, key, h, value, vtyp, doDelete, false)
+	kv, err := db.sharedBuildKV(m, key, h, value, vtyp, doDelete, false, ahead)
 	if err != nil {
 		return 0, false, err
 	}
@@ -363,45 +363,33 @@ func (db *FlexDB) sharedPut(w uint32, key string, value []byte, vtyp uint64, doD
 // sharedBuildKV makes the memtable entry for a write, without its HLC. A
 // large value is appended to the VLOG here. keyLocked says the caller holds
 // the key lock; a Put appends to the VLOG before it takes it.
-func (db *FlexDB) sharedBuildKV(m *memtable, key string, h uint64, value []byte, vtyp uint64, doDelete, keyLocked bool) (KV, error) {
-	const x = false
+// ahead, if it is still good, is the value's VLOG entry, appended earlier.
+func (db *FlexDB) sharedBuildKV(m *memtable, key string, h uint64, value []byte, vtyp uint64, doDelete, keyLocked bool, ahead valueAhead) (KV, error) {
 	// String keys are immutable - no defensive copy needed.
 	// Nil and empty values are the same zero-length live value.
-	if len(value) == 0 {
-		value = nil
-	} else {
-		value = append([]byte{}, value...) // a copy we own
-	}
-	kv := KV{Key: key, Value: value}
-	kv.Vptr.Offset = vtyp
-	kv.Vptr.Length = uint64(len(value))
-	if doDelete {
-		kv.Vptr.Length = rawVlenTombstone
-	}
-	if db.vlog != nil && value != nil && len(value) > vlogInlineThreshold {
-		// Dedup against the old VLOG entry only when the old version is
-		// still in the active memtable; see putWithHook.
-		var oldVP VPtr
-		var memOld KV
-		var ok bool
-		if keyLocked {
-			memOld, ok = m.getKeyLocked(key, h)
-		} else {
-			memOld, ok = m.get(key, x)
-		}
-		if ok && memOld.HasVPtr() {
-			oldVP = memOld.Vptr
-		}
-		// The HLC in a VLOG header is not authoritative (vlog.go, "HLC
-		// STALENESS IN VLOG HEADERS"); the write's own is assigned with
-		// its MEMWAL record.
-		vp, _, err := db.vlog.appendDedupGroupSync(value, db.hlc.CreateSendOrLocalEvent(), oldVP, db.cfg.OmitMemWalFsync)
-		if err != nil {
-			return KV{}, fmt.Errorf("flexdb: vlog append: %w", err)
+	var kv KV
+	if db.vlog != nil && len(value) > vlogInlineThreshold {
+		vp := ahead.vp
+		if !ahead.done || ahead.epoch != db.exclEpoch.Load() {
+			var err error
+			vp, err = db.sharedAppendVLOG(m, key, h, value, keyLocked)
+			if err != nil {
+				return KV{}, err
+			}
 		}
 		kv = KV{Key: key, Vptr: vp}
 		if vtyp != 0 {
 			kv.Value = m.vtypBytesShared(vtyp)
+		}
+	} else {
+		kv.Key = key
+		if len(value) != 0 {
+			kv.Value = append([]byte{}, value...) // a copy we own
+		}
+		kv.Vptr.Offset = vtyp
+		kv.Vptr.Length = uint64(len(value))
+		if doDelete {
+			kv.Vptr.Length = rawVlenTombstone
 		}
 	}
 	if err := validateKV128RecordSize(kv); err != nil {
@@ -409,6 +397,59 @@ func (db *FlexDB) sharedBuildKV(m *memtable, key string, h uint64, value []byte,
 	}
 	atomic.AddInt64(&db.LogicalBytesWritten, int64(len(key)+len(value)))
 	return kv, nil
+}
+
+// sharedAppendVLOG appends a large value to the VLOG and has it fsynced.
+// Caller holds a stripe, read or write, which keeps maintenance away from
+// the VLOG; keyLocked says it also holds the key lock.
+func (db *FlexDB) sharedAppendVLOG(m *memtable, key string, h uint64, value []byte, keyLocked bool) (VPtr, error) {
+	// Dedup against the old VLOG entry only when the old version is still
+	// in the active memtable; see writeLockHeldPutWithHook.
+	var oldVP VPtr
+	var memOld KV
+	var ok bool
+	if keyLocked {
+		memOld, ok = m.getKeyLocked(key, h)
+	} else {
+		memOld, ok = m.get(key, false)
+	}
+	if ok && memOld.HasVPtr() {
+		oldVP = memOld.Vptr
+	}
+	// The HLC in a VLOG header is not authoritative (vlog.go, "HLC
+	// STALENESS IN VLOG HEADERS"); the write's own is assigned with its
+	// MEMWAL record.
+	vp, _, err := db.vlog.appendDedupGroupSync(value, db.hlc.CreateSendOrLocalEvent(), oldVP, db.cfg.OmitMemWalFsync)
+	if err != nil {
+		return VPtr{}, fmt.Errorf("flexdb: vlog append: %w", err)
+	}
+	return vp, nil
+}
+
+// valueAhead is a Put's large value already in the VLOG.
+type valueAhead struct {
+	vp    VPtr
+	epoch uint64 // exclEpoch when it was appended
+	done  bool
+}
+
+// putValueAhead appends a Put's large value to the VLOG, and waits for its
+// fsync, before the Put takes its write stripe. A write stripe held through
+// an fsync would keep every View waiting for it; the read stripe held here
+// keeps out only the flush's installs and maintenance. Maintenance may
+// rewrite the VLOG between this and the Put's write stripe: exclEpoch
+// tells, and sharedBuildKV then appends the value again.
+func (db *FlexDB) putValueAhead(key string, value []byte) (valueAhead, error) {
+	r := db.topMutRW.lockRead()
+	defer db.topMutRW.unlockRead(r)
+	if db.vlog == nil || db.sharedWritesOff.Load() {
+		return valueAhead{}, nil
+	}
+	vp, err := db.sharedAppendVLOG(db.mt, key, memHash(key), value, false)
+	if err != nil {
+		return valueAhead{}, err
+	}
+	return valueAhead{vp: vp, epoch: db.exclEpoch.Load(), done: true}, nil
 }
 
 // sharedCommitKeyLocked assigns kv its HLC, appends it to the MEMWAL,
@@ -505,7 +546,7 @@ func (db *FlexDB) sharedMerge(w uint32, key string, fn func(oldVal []byte, exist
 	if doDelete {
 		newVal, newVtyp = nil, 0
 	}
-	nkv, err := db.sharedBuildKV(m, key, h, newVal, newVtyp, doDelete, true)
+	nkv, err := db.sharedBuildKV(m, key, h, newVal, newVtyp, doDelete, true, valueAhead{})
 	if err != nil {
 		return false, err
 	}
