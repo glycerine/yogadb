@@ -72,6 +72,11 @@ type dbLocks struct {
 	// to them (yieldFlush).
 	flushAwaited atomic.Int32
 
+	// flushWake wakes the flusher from its pause between chunks when a
+	// View or maintenance operation starts waiting for flushMu
+	// (awaitFlush, flusherPause; FPause in formal/tla/NewLocking.tla).
+	flushWake chan struct{}
+
 	// flushAdmits counts the Views and maintenance operations admitted to
 	// flushMu. The flusher, having let flushMu go, waits for it to change.
 	flushAdmits atomic.Uint64
@@ -106,6 +111,39 @@ func (l *dbLocks) init() {
 	l.wstripeMask = uint32(w - 1)
 	l.stripes = make([]stripeMutex, 2*w)
 	l.stripeMask = uint32(2*w - 1)
+	l.flushWake = make(chan struct{}, 1)
+}
+
+// awaitFlush counts the caller among those waiting for flushMu, and
+// wakes the flusher if it is pausing between chunks, so that it lets
+// flushMu go now rather than after its pause and another chunk.
+func (l *dbLocks) awaitFlush() {
+	l.flushAwaited.Add(1)
+	select {
+	case l.flushWake <- struct{}{}:
+	default:
+	}
+}
+
+// flusherPause is the flusher's pause between chunks, the readers'
+// turn: it holds flushMu and nothing else for up to d, and ends early
+// once a View or maintenance operation waits for flushMu.
+func (l *dbLocks) flusherPause(d time.Duration) {
+	// A wake left over from a waiter already let in must not cut this
+	// pause short; one that comes after this check does.
+	select {
+	case <-l.flushWake:
+	default:
+	}
+	if l.flushAwaited.Load() > 0 {
+		return
+	}
+	t := time.NewTimer(d)
+	select {
+	case <-t.C:
+	case <-l.flushWake:
+		t.Stop()
+	}
 }
 
 // stripeProbes is how many stripes a goroutine tries before it waits.
@@ -290,7 +328,7 @@ func (l *dbLocks) lockView() {
 			l.viewMu.Unlock()
 			return
 		}
-		l.flushAwaited.Add(1)
+		l.awaitFlush()
 		l.flushMu.Lock()
 		l.flushAwaited.Add(-1)
 		if l.flushWaiting.Load() {
@@ -356,7 +394,7 @@ func (l *dbLocks) Lock() {
 	for {
 		l.waitNoFlushWaiting()
 		l.viewTurn.Lock()
-		l.flushAwaited.Add(1)
+		l.awaitFlush()
 		l.flushMu.Lock()
 		l.flushAwaited.Add(-1)
 		l.viewTurn.Unlock()

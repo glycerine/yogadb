@@ -18,7 +18,7 @@ run StripedLock StripedLock_noturn
 run StripedLock StripedLock_noturn_live
 for c in Safety_core Safety_merge Safety_views Safety_readers Safety_maint Safety_noabort \
          Bug_walrotate Bug_waldelete Bug_counter Bug_walorder Bug_rotwriters Bug_merge \
-         Bug_viewflush Bug_priority Bug_midflush Bug_readerturn Bug_viewwaits \
+         Bug_viewflush Bug_priority Bug_midflush Bug_readerturn Bug_viewwaits Bug_pausewait \
          Reach_viewmidflush; do
   run MCNewLocking $c
 done

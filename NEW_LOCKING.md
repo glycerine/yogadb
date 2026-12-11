@@ -250,7 +250,8 @@ took them. Go's `sync.Mutex` permits that.
    frozen one and install an empty active memtable with a new MEMWAL
    file (the old one is renamed); release both sweeps and `writeMu`.
 3. Build the sorted order of the frozen memtable without modifying it.
-4. For each chunk (one or more anchor groups, bounded by a time budget):
+4. For each chunk (one or more anchor groups, bounded by a time budget,
+   and ended at the next group once `flushAwaited` is not zero):
    prepare it, then sweep the read stripes (after R1's wait, as for every
    sweep of them), install it into the lower layer, apply its counter
    corrections, release the stripes. Between two chunks the flusher holds
@@ -269,7 +270,12 @@ took them. Go's `sync.Mutex` permits that.
      was held when the sweep began, or `gateWaiters` is not zero when it
      ends), the flusher waits as long as the chunk took before the next
      one: R1 alone gives each waiting reader one read for each chunk, and
-     this gives them half the time.
+     this gives them half the time. A View or maintenance operation that
+     starts waiting for `flushMu` cuts the wait short, and when it ends
+     the flusher yields as above if anyone is waiting (`FPause`). So a
+     View that arrives during the readers' turn waits for no chunk at all
+     (`ViewFromPauseWaitsNoChunk`), and one that arrives during a chunk
+     waits for the group being installed.
    - Otherwise it goes straight on.
 5. Sweep the read stripes; flush dirty pages and sync the lower layer;
    clear the frozen pointer; release the stripes.
@@ -484,7 +490,7 @@ of one sub-table do not share. E is bounded by the alternation of section
   its writers take turns on one mutex in place of `shardMu`. Its readers
   are not affected.
 - A chunk of the flush is one interval of the lower layer (up to 2,000
-  keys), which takes a millisecond or two: the 500 microsecond budget is
-  only looked at between intervals. There is no rotation trigger by size
+  keys), which takes a millisecond or two: the 500 microsecond budget, and
+  whether a View is waiting, are only looked at between intervals. There is no rotation trigger by size
   yet.
 

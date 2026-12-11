@@ -172,10 +172,14 @@ inductive Op (W S N : Nat) where
   | viewBody (j : Fin N) (c : Nat)
   /-- One chunk of a flush. Between two chunks the flusher may let `flushMu`
   go to a waiting View or maintenance operation and wait, holding nothing,
-  until it has been taken (`FYield` in `NewLocking.tla`); so each chunk is
-  an install of its own, and a View between chunks reads a partly installed
-  frozen memtable, which `view_install` in `Layers.lean` shows reads the
-  same as before the installs. -/
+  until it has been taken (`FYield` in `NewLocking.tla`): right after a
+  chunk, or at the end of the pause it gives readers, which a View that
+  starts waiting cuts short (`FPause`). A chunk also ends early, at the next
+  group, once one is waiting. The pause takes no lock and is bounded, so it
+  adds nothing to this plan. Each chunk is an install of its own, and a View
+  between chunks reads a partly installed frozen memtable, which
+  `view_install` in `Layers.lean` shows reads the same as before the
+  installs. -/
   | install
   | rotate
   | maintenance

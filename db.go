@@ -1352,6 +1352,9 @@ type FlexDB struct {
 	// flushYields counts the times a background flush has let a waiting
 	// View or maintenance operation in between two chunks.
 	flushYields atomic.Int64
+	// flushGroups counts the groups (one anchor interval's worth of
+	// memtable entries) a flush has installed in FlexSpace.
+	flushGroups atomic.Int64
 
 	// exclEpoch counts releases of the exclusive lock. sharedWritesOff
 	// is set, at each release, when writes have to take the exclusive
@@ -6303,9 +6306,16 @@ flush:
 			runtime.Gosched()
 			continue
 		}
-		// The readers get as long as the chunk took them.
+		// The readers get as long as the chunk took them, unless a View
+		// or maintenance operation starts waiting for flushMu: it is let
+		// in at once, before the next chunk (FPause).
 		db.flushPauses.Add(1)
-		time.Sleep(min(time.Since(t0), flushPauseMax))
+		L.flusherPause(min(time.Since(t0), flushPauseMax))
+		if L.flushAwaited.Load() > 0 {
+			db.flushYields.Add(1)
+			L.yieldFlush()
+			goto flush
+		}
 	}
 	if err := db.finishFrozenFlush(); err != nil {
 		L.unlockFlush()
@@ -6500,6 +6510,7 @@ func (db *FlexDB) flushMemtableChunk(m *memtable, x bool, budget time.Duration) 
 		if err = db.putPassthroughBatch(group, &nh); err != nil {
 			return false
 		}
+		db.flushGroups.Add(1)
 		m.flushThrough = group[len(group)-1].Key
 		m.flushAny = true
 		group = group[:0]
@@ -6520,7 +6531,10 @@ func (db *FlexDB) flushMemtableChunk(m *memtable, x bool, budget time.Duration) 
 			if !flushGroup() {
 				return false
 			}
-			if budget > 0 && time.Now().After(deadline) {
+			// A chunk ends at a group boundary when its budget is
+			// spent, or as soon as a View or maintenance operation
+			// waits for flushMu: it then waits only for this group.
+			if budget > 0 && (time.Now().After(deadline) || db.topMutRW.flushAwaited.Load() > 0) {
 				stopped = true
 				return false
 			}
