@@ -123,19 +123,20 @@ func (db *FlexDB) snapshotAppendValue(value []byte, hlc HLC, old VPtr, force boo
 	if int64(len(value)) > math.MaxInt64-vlogEntryHeaderSize-vl.tail {
 		return VPtr{}, errors.New("snapshot VLOG exceeds file address space")
 	}
+	_, stored, codec := vlogStore(nil, value, vl.codec)
 	var hdr [vlogEntryHeaderSize]byte
-	encodeVLOGHeader(hdr[:], value, hlc, digest)
+	encodeVLOGHeader(hdr[:], len(value), stored, codec, hlc, digest)
 	values := db.snap.values
 	start, err := values.write(hdr[:])
 	if err == nil {
-		_, err = values.write(value)
+		_, err = values.write(stored)
 	}
 	if err != nil {
 		values.rewind(start)
 		return VPtr{}, err
 	}
 	vp := VPtr{uint64(vl.tail), uint64(len(value))}
-	written := int64(len(value)) + vlogEntryHeaderSize
+	written := int64(len(stored)) + vlogEntryHeaderSize
 	vl.tail += written
 
 	if force {
@@ -460,7 +461,7 @@ func (db *FlexDB) checkSnapshotOverlay() error {
 		case kv.HasVPtr():
 			big++
 			r := io.NewSectionReader(db.vlog.fd, int64(kv.Vptr.Offset), int64(kv.Vptr.Length)+vlogEntryHeaderSize)
-			if err = validateSnapshotValue(r, io.Discard, kv.Vptr.Length, buf); err != nil {
+			if _, err = validateSnapshotValue(r, io.Discard, kv.Vptr.Length, buf); err != nil {
 				return err
 			}
 		default:

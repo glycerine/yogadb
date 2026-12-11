@@ -44,6 +44,16 @@ func loadScanTestDB(t *testing.T, n int) (*FlexDB, [][]byte) {
 	return db, keys
 }
 
+// vlogEntryLenForTest is the on-disk length of vp's entry (header and
+// stored bytes), from its header.
+func vlogEntryLenForTest(db *FlexDB, vp VPtr) int64 {
+	hdr := make([]byte, vlogEntryHeaderSize)
+	panicOn(db.vlog.readAt(hdr, int64(vp.Offset), "test"))
+	h, err := parseVLOGHeader(hdr, vp)
+	panicOn(err)
+	return vlogEntryHeaderSize + int64(h.stored)
+}
+
 // vlogKeyOrderContiguity returns the fraction of key-order-adjacent VLOG
 // values that are physically contiguous in the VLOG.
 func vlogKeyOrderContiguity(db *FlexDB) float64 {
@@ -61,7 +71,7 @@ func vlogKeyOrderContiguity(db *FlexDB) float64 {
 				contig++
 			}
 			total++
-			prevEnd = kv.Vptr.Offset + vlogEntryHeaderSize + kv.Vptr.Length
+			prevEnd = kv.Vptr.Offset + uint64(vlogEntryLenForTest(db, kv.Vptr))
 		}
 		return nil
 	})

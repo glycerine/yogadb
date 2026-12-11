@@ -1488,6 +1488,7 @@ func autoVacuumObsoleteBytes(oldKV KV, oldFound bool, newKV KV) (n, vlogN int64)
 	}
 	if oldKV.HasVPtr() {
 		n += int64(oldKV.Vptr.Length)
+		// At most the entry's size: a compressed value stores fewer bytes.
 		vlogN = int64(vlogEntryHeaderSize) + int64(oldKV.Vptr.Length)
 	} else {
 		n += int64(len(oldKV.Value))
@@ -2782,9 +2783,12 @@ func (db *FlexDB) vacuumVLOGXLocked() (*VacuumVLOGStats, error) {
 }
 
 // vacuumVLOGLiveBytesXLocked sums the on-disk VLOG entry bytes (header +
-// value) referenced by every live VPtr in FlexSpace. Caller holds topMutRW
+// stored value bytes) referenced by every live VPtr in FlexSpace. Caller holds topMutRW
 // exclusively and has flushed the memtable.
 func (db *FlexDB) vacuumVLOGLiveBytesXLocked() (live int64, err error) {
+	// An entry's stored size is in its header, so collect the VPtrs and
+	// read their headers in offset order.
+	var vps []VPtr
 	for node := db.tree.leafHead; node != nil; node = node.next {
 		nh := memSparseIndexTreeHandler{node: node}
 		memSparseIndexTreeHandlerInfoUpdate(&nh)
@@ -2802,13 +2806,13 @@ func (db *FlexDB) vacuumVLOGLiveBytesXLocked() (live int64, err error) {
 			}
 			for i := 0; i < fce.count; i++ {
 				if fce.kvs[i].HasVPtr() {
-					live += vlogEntryHeaderSize + int64(fce.kvs[i].Vptr.Length)
+					vps = append(vps, fce.kvs[i].Vptr)
 				}
 			}
 			partition.releaseEntry(fce)
 		}
 	}
-	return live, nil
+	return db.vlog.liveEntryBytes(vps)
 }
 
 func (db *FlexDB) recoverVLOGVacuumTemp() error {

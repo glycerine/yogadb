@@ -1,0 +1,281 @@
+package yogadb
+
+// vlog_codec.go - how a VLOG entry's value bytes are stored, and the
+// entry header that records it.
+//
+// Each VLOG entry is a 66-byte header followed by the stored value bytes
+// (integers little-endian unless noted):
+//
+//   [0:4]   hdrCRC   CRC32C of header bytes 4..66
+//   [4:12]  HLC      big-endian
+//   [12:20] length   the value's length, uncompressed (uint64)
+//   [20:28] stored   how many value bytes follow the header (uint64)
+//   [28:30] codec    CompressCodec of the stored bytes (uint16)
+//   [30:34] valCRC   CRC32C of the stored bytes
+//   [34:66] blake3   of the uncompressed value
+//
+// A VPtr carries the uncompressed length, which is also how readers tell a
+// VPtr from an inline value (length > vlogInlineThreshold). A value is
+// stored compressed only if that makes it smaller, so an entry is never
+// longer than the header plus VPtr.Length: a reader fetches that many
+// bytes in one read and finds the true end in the header.
+//
+// blake3 is of the uncompressed value, so dedup compares values whatever
+// their codec, and a point read checks the decoded value.
+
+import (
+	"encoding/binary"
+	"fmt"
+	"hash/crc32"
+	"sort"
+
+	"github.com/minio/minlz"
+)
+
+// CompressCodec says how a VLOG entry's value bytes are stored.
+type CompressCodec uint16
+
+const (
+	// CompressNone stores the value bytes as they are.
+	CompressNone CompressCodec = 0
+
+	// CompressMinLZFast stores one minlz block at minlz.LevelFastest.
+	CompressMinLZFast CompressCodec = 1
+)
+
+// vlogDefaultCodec compresses every new VLOG value with minlz level
+// Fastest. It compresses at ~0.7-6 GB/s and stores incompressible values
+// raw (tried and rejected at ~2-6 GB/s); decoding runs at ~1.5-4 GB/s.
+const vlogDefaultCodec = CompressMinLZFast
+
+const (
+	vlogEntryHeaderSize = 66
+
+	vlogHdrHLC    = 4
+	vlogHdrLen    = 12
+	vlogHdrStored = 20
+	vlogHdrCodec  = 28
+	vlogHdrValCRC = 30
+	vlogHdrB3     = 34
+)
+
+type vlogHeader struct {
+	hlc    HLC
+	vlen   uint64
+	stored uint64
+	codec  CompressCodec
+	valCRC uint32
+}
+
+// encodeVLOGHeader fills dst (vlogEntryHeaderSize bytes) for a value of
+// length vlen stored as stored with codec.
+func encodeVLOGHeader(dst []byte, vlen int, stored []byte, codec CompressCodec, hlc HLC, digest [32]byte) {
+	_ = dst[vlogEntryHeaderSize-1]
+	binary.BigEndian.PutUint64(dst[vlogHdrHLC:], uint64(hlc))
+	binary.LittleEndian.PutUint64(dst[vlogHdrLen:], uint64(vlen))
+	binary.LittleEndian.PutUint64(dst[vlogHdrStored:], uint64(len(stored)))
+	binary.LittleEndian.PutUint16(dst[vlogHdrCodec:], uint16(codec))
+	binary.LittleEndian.PutUint32(dst[vlogHdrValCRC:], crc32.Checksum(stored, crc32cTable))
+	copy(dst[vlogHdrB3:vlogEntryHeaderSize], digest[:])
+	binary.LittleEndian.PutUint32(dst[:4], crc32.Checksum(dst[4:vlogEntryHeaderSize], crc32cTable))
+}
+
+// vlogHeaderCRCOK reports whether the header's CRC matches its bytes.
+func vlogHeaderCRCOK(hdr []byte) (ok bool, stored, computed uint32) {
+	stored = binary.LittleEndian.Uint32(hdr[0:4])
+	computed = crc32.Checksum(hdr[4:vlogEntryHeaderSize], crc32cTable)
+	return stored == computed, stored, computed
+}
+
+// parseVLOGHeader checks the header CRC, that the header describes vp's
+// value, and that its codec and stored size are consistent.
+func parseVLOGHeader(hdr []byte, vp VPtr) (h vlogHeader, err error) {
+	_ = hdr[vlogEntryHeaderSize-1]
+	if ok, s, c := vlogHeaderCRCOK(hdr); !ok {
+		return h, fmt.Errorf("vlog: header CRC mismatch at offset %d: stored %08x, computed %08x", vp.Offset, s, c)
+	}
+	h = vlogHeader{
+		hlc:    HLC(binary.BigEndian.Uint64(hdr[vlogHdrHLC:])),
+		vlen:   binary.LittleEndian.Uint64(hdr[vlogHdrLen:]),
+		stored: binary.LittleEndian.Uint64(hdr[vlogHdrStored:]),
+		codec:  CompressCodec(binary.LittleEndian.Uint16(hdr[vlogHdrCodec:])),
+		valCRC: binary.LittleEndian.Uint32(hdr[vlogHdrValCRC:]),
+	}
+	if h.vlen != vp.Length {
+		return h, fmt.Errorf("vlog: length mismatch at offset %d: stored %d, expected %d", vp.Offset, h.vlen, vp.Length)
+	}
+	var ok bool
+	switch h.codec {
+	case CompressNone:
+		ok = h.stored == h.vlen
+	case CompressMinLZFast:
+		ok = h.stored > 0 && h.stored < h.vlen
+	}
+	if !ok {
+		return h, fmt.Errorf("vlog: bad codec %d / stored size %d for length %d at offset %d", h.codec, h.stored, h.vlen, vp.Offset)
+	}
+	return h, nil
+}
+
+// vlogStore returns how value is to be stored under codec: compressed,
+// if that makes it smaller, into arena's free capacity (arena is
+// returned extended, or replaced when full - stored bytes already handed
+// out keep the old backing array), else value itself with CompressNone.
+func vlogStore(arena, value []byte, codec CompressCodec) (newArena, stored []byte, used CompressCodec) {
+	if codec != CompressMinLZFast || len(value) > minlz.MaxBlockSize || len(value) <= vlogInlineThreshold {
+		return arena, value, CompressNone
+	}
+	need := minlz.MaxEncodedLen(len(value))
+	if need < 0 {
+		return arena, value, CompressNone
+	}
+	if cap(arena)-len(arena) < need {
+		arena = make([]byte, 0, max(2*cap(arena), need, 64<<10))
+	}
+	start := len(arena)
+	out, err := minlz.Encode(arena[start:], value, minlz.LevelFastest)
+	if err != nil || len(out) >= len(value) {
+		return arena, value, CompressNone
+	}
+	return arena[:start+len(out)], out, CompressMinLZFast
+}
+
+// storeBatch sets vl.batchStored[i] and vl.batchCodecs[i] to how
+// values[i] is stored under vl.codec, skipping i where skip[i] (a dedup
+// hit; skip may be nil). A large batch is compressed on several cores.
+func (vl *valueLog) storeBatch(values [][]byte, skip []bool) {
+	n := len(values)
+	if cap(vl.batchStored) < n {
+		vl.batchStored = make([][]byte, n)
+		vl.batchCodecs = make([]CompressCodec, n)
+	}
+	vl.batchStored = vl.batchStored[:n]
+	vl.batchCodecs = vl.batchCodecs[:n]
+	stored, codecs := vl.batchStored, vl.batchCodecs
+	workers := batchWorkers(values)
+	for len(vl.batchArenas) < workers {
+		vl.batchArenas = append(vl.batchArenas, nil)
+	}
+	codec := vl.codec
+	forValueChunks(values, workers, func(w, lo, hi int) {
+		arena := vl.batchArenas[w][:0]
+		for i := lo; i < hi; i++ {
+			if skip != nil && skip[i] {
+				stored[i], codecs[i] = nil, CompressNone
+				continue
+			}
+			arena, stored[i], codecs[i] = vlogStore(arena, values[i], codec)
+		}
+		if cap(arena) > vlogMaxRetainedBatchBuf {
+			arena = nil
+		}
+		vl.batchArenas[w] = arena
+	})
+}
+
+// releaseBatchStored drops the batch's references to its values.
+func (vl *valueLog) releaseBatchStored() {
+	clear(vl.batchStored)
+}
+
+// vlogEntryStored verifies an entry's header against vp and the CRC of its
+// stored bytes, and returns the stored bytes, a subslice of entry. entry
+// starts at the header and may run past the entry's end.
+func vlogEntryStored(entry []byte, vp VPtr) (stored []byte, h vlogHeader, err error) {
+	if len(entry) < vlogEntryHeaderSize {
+		return nil, h, fmt.Errorf("vlog: short entry at offset %d: %d bytes", vp.Offset, len(entry))
+	}
+	h, err = parseVLOGHeader(entry, vp)
+	if err != nil {
+		return nil, h, err
+	}
+	if uint64(len(entry)-vlogEntryHeaderSize) < h.stored {
+		return nil, h, fmt.Errorf("vlog: short entry at offset %d: %d of %d stored bytes", vp.Offset, len(entry)-vlogEntryHeaderSize, h.stored)
+	}
+	stored = entry[vlogEntryHeaderSize : vlogEntryHeaderSize+int(h.stored)]
+	if c := crc32.Checksum(stored, crc32cTable); c != h.valCRC {
+		return nil, h, fmt.Errorf("vlog: value CRC mismatch at offset %d: stored %08x, computed %08x", vp.Offset, h.valCRC, c)
+	}
+	return stored, h, nil
+}
+
+// vlogDecodeAppend appends the value that stored (with header h) holds.
+func vlogDecodeAppend(dst, stored []byte, h vlogHeader, vp VPtr) ([]byte, error) {
+	if h.codec == CompressNone {
+		return append(dst, stored...), nil
+	}
+	ok, size, err := minlz.IsMinLZ(stored)
+	if err != nil || !ok || uint64(size) != h.vlen {
+		return dst, fmt.Errorf("vlog: bad minlz block at offset %d (decoded size %d, want %d): %v", vp.Offset, size, h.vlen, err)
+	}
+	n := len(dst)
+	if cap(dst)-n < size {
+		grown := make([]byte, n, n+size)
+		copy(grown, dst)
+		dst = grown
+	}
+	out, err := minlz.Decode(dst[n:n+size], stored)
+	if err != nil || len(out) != size || &out[0] != &dst[n : n+1][0] {
+		return dst, fmt.Errorf("vlog: minlz decode at offset %d: %v", vp.Offset, err)
+	}
+	return dst[:n+size], nil
+}
+
+// vlogAppendEntryValue verifies one entry against vp, appends its value
+// to dst, and returns the entry's length on disk. entry starts at the
+// header and may run past the entry's end. checkB3 also checks the
+// decoded value's blake3.
+func vlogAppendEntryValue(dst, entry []byte, vp VPtr, checkB3 bool) (out []byte, entryLen int64, err error) {
+	stored, h, err := vlogEntryStored(entry, vp)
+	if err != nil {
+		return dst, 0, err
+	}
+	n := len(dst)
+	out, err = vlogDecodeAppend(dst, stored, h, vp)
+	if err != nil {
+		return dst, 0, err
+	}
+	if checkB3 {
+		b3 := blake3checksum32(out[n:])
+		if !equal32(entry[vlogHdrB3:vlogEntryHeaderSize], b3[:]) {
+			return dst, 0, fmt.Errorf("vlog: blake3 mismatch at offset %d", vp.Offset)
+		}
+	}
+	return out, vlogEntryHeaderSize + int64(h.stored), nil
+}
+
+// liveEntryBytes sums the on-disk length (header + stored bytes) of the
+// entries vps point to, counting an entry once per VPtr. Headers that lie
+// close together are read in one go.
+func (vl *valueLog) liveEntryBytes(vps []VPtr) (int64, error) {
+	const span = 1 << 20
+	sort.Slice(vps, func(i, j int) bool { return vps[i].Offset < vps[j].Offset })
+	var buf []byte
+	var bufOff int64
+	var live int64
+	for i := 0; i < len(vps); {
+		start := int64(vps[i].Offset)
+		if !(start >= bufOff && start+vlogEntryHeaderSize <= bufOff+int64(len(buf))) {
+			// Read from this header through the last one within span.
+			end := start + vlogEntryHeaderSize
+			for j := i + 1; j < len(vps) && int64(vps[j].Offset)+vlogEntryHeaderSize-start <= span; j++ {
+				end = int64(vps[j].Offset) + vlogEntryHeaderSize
+			}
+			if cap(buf) < int(end-start) {
+				buf = make([]byte, end-start, max(end-start, span))
+			}
+			buf = buf[:end-start]
+			if err := vl.readAt(buf, start, "vlog live headers"); err != nil {
+				return 0, err
+			}
+			bufOff = start
+		}
+		h, err := parseVLOGHeader(buf[start-bufOff:], vps[i])
+		if err != nil {
+			return 0, err
+		}
+		live += vlogEntryHeaderSize + int64(h.stored)
+		i++
+	}
+	return live, nil
+}

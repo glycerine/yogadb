@@ -9,16 +9,12 @@ package yogadb
 // On-disk layout:
 //   {db_dir}/VLOG - append-only file of value entries
 //
-// Each VLOG entry (56-byte header + N-byte value):
-//   [4 bytes]  hdrCRC  - CRC32C of bytes 4..56 (HLC + length + valCRC + blake3)
-//   [8 bytes]  HLC timestamp (big-endian int64 - preserves sort order in byte scans)
-//   [8 bytes]  value length (little-endian uint64 - supports values up to int64 max)
-//   [4 bytes]  valCRC  - CRC32C of the N value bytes that follow
-//   [32 bytes] blake3  - Blake3 cryptographic checksum of the value bytes
-//   [N bytes]  raw value bytes
+// Each VLOG entry is a 66-byte header and the value's stored bytes,
+// compressed or raw; vlog_codec.go has the layout and the CompressCodec
+// values.
 //
 // The blake3 checksum enables cheap dedup: before appending a new VLOG entry,
-// we can read just the 56-byte header of the old entry and compare blake3
+// we can read just the header of the old entry and compare blake3
 // checksums. If they match (and lengths match), the value is unchanged and
 // we can skip the VLOG write entirely, reusing the old VPtr.
 //
@@ -33,8 +29,8 @@ package yogadb
 // the KV128's HLC should be used instead. This design avoids bloating the
 // VLOG with duplicate value bytes just because the HLC changed.
 //
-// The two-CRC design allows validating the header (HLC + length + blake3)
-// without reading the value bytes.
+// The two-CRC design allows validating the header (HLC + lengths + codec +
+// blake3) without reading the value bytes.
 //
 // The KV encoding in FlexSpace stores a "value pointer" (VPtr) instead of inline
 // value bytes when the value is in VLOG. VPtr is 16 bytes: 8-byte offset + 8-byte length.
@@ -56,9 +52,6 @@ const (
 	// 64 bytes balances scan performance (small values inline) vs write
 	// amplification (large values written once to VLOG, never rewritten).
 	vlogInlineThreshold = 64
-
-	// VLOG entry header: 4-byte hdrCRC + 8-byte HLC + 8-byte length + 4-byte valCRC + 32-byte blake3 = 56 bytes
-	vlogEntryHeaderSize = 56
 
 	// VPtr size in kv128 encoding: 8-byte offset + 8-byte length
 	vptrSize = 16
@@ -84,6 +77,9 @@ func decodeVPtr(buf []byte) VPtr {
 
 // valueLog is an append-only log for storing large values.
 type valueLog struct {
+	// codec stores new values; vlogDefaultCodec unless a test changes it.
+	codec CompressCodec
+
 	vfs  vfs.FS
 	fd   vfs.File
 	mu   sync.Mutex // protects writes (appends are serialized)
@@ -117,6 +113,10 @@ type valueLog struct {
 	batchB3s       [][32]byte
 	batchDedup     []bool
 	headerBatchBuf []byte
+	batchStored    [][]byte
+	batchCodecs    []CompressCodec
+	batchArenas    [][]byte // per compressing worker
+	compBuf        []byte   // compressed bytes of a single append
 
 	// Write-byte counter (accessed atomically)
 	VLOGBytesWritten int64
@@ -137,9 +137,10 @@ func openValueLog(path string, fs vfs.FS) (*valueLog, error) {
 		return nil, fmt.Errorf("vlog: stat %s: %w", path, err)
 	}
 	vl := &valueLog{
-		vfs:  fs,
-		fd:   fd,
-		tail: fi.Size(),
+		codec: vlogDefaultCodec,
+		vfs:   fs,
+		fd:    fd,
+		tail:  fi.Size(),
 	}
 	vl.wbufOff.Store(vl.tail)
 	vl.gen.Store(vlogGenCounter.Add(1))
@@ -199,6 +200,36 @@ func (vl *valueLog) readAtLocked(buf []byte, off int64, what string) error {
 	return readAtFull(vl.fd, buf, off, what)
 }
 
+// readUpTo is readAt for a read that may run past the end of the log: it
+// fills buf from off up to the log's end (including bytes still in the
+// append buffer) and returns how many bytes it read. A reader that knows
+// only an upper bound of an entry's length reads that much.
+func (vl *valueLog) readUpTo(buf []byte, off int64, what string) (int, error) {
+	if off+int64(len(buf)) <= vl.wbufOff.Load() {
+		return len(buf), readAtFull(vl.fd, buf, off, what)
+	}
+	vl.mu.Lock()
+	defer vl.mu.Unlock()
+	return vl.readUpToLocked(buf, off, what)
+}
+
+func (vl *valueLog) readUpToLocked(buf []byte, off int64, what string) (int, error) {
+	n := min(int64(len(buf)), max(vl.tail-off, 0))
+	buf = buf[:n]
+	fileEnd := off + n
+	if ws := vl.wbufOff.Load(); len(vl.wbuf) > 0 && off+n > ws {
+		from := max(off, ws)
+		fileEnd = from
+		copy(buf[from-off:], vl.wbuf[from-ws:])
+	}
+	if fileEnd > off {
+		if err := readAtFull(vl.fd, buf[:fileEnd-off], off, what); err != nil {
+			return 0, err
+		}
+	}
+	return int(n), nil
+}
+
 func (vl *valueLog) copyFromBufLocked(buf []byte, off int64) bool {
 	start := vl.wbufOff.Load()
 	if len(vl.wbuf) == 0 || off < start {
@@ -222,8 +253,6 @@ func (vl *valueLog) append(value []byte, hlc HLC) (VPtr, error) {
 }
 
 // appendLocked appends a value while mu is already held.
-// On-disk format: [4B hdrCRC][8B HLC][8B length][4B valCRC][32B blake3][NB value]
-// hdrCRC covers bytes 4..56 (HLC + length + valCRC + blake3).
 func (vl *valueLog) appendLocked(value []byte, hlc HLC) (VPtr, error) {
 	return vl.appendLockedWithHash(value, hlc, blake3checksum32(value))
 }
@@ -231,16 +260,20 @@ func (vl *valueLog) appendLocked(value []byte, hlc HLC) (VPtr, error) {
 // appendLockedWithHash is like appendLocked but accepts a pre-computed blake3
 // hash to avoid recomputing it when the caller already has it (e.g., dedup path).
 func (vl *valueLog) appendLockedWithHash(value []byte, hlc HLC, b3 [32]byte) (VPtr, error) {
-	vlen := uint64(len(value))
-	entrySize := vlogEntryHeaderSize + int(vlen)
+	var stored []byte
+	var codec CompressCodec
+	vl.compBuf, stored, codec = vlogStore(vl.compBuf[:0], value, vl.codec)
+	if cap(vl.compBuf) > vlogMaxRetainedBatchBuf {
+		defer func() { vl.compBuf = nil }()
+	}
+	entrySize := vlogEntryHeaderSize + len(stored)
 
-	// Entry: [hdrCRC][HLC][length][valCRC][blake3][value...]
 	offset := vl.tail
-	if len(value) > vlogDirectWrite {
+	if len(stored) > vlogDirectWrite {
 		if err := vl.flushBufLocked(); err != nil {
 			return VPtr{}, err
 		}
-		if err := vl.writeEntryDirect(value, hlc, b3, offset); err != nil {
+		if err := vl.writeEntryDirect(len(value), stored, codec, hlc, b3, offset); err != nil {
 			return VPtr{}, err
 		}
 		vl.wbufOff.Store(offset + int64(entrySize))
@@ -258,14 +291,14 @@ func (vl *valueLog) appendLockedWithHash(value []byte, hlc HLC, b3 [32]byte) (VP
 				vl.wbuf = make([]byte, 0, vlogWriteBufCap)
 			}
 		}
-		vl.wbuf = appendVLOGEntryToBuffer(vl.wbuf, value, hlc, b3)
+		vl.wbuf = appendVLOGEntryToBuffer(vl.wbuf, len(value), stored, codec, hlc, b3)
 	}
 	atomic.AddInt64(&vl.VLOGBytesWritten, int64(entrySize))
 	vl.tail = offset + int64(entrySize)
 
 	return VPtr{
 		Offset: uint64(offset),
-		Length: vlen,
+		Length: uint64(len(value)),
 	}, nil
 }
 
@@ -273,40 +306,33 @@ func (vl *valueLog) appendLockedWithHash(value []byte, hlc HLC, b3 [32]byte) (VP
 // for reuse between batches.
 const vlogMaxRetainedBatchBuf = 4 << 20
 
-// vlogDirectWrite: an entry whose value is larger is written from the
-// value itself (its header, then the value) instead of being copied
-// into a write buffer with its header.
+// vlogDirectWrite: an entry whose stored bytes are larger is written from
+// them where they are (its header, then the stored bytes) instead of being
+// copied into a write buffer with its header.
 const vlogDirectWrite = 256 << 10
 
-// writeEntryDirect writes value's entry at off: the header, then the
-// value from where it is. Like a buffered entry, a torn write is caught
+// writeEntryDirect writes an entry at off: the header, then the stored
+// bytes from where they are. Like a buffered entry, a torn write is caught
 // by the header and value checksums on read.
-func (vl *valueLog) writeEntryDirect(value []byte, hlc HLC, b3 [32]byte, off int64) error {
+func (vl *valueLog) writeEntryDirect(vlen int, stored []byte, codec CompressCodec, hlc HLC, b3 [32]byte, off int64) error {
 	var hdr [vlogEntryHeaderSize]byte
-	encodeVLOGHeader(hdr[:], value, hlc, b3)
+	encodeVLOGHeader(hdr[:], vlen, stored, codec, hlc, b3)
 	if err := writeAtFull(vl.fd, hdr[:], off, "vlog header"); err != nil {
 		return err
 	}
-	return writeAtFull(vl.fd, value, off+vlogEntryHeaderSize, "vlog value")
+	return writeAtFull(vl.fd, stored, off+vlogEntryHeaderSize, "vlog value")
 }
 
-func appendVLOGEntryToBuffer(buf []byte, value []byte, hlc HLC, b3 [32]byte) []byte {
+// appendVLOGEntryToBuffer appends an entry; buf must have room for it.
+func appendVLOGEntryToBuffer(buf []byte, vlen int, stored []byte, codec CompressCodec, hlc HLC, b3 [32]byte) []byte {
 	start := len(buf)
-	entrySize := vlogEntryHeaderSize + len(value)
+	entrySize := vlogEntryHeaderSize + len(stored)
 	buf = buf[:start+entrySize]
 	entry := buf[start : start+entrySize]
 
-	encodeVLOGHeader(entry[:vlogEntryHeaderSize], value, hlc, b3)
-	copy(entry[vlogEntryHeaderSize:], value)
+	encodeVLOGHeader(entry[:vlogEntryHeaderSize], vlen, stored, codec, hlc, b3)
+	copy(entry[vlogEntryHeaderSize:], stored)
 	return buf
-}
-
-func encodeVLOGHeader(dst, value []byte, hlc HLC, digest [32]byte) {
-	binary.BigEndian.PutUint64(dst[4:12], uint64(hlc))
-	binary.LittleEndian.PutUint64(dst[12:20], uint64(len(value)))
-	binary.LittleEndian.PutUint32(dst[20:24], crc32.Checksum(value, crc32cTable))
-	copy(dst[24:56], digest[:])
-	binary.LittleEndian.PutUint32(dst[:4], crc32.Checksum(dst[4:56], crc32cTable))
 }
 
 // appendAndSync writes a value to the VLOG, fsyncs, and returns a VPtr.
@@ -334,7 +360,7 @@ func (vl *valueLog) appendAndSyncLocked(value []byte, hlc HLC, skipSync bool) (V
 }
 
 // appendDedupAndSync checks if the new value matches the old VLOG entry at
-// oldVP (by comparing blake3 checksums of the 56-byte headers). If the value
+// oldVP (by comparing the blake3 checksums in the headers). If the value
 // is unchanged, it returns the old VPtr without writing anything. Otherwise
 // it appends the new value normally.
 //
@@ -452,22 +478,12 @@ func (vl *valueLog) appendBatchDedupAndSyncLocked(values [][]byte, hlc HLC, oldV
 	ptrs := make([]VPtr, len(values))
 	dedupHits := 0
 	startOffset := vl.tail
-	writeBufLen := 0
 	hasDedupCandidates := false
 	for i, v := range values {
-		if len(v) <= vlogDirectWrite { // larger ones are written directly
-			writeBufLen += vlogEntryHeaderSize + len(v)
-		}
 		if oldVPs[i].Length == uint64(len(v)) && oldVPs[i].Length > 0 {
 			hasDedupCandidates = true
 		}
 	}
-	if cap(vl.batchBuf) < writeBufLen {
-		vl.batchBuf = make([]byte, 0, writeBufLen)
-	} else {
-		vl.batchBuf = vl.batchBuf[:0]
-	}
-	writeBuf := vl.batchBuf
 	var dedup []bool
 	if hasDedupCandidates {
 		if cap(vl.batchDedup) < len(values) {
@@ -479,10 +495,25 @@ func (vl *valueLog) appendBatchDedupAndSyncLocked(values [][]byte, hlc HLC, oldV
 		dedup = vl.batchDedup
 		vl.markBatchDedupHits(values, b3s, oldVPs, dedup)
 	}
+	vl.storeBatch(values, dedup)
+	defer vl.releaseBatchStored()
+	stored, codecs := vl.batchStored, vl.batchCodecs
+	writeBufLen := 0
+	for i, s := range stored {
+		if (dedup == nil || !dedup[i]) && len(s) <= vlogDirectWrite { // larger ones are written directly
+			writeBufLen += vlogEntryHeaderSize + len(s)
+		}
+	}
+	if cap(vl.batchBuf) < writeBufLen {
+		vl.batchBuf = make([]byte, 0, writeBufLen)
+	} else {
+		vl.batchBuf = vl.batchBuf[:0]
+	}
+	writeBuf := vl.batchBuf
 
 	// Entries are laid out from startOffset in order. Small ones are
 	// gathered in writeBuf (bufAt is where it goes); a large one is
-	// written from its value, after the entries gathered before it.
+	// written from its stored bytes, after the entries gathered before it.
 	at, bufAt := startOffset, startOffset
 	flush := func() error {
 		if len(writeBuf) == 0 {
@@ -502,19 +533,20 @@ func (vl *valueLog) appendBatchDedupAndSyncLocked(values [][]byte, hlc HLC, oldV
 		}
 		// Append new entry.
 		ptrs[i] = VPtr{Offset: uint64(at), Length: uint64(len(v))}
-		if len(v) > vlogDirectWrite {
+		s := stored[i]
+		if len(s) > vlogDirectWrite {
 			if err := flush(); err != nil {
 				return nil, dedupHits, err
 			}
-			if err := vl.writeEntryDirect(v, hlc, b3s[i], at); err != nil {
+			if err := vl.writeEntryDirect(len(v), s, codecs[i], hlc, b3s[i], at); err != nil {
 				return nil, dedupHits, err
 			}
-			at += vlogEntryHeaderSize + int64(len(v))
+			at += vlogEntryHeaderSize + int64(len(s))
 			bufAt = at
 			continue
 		}
-		writeBuf = appendVLOGEntryToBuffer(writeBuf, v, hlc, b3s[i])
-		at += vlogEntryHeaderSize + int64(len(v))
+		writeBuf = appendVLOGEntryToBuffer(writeBuf, len(v), s, codecs[i], hlc, b3s[i])
+		at += vlogEntryHeaderSize + int64(len(s))
 	}
 	if err := flush(); err != nil {
 		return nil, dedupHits, err
@@ -555,7 +587,10 @@ func (vl *valueLog) markBatchDedupHits(values [][]byte, b3s [][32]byte, oldVPs [
 		for i < len(values) &&
 			oldVPs[i].Length == uint64(len(values[i])) &&
 			oldVPs[i].Length > 0 &&
-			oldVPs[i].Offset == prev.Offset+uint64(vlogEntryHeaderSize)+prev.Length {
+			// The next entry starts within prev's longest possible extent
+			// (stored bytes are at most the value length).
+			oldVPs[i].Offset > prev.Offset &&
+			oldVPs[i].Offset <= prev.Offset+uint64(vlogEntryHeaderSize)+prev.Length {
 			spanEnd = oldVPs[i].Offset + vlogEntryHeaderSize
 			prev = oldVPs[i]
 			i++
@@ -596,17 +631,13 @@ func (vl *valueLog) markBatchDedupHits(values [][]byte, b3s [][32]byte, oldVPs [
 
 func vlogHeaderMatchesB3(hdr []byte, vp VPtr, b3 [32]byte) bool {
 	_ = hdr[vlogEntryHeaderSize-1]
-	storedHdrCRC := binary.LittleEndian.Uint32(hdr[0:4])
-	computedHdrCRC := crc32.Checksum(hdr[4:56], crc32cTable)
-	if computedHdrCRC != storedHdrCRC {
+	if ok, _, _ := vlogHeaderCRCOK(hdr); !ok {
 		return false
 	}
-	if binary.LittleEndian.Uint64(hdr[12:20]) != vp.Length {
+	if binary.LittleEndian.Uint64(hdr[vlogHdrLen:]) != vp.Length {
 		return false
 	}
-	var oldB3 [32]byte
-	copy(oldB3[:], hdr[24:56])
-	return oldB3 == b3
+	return equal32(hdr[vlogHdrB3:vlogEntryHeaderSize], b3[:])
 }
 
 // appendBatchAndSync writes multiple values to the VLOG with a single fsync.
@@ -666,7 +697,13 @@ func validateVPtrForRead(vp VPtr) error {
 	return nil
 }
 
-// read reads a value from the VLOG at the given VPtr.
+// vlogReadPool holds point-read buffers of up to vlogReadPoolMax bytes.
+var vlogReadPool = sync.Pool{New: func() any { return new([]byte) }}
+
+const vlogReadPoolMax = 64 << 10
+
+// read reads a value from the VLOG at the given VPtr, checking the header
+// and value CRCs and the value's blake3. The value is a fresh slice.
 // Thread-safe (uses pread).
 func (vl *valueLog) read(vp VPtr) ([]byte, error) {
 	if err := validateVPtrForRead(vp); err != nil {
@@ -674,30 +711,62 @@ func (vl *valueLog) read(vp VPtr) ([]byte, error) {
 	}
 	// INVAR: vp.Length != rawVlenTombstone, since validateVPtrForRead(vp) would have errored out.
 
-	entrySize := vlogEntryHeaderSize + int(vp.Length)
-	buf := make([]byte, entrySize)
-
-	if err := vl.readAt(buf, int64(vp.Offset), "vlog"); err != nil {
-		return nil, err
+	// The entry is at most this long; one read gets all of it.
+	need := vlogEntryHeaderSize + int(vp.Length)
+	if need > vlogReadPoolMax {
+		return vl.readLarge(vp)
 	}
-	return vlogVerifyEntry(buf, vp)
-}
-
-// vlogVerifyEntry checks one whole entry (header + value bytes) against vp
-// and its checksums (header CRC, value CRC, blake3) and returns the value,
-// a subslice of buf.
-func vlogVerifyEntry(buf []byte, vp VPtr) ([]byte, error) {
-	value, err := vlogVerifyEntryCRC(buf, vp)
+	bp := vlogReadPool.Get().(*[]byte)
+	defer vlogReadPool.Put(bp)
+	if cap(*bp) < need {
+		*bp = make([]byte, vlogReadPoolMax)
+	}
+	buf := (*bp)[:need]
+	n, err := vl.readUpTo(buf, int64(vp.Offset), "vlog")
 	if err != nil {
 		return nil, err
 	}
-	// Verify blake3 checksum of value bytes matches stored blake3.
-	storedB3 := buf[24:56]
-	computedB3 := blake3checksum32(value)
-	if !equal32(storedB3, computedB3[:]) {
+	out, _, err := vlogAppendEntryValue(make([]byte, 0, vp.Length), buf[:n], vp, true)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// readLarge is read for a large value: it reads the header, then exactly
+// the stored bytes, so a raw value is read straight into the slice
+// returned and a compressed one costs its stored bytes besides.
+func (vl *valueLog) readLarge(vp VPtr) ([]byte, error) {
+	var hdr [vlogEntryHeaderSize]byte
+	if n, err := vl.readUpTo(hdr[:], int64(vp.Offset), "vlog header"); err != nil {
+		return nil, err
+	} else if n < len(hdr) {
+		return nil, fmt.Errorf("vlog: short entry at offset %d: %d bytes", vp.Offset, n)
+	}
+	h, err := parseVLOGHeader(hdr[:], vp)
+	if err != nil {
+		return nil, err
+	}
+	stored := make([]byte, h.stored)
+	if n, err := vl.readUpTo(stored, int64(vp.Offset)+vlogEntryHeaderSize, "vlog"); err != nil {
+		return nil, err
+	} else if n < len(stored) {
+		return nil, fmt.Errorf("vlog: short entry at offset %d: %d of %d stored bytes", vp.Offset, n, len(stored))
+	}
+	if c := crc32.Checksum(stored, crc32cTable); c != h.valCRC {
+		return nil, fmt.Errorf("vlog: value CRC mismatch at offset %d: stored %08x, computed %08x", vp.Offset, h.valCRC, c)
+	}
+	val := stored
+	if h.codec != CompressNone {
+		if val, err = vlogDecodeAppend(make([]byte, 0, vp.Length), stored, h, vp); err != nil {
+			return nil, err
+		}
+	}
+	b3 := blake3checksum32(val)
+	if !equal32(hdr[vlogHdrB3:], b3[:]) {
 		return nil, fmt.Errorf("vlog: blake3 mismatch at offset %d", vp.Offset)
 	}
-	return value, nil
+	return val, nil
 }
 
 // Blake3_OnScan selects whether scans (iterator value reads, through
@@ -709,32 +778,7 @@ func vlogVerifyEntry(buf []byte, vp VPtr) ([]byte, error) {
 // to ~1.9M rows/s (1M keys, 256B values).
 const Blake3_OnScan = false
 
-// vlogVerifyEntryCRC is vlogVerifyEntry without the blake3 check: it
-// verifies the length, the header CRC and the value CRC (CRC32C over the
-// value bytes), and returns the value, a subslice of buf. Scans use it
-// unless Blake3_OnScan is set.
-func vlogVerifyEntryCRC(buf []byte, vp VPtr) ([]byte, error) {
-	// Verify length field.
-	storedLen := binary.LittleEndian.Uint64(buf[12:20])
-	if storedLen != vp.Length {
-		return nil, fmt.Errorf("vlog: length mismatch at offset %d: stored %d, expected %d", vp.Offset, storedLen, vp.Length)
-	}
-	// Verify hdrCRC (covers bytes 4..56: HLC + length + valCRC + blake3).
-	storedHdrCRC := binary.LittleEndian.Uint32(buf[0:4])
-	computedHdrCRC := crc32.Checksum(buf[4:56], crc32cTable)
-	if computedHdrCRC != storedHdrCRC {
-		return nil, fmt.Errorf("vlog: header CRC mismatch at offset %d: stored %08x, computed %08x", vp.Offset, storedHdrCRC, computedHdrCRC)
-	}
-	// Verify valCRC (covers the N value bytes at buf[56:]).
-	storedValCRC := binary.LittleEndian.Uint32(buf[20:24])
-	computedValCRC := crc32.Checksum(buf[vlogEntryHeaderSize:], crc32cTable)
-	if computedValCRC != storedValCRC {
-		return nil, fmt.Errorf("vlog: value CRC mismatch at offset %d: stored %08x, computed %08x", vp.Offset, storedValCRC, computedValCRC)
-	}
-	return buf[vlogEntryHeaderSize:], nil
-}
-
-// readBlake3 reads just the 56-byte header of a VLOG entry and returns the
+// readBlake3 reads just the header of a VLOG entry and returns the
 // 32-byte blake3 checksum without reading the value bytes. This is used for
 // dedup checks: if the blake3 of the new value matches, we can skip the write.
 func (vl *valueLog) readBlake3(vp VPtr) ([32]byte, error) {
@@ -759,13 +803,11 @@ func vlogHeaderBlake3(hdr []byte, vp VPtr) ([32]byte, error) {
 	var b3 [32]byte
 
 	// Verify hdrCRC before trusting the blake3 bytes.
-	storedHdrCRC := binary.LittleEndian.Uint32(hdr[0:4])
-	computedHdrCRC := crc32.Checksum(hdr[4:56], crc32cTable)
-	if computedHdrCRC != storedHdrCRC {
+	if ok, _, _ := vlogHeaderCRCOK(hdr); !ok {
 		return b3, fmt.Errorf("vlog: readBlake3 hdrCRC mismatch at offset %d", vp.Offset)
 	}
 
-	copy(b3[:], hdr[24:56])
+	copy(b3[:], hdr[vlogHdrB3:vlogEntryHeaderSize])
 	return b3, nil
 }
 
@@ -880,25 +922,34 @@ func (vl *valueLog) readAhead(vp VPtr, ra *vlogReadahead, backward bool) ([]byte
 // buf. A value that is not served from the readahead window is read into
 // ra.buf (reused as scratch), so neither path allocates once ra.buf and
 // dst are large enough. dst must not alias ra.buf.
+//
+// An entry's length is known only from its header; until then a read
+// covers its longest possible extent, the header plus vp.Length.
 func (vl *valueLog) readAheadAppend(dst []byte, vp VPtr, ra *vlogReadahead, backward bool) ([]byte, error) {
 	if err := validateVPtrForRead(vp); err != nil {
 		return dst, err
 	}
 	start := int64(vp.Offset)
-	end := start + vlogEntryHeaderSize + int64(vp.Length)
+	maxEnd := start + vlogEntryHeaderSize + int64(vp.Length)
 	gen := vl.gen.Load()
 	if ra.gen != gen {
 		*ra = vlogReadahead{buf: ra.buf, gen: gen}
 	}
-	if ra.n > 0 && start >= ra.off && end <= ra.off+ra.n {
-		ra.lastStart, ra.lastEnd, ra.have = start, end, true
-		return vlogAppendVerified(dst, ra.buf[start-ra.off:end-ra.off], vp)
+	if ra.n > 0 && start >= ra.off && start+vlogEntryHeaderSize <= ra.off+ra.n {
+		// The header is in the window; is the whole entry? (The stored
+		// size is checked against the header CRC when the entry is read.)
+		e := ra.buf[start-ra.off : ra.n]
+		end := start + vlogEntryHeaderSize + int64(min(binary.LittleEndian.Uint64(e[vlogHdrStored:]), vp.Length))
+		if end <= ra.off+ra.n {
+			return vl.readAheadServe(dst, e[:end-start], vp, ra, start)
+		}
 	}
 
 	seq := false
 	if ra.have {
 		if backward {
-			seq = end <= ra.lastStart && ra.lastStart-end <= vlogReadaheadGap
+			// The entry ends where the previous one starts, if adjacent.
+			seq = start < ra.lastStart && ra.lastStart <= maxEnd+vlogReadaheadGap
 		} else {
 			seq = start >= ra.lastEnd && start-ra.lastEnd <= vlogReadaheadGap
 		}
@@ -908,32 +959,32 @@ func (vl *valueLog) readAheadAppend(dst []byte, vp VPtr, ra *vlogReadahead, back
 	} else {
 		ra.win = 0
 	}
-	ra.lastStart, ra.lastEnd, ra.have = start, end, true
 
 	// Only the already-written region of the file is read in chunks;
 	// entries still in the append buffer take the single-entry path.
 	limit := vl.wbufOff.Load()
-	if ra.win == 0 || end > limit {
+	if ra.win == 0 || maxEnd > limit {
 		// Single-entry read into ra.buf as scratch. The window is not
 		// kept (ra.n = 0): the entry may have come from the append buffer.
-		need := int(end - start)
+		need := int(maxEnd - start)
 		if cap(ra.buf) < need {
 			ra.buf = make([]byte, need)
 		}
 		ra.buf = ra.buf[:need]
 		ra.n = 0
-		if err := vl.readAt(ra.buf, start, "vlog"); err != nil {
+		n, err := vl.readUpTo(ra.buf, start, "vlog")
+		if err != nil {
 			return dst, err
 		}
-		return vlogAppendVerified(dst, ra.buf, vp)
+		return vl.readAheadServe(dst, ra.buf[:n], vp, ra, start)
 	}
 	var cs, ce int64
 	if backward {
-		ce = end
-		cs = max(end-max(ra.win, end-start), 0)
+		ce = maxEnd
+		cs = max(ce-max(ra.win, ce-start), 0)
 	} else {
 		cs = start
-		ce = min(start+max(ra.win, end-start), limit)
+		ce = min(start+max(ra.win, maxEnd-start), limit)
 	}
 	need := int(ce - cs)
 	if cap(ra.buf) < need {
@@ -945,21 +996,17 @@ func (vl *valueLog) readAheadAppend(dst []byte, vp VPtr, ra *vlogReadahead, back
 		return dst, err
 	}
 	ra.off, ra.n = cs, int64(need)
-	return vlogAppendVerified(dst, ra.buf[start-cs:end-cs], vp)
+	return vl.readAheadServe(dst, ra.buf[start-cs:need], vp, ra, start)
 }
 
-// vlogAppendVerified verifies one whole entry against vp and appends its
-// value to dst. It serves scans, so it checks blake3 only if Blake3_OnScan.
-func vlogAppendVerified(dst, entry []byte, vp VPtr) ([]byte, error) {
-	var val []byte
-	var err error
-	if Blake3_OnScan {
-		val, err = vlogVerifyEntry(entry, vp)
-	} else {
-		val, err = vlogVerifyEntryCRC(entry, vp)
-	}
+// readAheadServe verifies the entry at the start of e (which may run past
+// it), appends its value to dst and records where the entry lies. It
+// serves scans, so it checks blake3 only if Blake3_OnScan.
+func (vl *valueLog) readAheadServe(dst, e []byte, vp VPtr, ra *vlogReadahead, start int64) ([]byte, error) {
+	out, entryLen, err := vlogAppendEntryValue(dst, e, vp, Blake3_OnScan)
 	if err != nil {
 		return dst, err
 	}
-	return append(dst, val...), nil
+	ra.lastStart, ra.lastEnd, ra.have = start, start+entryLen, true
+	return out, nil
 }

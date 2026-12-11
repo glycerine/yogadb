@@ -21,28 +21,40 @@ const b3ParallelBytes = 256 << 10
 // is split among the cores: hashing is most of the CPU time of committing
 // a batch of values that go to the VLOG.
 func blake3checksumsInto(out [][32]byte, values [][]byte) {
+	forValueChunks(values, batchWorkers(values), func(_, lo, hi int) {
+		for i := lo; i < hi; i++ {
+			out[i] = blake3checksum32(values[i])
+		}
+	})
+}
+
+// batchWorkers is how many cores to split per-value work on values
+// among: one unless the batch has at least 2*b3ParallelBytes bytes.
+func batchWorkers(values [][]byte) int {
 	total := 0
 	for _, v := range values {
 		total += len(v)
 	}
-	workers := min(runtime.GOMAXPROCS(0), total/b3ParallelBytes*2, len(values))
+	return max(1, min(runtime.GOMAXPROCS(0), total/b3ParallelBytes*2, len(values)))
+}
+
+// forValueChunks calls fn(w, lo, hi) for workers contiguous ranges of
+// values, at once on separate goroutines when workers > 1, and returns
+// when all are done. w is the range's index, 0 <= w < workers.
+func forValueChunks(values [][]byte, workers int, fn func(w, lo, hi int)) {
 	if workers < 2 {
-		for i, v := range values {
-			out[i] = blake3checksum32(v)
-		}
+		fn(0, 0, len(values))
 		return
 	}
 	var wg sync.WaitGroup
 	per := (len(values) + workers - 1) / workers
-	for lo := 0; lo < len(values); lo += per {
+	for w, lo := 0, 0; lo < len(values); w, lo = w+1, lo+per {
 		hi := min(lo+per, len(values))
 		wg.Add(1)
-		go func(lo, hi int) {
+		go func(w, lo, hi int) {
 			defer wg.Done()
-			for i := lo; i < hi; i++ {
-				out[i] = blake3checksum32(values[i])
-			}
-		}(lo, hi)
+			fn(w, lo, hi)
+		}(w, lo, hi)
 	}
 	wg.Wait()
 }

@@ -452,8 +452,19 @@ func (f *snapshotValueFile) ReadAt(p []byte, off int64) (int, error) {
 	if off >= f.base {
 		return f.suffix.ReadAt(p, off-f.base)
 	}
-	if off < 0 || int64(len(p)) > f.base-off {
+	if off < 0 {
 		return 0, errors.New("invalid VLOG base boundary")
+	}
+	if int64(len(p)) > f.base-off {
+		// A read that crosses the base reads the rest from the suffix: a
+		// VLOG reader may read past an entry's end (an upper bound of
+		// its length).
+		n, err := f.File.ReadAt(p[:f.base-off], off)
+		if err != nil {
+			return n, err
+		}
+		m, err := f.suffix.ReadAt(p[n:], 0)
+		return n + m, err
 	}
 	return f.File.ReadAt(p, off)
 }

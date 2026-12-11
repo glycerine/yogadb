@@ -364,7 +364,7 @@ func (b *snapshotBuilder) record(body []byte, values io.Reader, export *walExpor
 				if _, err = export.Write(snapshotFrame(snapshotRecord(portable))); err != nil {
 					return err
 				}
-				if err = validateSnapshotValue(values, export, kv.Vptr.Length, b.buf); err != nil {
+				if _, err = validateSnapshotValue(values, export, kv.Vptr.Length, b.buf); err != nil {
 					return err
 				}
 			} else {
@@ -374,11 +374,12 @@ func (b *snapshotBuilder) record(body []byte, values io.Reader, export *walExpor
 					kv.Vptr.Offset = uint64(vl.tail)
 					w = io.NewOffsetWriter(vl.fd, vl.tail)
 				}
-				if err = validateSnapshotValue(values, w, kv.Vptr.Length, b.buf); err != nil {
+				entryLen, err := validateSnapshotValue(values, w, kv.Vptr.Length, b.buf)
+				if err != nil {
 					return err
 				}
 				if b.stage != nil {
-					b.stage.vlog.tail += int64(kv.Vptr.Length) + vlogEntryHeaderSize
+					b.stage.vlog.tail += entryLen
 				}
 			}
 			if b.stage != nil {

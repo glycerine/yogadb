@@ -67,13 +67,17 @@ func TestYCSBAllowReadsFsyncCountAfter100MBFill(t *testing.T) {
 	if m.MemWALFsyncs != 0 {
 		t.Fatalf("MemWALFsyncs = %d, want 0", m.MemWALFsyncs)
 	}
-	if m.FlexTreePagesFsyncs != 1 {
-		t.Fatalf("FlexTreePagesFsyncs = %d, want 1", m.FlexTreePagesFsyncs)
+	// One fdatasync, plus one fsync if the sync doubled the pages file
+	// (growNodesFile): whether it does depends on how many keys the fill
+	// fit in 100MB, which compression of the values changes.
+	growth := m.FlexTreePagesFsyncs - 1
+	if growth != 0 && growth != 1 {
+		t.Fatalf("FlexTreePagesFsyncs = %d, want 1 (or 2 with a growth)", m.FlexTreePagesFsyncs)
 	}
 	if m.FlexTreeCommitFsyncs != 1 {
 		t.Fatalf("FlexTreeCommitFsyncs = %d, want 1", m.FlexTreeCommitFsyncs)
 	}
-	if m.TotalFsyncs != 5 {
-		t.Fatalf("TotalFsyncs = %d, want 5", m.TotalFsyncs)
+	if m.TotalFsyncs != 5+growth {
+		t.Fatalf("TotalFsyncs = %d, want %d", m.TotalFsyncs, 5+growth)
 	}
 }

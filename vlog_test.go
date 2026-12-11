@@ -829,8 +829,10 @@ func TestValueLogScanSkipsBlake3KeepsCRC(t *testing.T) {
 	at := func(fn func(entry []byte)) func(p []byte, off int64) {
 		return func(p []byte, off int64) {
 			start := int64(vp.Offset) - off
-			end := start + vlogEntryHeaderSize + int64(vp.Length)
-			if start >= 0 && end <= int64(len(p)) {
+			// The entry may be shorter than this (a compressed value),
+			// and a read may stop at the log's end.
+			end := min(start+vlogEntryHeaderSize+int64(vp.Length), int64(len(p)))
+			if start >= 0 && end >= start+vlogEntryHeaderSize+8 {
 				fn(p[start:end])
 			}
 		}
@@ -840,8 +842,8 @@ func TestValueLogScanSkipsBlake3KeepsCRC(t *testing.T) {
 	// blake3 check can notice): point read rejects; scan read rejects only
 	// if Blake3_OnScan.
 	vl.fd = corruptReadAtFileForTest{File: clean, mutate: at(func(e []byte) {
-		e[24] ^= 0xff
-		binary.LittleEndian.PutUint32(e[0:4], crc32.Checksum(e[4:56], crc32cTable))
+		e[vlogHdrB3] ^= 0xff
+		binary.LittleEndian.PutUint32(e[0:4], crc32.Checksum(e[4:vlogEntryHeaderSize], crc32cTable))
 	})}
 	if _, err := vl.read(vp); err == nil || !strings.Contains(err.Error(), "blake3 mismatch") {
 		t.Fatalf("point read with bad blake3: err=%v, want blake3 mismatch", err)
@@ -856,9 +858,10 @@ func TestValueLogScanSkipsBlake3KeepsCRC(t *testing.T) {
 		t.Fatalf("scan read with bad blake3: err=%v, value ok=%v; want the value (blake3 skipped)", err, string(got) == string(want))
 	}
 
-	// 2. A flipped value byte: both paths reject it via the value CRC.
+	// 2. A flipped stored byte (the value is stored compressed, in fewer
+	// than 256 bytes): both paths reject it via the value CRC.
 	vl.fd = corruptReadAtFileForTest{File: clean, mutate: at(func(e []byte) {
-		e[vlogEntryHeaderSize+100] ^= 0x01
+		e[vlogEntryHeaderSize+5] ^= 0x01
 	})}
 	if _, err := vl.read(vp); err == nil || !strings.Contains(err.Error(), "value CRC mismatch") {
 		t.Fatalf("point read with flipped value byte: err=%v, want value CRC mismatch", err)

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/minio/minlz"
 	"hash"
 	"hash/crc32"
 	"io"
@@ -242,33 +243,60 @@ func (r *walImportReader) Read(p []byte) (int, error) {
 	return 0, io.EOF
 }
 
-// validateValue streams even multi-gigabyte values through a fixed-size buffer.
+// validateSnapshotValue copies one VLOG entry (header and stored bytes)
+// from r to w, checking it is a valid entry for a value of length bytes,
+// and returns the entry's length. A raw value, even of many gigabytes,
+// streams through the fixed-size buf; a compressed one (at most a minlz
+// block) is decoded in memory to check its blake3.
 // The HLC in a deduplicated value header can precede the record's HLC.
-func validateSnapshotValue(r io.Reader, w io.Writer, length uint64, buf []byte) error {
+func validateSnapshotValue(r io.Reader, w io.Writer, length uint64, buf []byte) (int64, error) {
 	if length <= vlogInlineThreshold || length > math.MaxInt64-vlogEntryHeaderSize {
-		return errors.New("invalid WAL value length")
+		return 0, errors.New("invalid WAL value length")
 	}
 	var hdr [vlogEntryHeaderSize]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
-		return err
+		return 0, err
 	}
-	if binary.LittleEndian.Uint64(hdr[12:20]) != length || binary.LittleEndian.Uint32(hdr[:4]) != crc32.Checksum(hdr[4:], crc32cTable) {
-		return errors.New("invalid snapshot value header")
+	vp := VPtr{Length: length}
+	h, err := parseVLOGHeader(hdr[:], vp)
+	if err != nil {
+		return 0, errors.New("invalid snapshot value header")
+	}
+	if h.codec != CompressNone && h.stored > uint64(minlz.MaxEncodedLen(minlz.MaxBlockSize)) {
+		return 0, errors.New("invalid snapshot value header")
 	}
 	if _, err := w.Write(hdr[:]); err != nil {
-		return err
+		return 0, err
+	}
+	entryLen := int64(vlogEntryHeaderSize + h.stored)
+	if h.codec != CompressNone {
+		stored := make([]byte, h.stored)
+		if _, err := io.ReadFull(r, stored); err != nil {
+			if err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			return 0, err
+		}
+		entry := append(hdr[:], stored...)
+		if _, _, err := vlogAppendEntryValue(nil, entry, vp, true); err != nil {
+			return 0, errors.New("snapshot value checksum mismatch")
+		}
+		if _, err := w.Write(stored); err != nil {
+			return 0, err
+		}
+		return entryLen, nil
 	}
 	crc := crc32.New(crc32cTable)
 	b3 := blake3.New(32, nil)
 	n, err := io.CopyBuffer(io.MultiWriter(w, crc, b3), io.LimitReader(r, int64(length)), buf)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if n != int64(length) {
-		return io.ErrUnexpectedEOF
+		return 0, io.ErrUnexpectedEOF
 	}
-	if crc.Sum32() != binary.LittleEndian.Uint32(hdr[20:24]) || !bytes.Equal(b3.Sum(nil), hdr[24:]) {
-		return errors.New("snapshot value checksum mismatch")
+	if crc.Sum32() != h.valCRC || !bytes.Equal(b3.Sum(nil), hdr[vlogHdrB3:]) {
+		return 0, errors.New("snapshot value checksum mismatch")
 	}
-	return nil
+	return entryLen, nil
 }
