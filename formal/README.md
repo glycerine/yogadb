@@ -83,17 +83,19 @@ may fail between chunks and retry (except `Safety_noabort`). Liveness runs:
 
 | Config | Threads | Distinct states | Result |
 |---|---|---|---|
-| `StripedLock.cfg` | 3 readers, 2 sweepers, 3 stripes | 17,112 | pass, including refinement of `RWLock` and sweep liveness |
-| `Safety_core.cfg` | 2 writers, 1 getter | 2,789,644 | pass |
-| `Safety_merge.cfg` | 2 writers (one merging), 1 getter | 5,450,992 | pass |
+| `StripedLock.cfg` | 3 readers, 2 sweepers, 3 stripes | 1,476,150 | pass, including refinement of `RWLock`, sweep liveness and reader progress |
+| `Safety_core.cfg` | 2 writers, 1 getter | 2,932,852 | pass |
+| `Safety_merge.cfg` | 2 writers (one merging), 1 getter | 5,943,384 | pass |
 | `Safety_views.cfg` | 2 writers, 2 viewers | 1,594,206 | pass |
-| `Safety_readers.cfg` | 1 writer, 1 getter, 1 viewer, 1 finder | 20,897,446 | pass |
-| `Safety_maint.cfg` | 1 writer, 1 getter, 1 viewer, 1 maintenance | 17,605,806 | pass |
-| `Safety_noabort.cfg` | as `Safety_readers`, adds `NoViewMidFlush` | 14,424,742 | pass |
-| `Safety_all.cfg` | 2 writers (one merging), 1 getter, 2 viewers, 1 finder, 1 maintenance | 378,943,286 | pass (depth 83, 44 minutes) |
+| `Safety_readers.cfg` | 1 writer, 1 getter, 1 viewer, 1 finder | 23,618,558 | pass |
+| `Safety_maint.cfg` | 1 writer, 1 getter, 1 viewer, 1 maintenance | 18,793,340 | pass |
+| `Safety_noabort.cfg` | as `Safety_readers`, adds `NoViewMidFlush` | 16,570,478 | pass |
+| `Safety_all.cfg` | 2 writers (one merging), 1 getter, 2 viewers, 1 finder, 1 maintenance | not yet rerun with R1 | before R1: 378,943,286 states, pass (depth 83, 44 minutes) |
 | `Live_views.cfg` | 1 writer, 2 viewers | 32,112 | pass |
-| `Live_finder.cfg` | 1 writer, 1 viewer, 1 finder | 34,950 | pass |
-| `Live_maint.cfg` | 1 writer, 1 getter, 1 viewer, 1 maintenance | 241,994 | pass |
+| `Live_finder.cfg` | 1 writer, 1 viewer, 1 finder | 38,326 | pass |
+| `Live_maint.cfg` | 1 writer, 1 getter, 1 viewer, 1 maintenance | 270,476 | pass |
+| `Live_gate.cfg` | 1 writer, 1 getter, 1 finder, 1 maintenance; weakly fair at the read gate | 201,806 | pass, including `GateWaiterGetsIn` |
+| `Live_gate_merge.cfg` | 1 merging writer, 1 getter, 1 maintenance; weakly fair at the read gate | 65,706 | pass, including `GateWaiterGetsIn` |
 
 ### Seeded bugs
 
@@ -103,6 +105,8 @@ caught, which is the evidence that the properties above are not vacuous.
 | Config | Rule turned off | TLC reports |
 |---|---|---|
 | `StripedLock_nopending.cfg` | the `pending` flag | `SweepCompletes` violated: readers re-take a stripe forever |
+| `StripedLock_noturn.cfg`, `StripedLock_noturn_live.cfg` | R1: a sweeper does not wait for registered readers | `ReaderPassedOnce` violated; `ReaderGetsIn` violated: one sweep after another passes a reader waiting at the gate |
+| `Bug_readerturn.cfg`, `Bug_readerturn_live.cfg` | R1, in the protocol | `ReaderNotPassed` violated; `GateWaiterGetsIn` violated: maintenance operations pass a Get at the read gate for ever |
 | `Bug_walrotate.cfg` | W2: rotation does not fsync the outgoing MEMWAL | `RecoveryOK` violated: a later write survives a crash and an earlier one does not |
 | `Bug_waldelete.cfg` | W3: the frozen MEMWAL is deleted before the lower sync | `RecoveryOK` violated |
 | `Bug_counter.cfg` | C1: a Put also subtracts a frozen entry it shadows | `CounterStored` violated |
