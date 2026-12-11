@@ -1288,6 +1288,9 @@ type FlexDB struct {
 	// flushPauses counts the turns a background flush has left readers
 	// between its chunks (doFlush).
 	flushPauses atomic.Int64
+	// flushYields counts the times a background flush has let a waiting
+	// View or maintenance operation in between two chunks.
+	flushYields atomic.Int64
 
 	// exclEpoch counts releases of the exclusive lock. sharedWritesOff
 	// is set, at each release, when writes have to take the exclusive
@@ -6167,6 +6170,7 @@ func (db *FlexDB) doFlush() (err error) {
 	L := &db.topMutRW
 	L.lockFlush()
 
+flush:
 	if db.frozen == nil {
 		L.flusherStopWriters()
 		if !db.canRotateXLocked() {
@@ -6201,6 +6205,14 @@ func (db *FlexDB) doFlush() (err error) {
 		}
 		if done {
 			break
+		}
+		if L.flushAwaited.Load() > 0 {
+			// A View or a maintenance operation waits for flushMu: it
+			// goes next, and the flush resumes after it. A maintenance
+			// operation may have finished the frozen memtable itself.
+			db.flushYields.Add(1)
+			L.yieldFlush()
+			goto flush
 		}
 		if !pause {
 			runtime.Gosched()

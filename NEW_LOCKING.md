@@ -39,7 +39,7 @@ iterators take it shared. Four problems follow:
 | Puts during a View | wait; a waiting Put stops new Views joining |
 | Active memtable full while the frozen one is flushing | writers wait |
 | Flush that meets a View | queues behind the open view group and runs next |
-| Flush once started | finishes all its chunks before any View runs |
+| View that meets a flush | runs between two chunks of it, then the flush resumes |
 | `sync.RWMutex` | not used anywhere on these paths |
 
 ## 3. State
@@ -66,7 +66,7 @@ one exception, the view group's exit (rule L5).
 |---|---|---|---|
 | 0 | `viewTurn` | `sync.Mutex` | the turnstile. A View passes through it. Anyone else on a slow path holds it until they have the lock they are waiting for, which keeps new Views out. |
 | 1 | `viewMu` | `sync.Mutex` | `viewCount`, the number of open Views. |
-| 2 | `flushMu` | `sync.Mutex` | the right to change the frozen and lower layers. Held for a whole flush, by an open view group, and by maintenance. |
+| 2 | `flushMu` | `sync.Mutex` | the right to change the frozen and lower layers. Held by the flusher (let go between chunks to a View or maintenance operation that waits for it), by an open view group, and by maintenance. |
 | 3 | `writeMu` | `sync.Mutex` | the right to stop all writers. Held by an open view group, by rotation, by ordered Find, `Len` and Batch, and by maintenance. A Put does not take it. |
 | 4 | `wsweepGate` | `sync.Mutex` | held for the duration of a write-stripe sweep. |
 | 5 | `wstripes[W]` | padded `sync.Mutex` array | **write stripes.** A writer locks any one for the length of its Put. A sweep locks all of them, in index order, and so waits for every in-flight Put. |
@@ -92,12 +92,15 @@ Three flags, all atomic:
   operation takes `flushMu`, while it is set; one that finds it set just
   after taking `flushMu` releases and retries.
 
-Two counters, both atomic, neither on a fast path:
+Three counters, all atomic, none on a fast path:
 
 - `gateWaiters`: the readers that found `sweepPending` set and do not yet
   hold a stripe (rule R1).
 - `flushAwaited`: the Views and maintenance operations blocked on
   `flushMu`. The flusher reads it between chunks (section 6).
+- `flushAdmits`: how many Views and maintenance operations have been
+  admitted to `flushMu`. A flusher that has let `flushMu` go waits for it
+  to change.
 
 ### Lock rules
 
@@ -251,13 +254,23 @@ took them. Go's `sync.Mutex` permits that.
    prepare it, then sweep the read stripes (after R1's wait, as for every
    sweep of them), install it into the lower layer, apply its counter
    corrections, release the stripes. Between two chunks the flusher holds
-   `flushMu` and nothing else. If the chunk held readers up (a stripe was
-   held when the sweep began, or `gateWaiters` is not zero when it ends)
-   and `flushAwaited` is zero, the flusher waits as long as the chunk took
-   before the next one: R1 alone gives each waiting reader one read for
-   each chunk, and this gives them half the time. With no readers, or with
-   a View or a maintenance operation waiting for the flush to be over, it
-   goes straight on.
+   `flushMu` and nothing else, and then:
+   - **Yield.** If `flushAwaited` is not zero, a View or a maintenance
+     operation is waiting for `flushMu`. The flusher unlocks `flushMu`,
+     waits, holding nothing, until `flushAdmits` changes (one of them has
+     it and has passed its `flushWaiting` check, which it does pass,
+     since the flag is clear), and then goes back to step 1. The View
+     reads the partly installed frozen memtable, which reads the same as
+     the whole one (`view_install` in `Layers.lean`); a maintenance
+     operation installs the rest itself, and step 2 then finds no frozen
+     memtable. After step 1 the flusher installs at least one chunk
+     before it can yield again, so a stream of Views cannot stop a flush.
+   - **Readers' turn.** Otherwise, if the chunk held readers up (a stripe
+     was held when the sweep began, or `gateWaiters` is not zero when it
+     ends), the flusher waits as long as the chunk took before the next
+     one: R1 alone gives each waiting reader one read for each chunk, and
+     this gives them half the time.
+   - Otherwise it goes straight on.
 5. Sweep the read stripes; flush dirty pages and sync the lower layer;
    clear the frozen pointer; release the stripes.
 6. Empty, fsync and delete the frozen generation's MEMWAL, so that a lost
@@ -337,8 +350,9 @@ are stopped, so everyone who reads them sees all of them.
   phases, and neither starves the other.
 - A Get on a sub-table waits while a Put or Merge on the same sub-table
   holds its `shardMu`. For a Merge that includes a lower-layer read.
-- A View waits for at most one whole flush, and holds only `viewMu` while
-  it waits for `flushMu`, so Puts continue.
+- A View waits for at most one chunk of a flush (or for a rotation, or
+  for the final sync of the lower layer), and holds only `viewMu` while it
+  waits for `flushMu`, so Puts continue.
 - The flusher waits only for the view group or maintenance operation that
   was already admitted when it set `flushWaiting`.
 - Writers share the MEMWAL buffer's length (one compare-and-swap each),
@@ -456,8 +470,11 @@ of one sub-table do not share. E is bounded by the alternation of section
 
 ### Where the code is more conservative than the design
 
-- Batch commit and WriteTx take the maintenance lock, so they wait for a
-  whole flush. Section 5 once listed Batch commit with ordered Find.
+- Batch commit and WriteTx take the maintenance lock, so they hold
+  everyone out, and wait for a chunk of a background flush. Section 5 once
+  listed Batch commit with ordered Find. Maintenance operations that work
+  on FlexSpace directly (`lockMaint`) install the rest of the frozen
+  memtable themselves, with everyone held out.
 - With auto-vacuum configured, and during a snapshot or a restore, Put,
   Delete and Merge take the maintenance lock too. The auto-vacuum trigger
   is evaluated, and the lock handed to the vacuum, by an exclusive holder.

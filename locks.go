@@ -68,9 +68,13 @@ type dbLocks struct {
 	gateWaiters atomic.Int32
 
 	// flushAwaited counts Views and maintenance operations waiting for
-	// flushMu, which is to say for a flush to finish. The flusher reads
-	// it between chunks (flusherMayPause).
+	// flushMu. The flusher reads it between chunks, and lets flushMu go
+	// to them (yieldFlush).
 	flushAwaited atomic.Int32
+
+	// flushAdmits counts the Views and maintenance operations admitted to
+	// flushMu. The flusher, having let flushMu go, waits for it to change.
+	flushAdmits atomic.Uint64
 
 	// onWritersStopped, if set, runs each time the writers have been
 	// stopped (at the end of sweepW), before anyone relies on it.
@@ -294,6 +298,7 @@ func (l *dbLocks) lockView() {
 			l.viewMu.Unlock()
 			continue
 		}
+		l.flushAdmits.Add(1)
 		l.writeMu.Lock()
 		l.sweepW()
 		l.viewCount = 1
@@ -356,6 +361,7 @@ func (l *dbLocks) Lock() {
 		l.flushAwaited.Add(-1)
 		l.viewTurn.Unlock()
 		if !l.flushWaiting.Load() {
+			l.flushAdmits.Add(1)
 			break
 		}
 		l.flushMu.Unlock()
@@ -388,6 +394,26 @@ func (l *dbLocks) lockFlush() {
 
 func (l *dbLocks) unlockFlush() {
 	l.flushMu.Unlock()
+}
+
+// yieldFlush lets flushMu go, between two chunks of a flush, to the View
+// or maintenance operation waiting for it. Holding nothing, it waits until
+// one has been admitted, and then takes flushMu back ahead of any that has
+// not (FYield in formal/tla/NewLocking.tla). The caller has seen
+// flushAwaited above zero while holding flushMu. Each waiter it counted
+// is admitted when it gets flushMu: flushWaiting, the only thing that
+// turns one away, is clear until we set it again here.
+func (l *dbLocks) yieldFlush() {
+	admits := l.flushAdmits.Load()
+	l.flushMu.Unlock()
+	for spins := 0; l.flushAdmits.Load() == admits; spins++ {
+		if spins < 20 {
+			runtime.Gosched()
+		} else {
+			time.Sleep(20 * time.Microsecond)
+		}
+	}
+	l.lockFlush()
 }
 
 // The holder of flushMu takes the rest of what Lock takes with

@@ -1,7 +1,8 @@
 #!/bin/bash
 # Runs every config except the large one (Safety_all) and prints one line
 # each. Configs named Bug_*, *_nopending and *_noturn* are expected to
-# report a violation. The liveness configs take a few minutes each.
+# report a violation, and so is Reach_viewmidflush: it shows that a View
+# does run part-way through a flush. The liveness configs take a few minutes each.
 cd "$(dirname "$0")"
 run() { # module config [extra TLC args]
   m=$1; c=$2; shift; shift
@@ -17,7 +18,8 @@ run StripedLock StripedLock_noturn
 run StripedLock StripedLock_noturn_live
 for c in Safety_core Safety_merge Safety_views Safety_readers Safety_maint Safety_noabort \
          Bug_walrotate Bug_waldelete Bug_counter Bug_walorder Bug_rotwriters Bug_merge \
-         Bug_viewflush Bug_priority Bug_midflush Bug_readerturn; do
+         Bug_viewflush Bug_priority Bug_midflush Bug_readerturn Bug_viewwaits \
+         Reach_viewmidflush; do
   run MCNewLocking $c
 done
 for c in Live_views Live_finder Live_maint Live_gate Live_gate_merge \

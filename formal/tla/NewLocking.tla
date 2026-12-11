@@ -37,6 +37,7 @@ CONSTANTS Writers, Mergers, Getters, Viewers, Finders, Maints, Flusher, Group,
           MergeHoldsShard,         \* a Merge keeps its shard lock from read to insert
           UseTurnstile,            \* T1: the viewTurn mutex
           SweepWaitsForReaders,    \* R1: no read-stripe sweep while a reader waits at the gate
+          ViewsBetweenChunks,      \* the flusher lets a waiting View in between chunks
           AllowAbort               \* a flush may fail between chunks and retry
 
 VARIABLES
@@ -75,7 +76,9 @@ VARIABLES
   crashed, recovered,
   overtook,      \* somebody was admitted to flushMu while the flusher waited (ghost)
   gateWait,      \* threads registered at the read gate: a sweep held them up
-  rpassed        \* a read-stripe sweep was announced while one waited there (ghost)
+  rpassed,       \* a read-stripe sweep was announced while one waited there (ghost)
+  yieldDone,     \* since the flusher last let flushMu go, somebody waiting took it
+  vwait          \* [viewer -> chunks installed while it waited for flushMu] (ghost)
 
 GateVars  == <<viewTurn, viewMu, viewCount>>
 BigVars   == <<flushMu, writeMu>>
@@ -86,7 +89,7 @@ DataVars  == <<active, activeN, frozen, frozenPresent, frozenLeft, lower, C>>
 DurVars   == <<walA, walASynced, walF, walFSynced, lowerDur, pendingInst>>
 GhostVars == <<hist, acked, gseen, snap, recovered, overtook>>
 LocalVars == <<started, tkey, tent, tread>>
-TurnVars  == <<gateWait, rpassed>>
+TurnVars  == <<gateWait, rpassed, yieldDone, vwait>>
 
 vars == <<pc, crashed, GateVars, BigVars, WSVars, RSVars, MiscVars, DataVars,
           DurVars, GhostVars, LocalVars, TurnVars>>
@@ -143,6 +146,7 @@ Init ==
   /\ crashed = FALSE /\ recovered = Empty
   /\ overtook = FALSE
   /\ gateWait = {} /\ rpassed = FALSE
+  /\ yieldDone = FALSE /\ vwait = [v \in Viewers |-> 0]
 
 Goto(t, s) == pc' = [pc EXCEPT ![t] = s]
 
@@ -152,6 +156,11 @@ CanShare == stripeX = None /\ ~sweepPending
 CanShareW == wstripeX = None /\ ~wsweepPending
 
 FlusherWaits == pc[Flusher] = "f_lock"
+
+\* Waiting for flushMu: the opener of a view group, and maintenance.
+Awaiting == {t \in Viewers \cup Maints : pc[t] \in {"v_open_f", "m_f"}}
+MustYield == ViewsBetweenChunks /\ Awaiting # {}
+Min2(n) == IF n > 2 THEN 2 ELSE n
 
 \* A thread about to take a read stripe finds a sweep announced, and
 \* registers at the gate. (StripedLock.tla has the two steps this is.)
@@ -226,7 +235,7 @@ WRoom(w) ==
 \* A Merge reads the lower layer, so it also takes a read stripe.
 WRGate(w) ==
   /\ pc[w] = "w_rstripe" /\ AtGate(w)
-  /\ UNCHANGED <<pc, crashed, rpassed, GateVars, BigVars, WSVars, RSVars,
+  /\ UNCHANGED <<pc, crashed, yieldDone, vwait, rpassed, GateVars, BigVars, WSVars, RSVars,
                  MiscVars, DataVars, DurVars, GhostVars, LocalVars>>
 
 WRStripe(w) ==
@@ -234,7 +243,7 @@ WRStripe(w) ==
   /\ stripeR' = stripeR \cup {w}
   /\ gateWait' = gateWait \ {w}
   /\ Goto(w, "w_shard")
-  /\ UNCHANGED <<crashed, rpassed, GateVars, BigVars, WSVars, stripeX, sweepPending,
+  /\ UNCHANGED <<crashed, yieldDone, vwait, rpassed, GateVars, BigVars, WSVars, stripeX, sweepPending,
                  MiscVars, DataVars, DurVars, GhostVars, LocalVars>>
 
 WShard(w) ==
@@ -316,7 +325,7 @@ WriterNext(w) == WRGate(w) \/ WStart(w) \/ WTurn(w) \/ WGate(w) \/ WCheck(w) \/ 
 GGate(g) ==
   /\ pc[g] = "idle" /\ AtGate(g)
   /\ Goto(g, "g_gate")
-  /\ UNCHANGED <<crashed, rpassed, GateVars, BigVars, WSVars, RSVars, MiscVars,
+  /\ UNCHANGED <<crashed, yieldDone, vwait, rpassed, GateVars, BigVars, WSVars, RSVars, MiscVars,
                  DataVars, DurVars, GhostVars, LocalVars>>
 
 GStart(g) ==
@@ -327,7 +336,7 @@ GStart(g) ==
        /\ tkey' = [tkey EXCEPT ![g] = k]
        /\ gseen' = [gseen EXCEPT ![g] = {View(k)}]
   /\ Goto(g, "g_shard")
-  /\ UNCHANGED <<crashed, rpassed, GateVars, BigVars, WSVars, stripeX, sweepPending,
+  /\ UNCHANGED <<crashed, yieldDone, vwait, rpassed, GateVars, BigVars, WSVars, stripeX, sweepPending,
                  MiscVars, DataVars, DurVars, hist, acked, snap, recovered,
                  overtook, started, tent, tread>>
 
@@ -404,8 +413,10 @@ VIn(v) ==
               /\ Goto(v, "v_read")
          ELSE /\ Goto(v, IF ViewTakesFlushMu THEN "v_open_f" ELSE "v_open_w")
               /\ UNCHANGED <<viewMu, viewCount, snap, overtook>>
-  /\ UNCHANGED <<crashed, TurnVars, viewTurn, BigVars, WSVars, RSVars, MiscVars,
-                 DataVars, DurVars, hist, acked, gseen, recovered, LocalVars>>
+  /\ vwait' = [vwait EXCEPT ![v] = 0]
+  /\ UNCHANGED <<crashed, gateWait, rpassed, yieldDone, viewTurn, BigVars, WSVars,
+                 RSVars, MiscVars, DataVars, DurVars, hist, acked, gseen,
+                 recovered, LocalVars>>
 
 VOpenF(v) ==
   /\ pc[v] = "v_open_f" /\ flushMu = None
@@ -421,9 +432,10 @@ VOpenChk(v) ==
             /\ UNCHANGED overtook
        ELSE /\ UNCHANGED <<flushMu, viewMu>> /\ Goto(v, "v_open_w")
             /\ overtook' = (overtook \/ FlusherWaits)
-  /\ UNCHANGED <<crashed, TurnVars, viewTurn, viewCount, writeMu, WSVars, RSVars,
-                 MiscVars, DataVars, DurVars, hist, acked, gseen, snap,
-                 recovered, LocalVars>>
+  /\ yieldDone' = (yieldDone \/ ~(UseFlushPriority /\ flushWaiting))
+  /\ UNCHANGED <<crashed, gateWait, rpassed, vwait, viewTurn, viewCount, writeMu,
+                 WSVars, RSVars, MiscVars, DataVars, DurVars, hist, acked,
+                 gseen, snap, recovered, LocalVars>>
 
 VOpenW(v) ==
   /\ pc[v] = "v_open_w" /\ writeMu = None
@@ -498,7 +510,7 @@ FiWSweep(f) ==
 
 FiGate(f) ==
   /\ pc[f] = "fi_stripe" /\ AtGate(f)
-  /\ UNCHANGED <<pc, crashed, rpassed, GateVars, BigVars, WSVars, RSVars,
+  /\ UNCHANGED <<pc, crashed, yieldDone, vwait, rpassed, GateVars, BigVars, WSVars, RSVars,
                  MiscVars, DataVars, DurVars, GhostVars, LocalVars>>
 
 FiStripe(f) ==
@@ -507,7 +519,7 @@ FiStripe(f) ==
   /\ gateWait' = gateWait \ {f}
   /\ snap' = [snap EXCEPT ![f] = Phys]
   /\ Goto(f, "fi_read")
-  /\ UNCHANGED <<crashed, rpassed, GateVars, BigVars, WSVars, stripeX, sweepPending,
+  /\ UNCHANGED <<crashed, yieldDone, vwait, rpassed, GateVars, BigVars, WSVars, stripeX, sweepPending,
                  MiscVars, DataVars, DurVars, hist, acked, gseen, recovered,
                  overtook, LocalVars>>
 
@@ -532,7 +544,7 @@ SweepAnnounce(t, here, next) ==
   /\ sweepPending' = TRUE
   /\ rpassed' = (rpassed \/ gateWait # {})
   /\ Goto(t, next)
-  /\ UNCHANGED <<crashed, gateWait, GateVars, BigVars, WSVars, stripeR, stripeX,
+  /\ UNCHANGED <<crashed, yieldDone, vwait, gateWait, GateVars, BigVars, WSVars, stripeR, stripeX,
                  MiscVars, DataVars, DurVars, GhostVars, LocalVars>>
 
 SweepTake(t, here, next) ==
@@ -637,17 +649,36 @@ FChunk ==
         /\ flushMu' = None
         /\ Goto(Flusher, "idle")
         /\ UNCHANGED <<sweepPending, rpassed>>
-  /\ UNCHANGED <<crashed, gateWait, GateVars, writeMu, WSVars, stripeR, stripeX,
+  /\ UNCHANGED <<crashed, yieldDone, vwait, gateWait, GateVars, writeMu, WSVars, stripeR, stripeX,
                  MiscVars, DataVars, DurVars, GhostVars, LocalVars>>
 
+\* Install one chunk and release the sweep. With ViewsBetweenChunks, if a
+\* View or a maintenance operation is waiting for flushMu and there is more
+\* to install, let flushMu go as well (doFlush's yield).
 FInstall ==
   /\ pc[Flusher] = "f_chunk_in"
   /\ \E k \in frozenLeft : InstallFrozen(k)
   /\ stripeX' = None /\ sweepPending' = FALSE
-  /\ Goto(Flusher, "f_chunk")
-  /\ UNCHANGED <<crashed, TurnVars, GateVars, BigVars, WSVars, stripeR, MiscVars,
-                 active, activeN, frozen, frozenPresent, walA, walASynced,
-                 walF, walFSynced, lowerDur, GhostVars, LocalVars>>
+  /\ vwait' = [v \in Viewers |-> IF pc[v] = "v_open_f" THEN Min2(vwait[v] + 1)
+                                                      ELSE vwait[v]]
+  /\ IF MustYield /\ frozenLeft' # {}
+       THEN /\ flushMu' = None /\ yieldDone' = FALSE
+            /\ Goto(Flusher, "f_yield")
+       ELSE /\ UNCHANGED <<flushMu, yieldDone>>
+            /\ Goto(Flusher, "f_chunk")
+  /\ UNCHANGED <<crashed, gateWait, rpassed, GateVars, writeMu, WSVars, stripeR,
+                 MiscVars, active, activeN, frozen, frozenPresent, walA,
+                 walASynced, walF, walFSynced, lowerDur, GhostVars, LocalVars>>
+
+\* Holding nothing, wait until one that was waiting has taken flushMu and
+\* passed its check; then want flushMu back, with priority, as at the
+\* start of a flush.
+FYield ==
+  /\ pc[Flusher] = "f_yield" /\ yieldDone
+  /\ flushWaiting' = TRUE
+  /\ Goto(Flusher, "f_lock")
+  /\ UNCHANGED <<crashed, TurnVars, GateVars, BigVars, WSVars, RSVars, shardMu,
+                 DataVars, DurVars, GhostVars, LocalVars>>
 
 \* Sync the lower layer. The bug variant deletes the frozen MEMWAL first.
 FSync ==
@@ -692,7 +723,7 @@ FlusherRest ==
   \/ SweepTake(Flusher, "f_rot_take", "f_rot_in")
   \/ FRotate \/ FChunk
   \/ SweepTake(Flusher, "f_chunk_take", "f_chunk_in")
-  \/ FInstall \/ FSync
+  \/ FInstall \/ FYield \/ FSync
   \/ SweepAnnounce(Flusher, "f_drop_ann", "f_drop_take")
   \/ SweepTake(Flusher, "f_drop_take", "f_drop_in")
   \/ FDrop \/ FDel
@@ -726,7 +757,8 @@ MChk(m) ==
        THEN flushMu' = None /\ Goto(m, "idle") /\ UNCHANGED overtook
        ELSE /\ flushMu' = flushMu /\ Goto(m, "m_write")
             /\ overtook' = (overtook \/ FlusherWaits)
-  /\ UNCHANGED <<crashed, TurnVars, GateVars, writeMu, WSVars, RSVars, MiscVars,
+  /\ yieldDone' = (yieldDone \/ ~(UseFlushPriority /\ flushWaiting))
+  /\ UNCHANGED <<crashed, gateWait, rpassed, vwait, GateVars, writeMu, WSVars, RSVars, MiscVars,
                  DataVars, DurVars, hist, acked, gseen, snap, recovered,
                  LocalVars>>
 
@@ -924,7 +956,10 @@ ViewSeesWholeFlush ==
   ViewersIn # {} =>
      \/ frozenLeft = {}
      \/ frozenLeft = {k \in Keys : Present(frozen[k])}
-NoViewMidFlush == ~AllowAbort => ViewSeesWholeFlush
+NoViewMidFlush == ~AllowAbort /\ ~ViewsBetweenChunks => ViewSeesWholeFlush
+
+\* A View waits for at most one chunk of a flush, not for all of it.
+ViewWaitsOneChunk == \A v \in Viewers : vwait[v] <= 1
 
 \* A Get returns a value its key held at some moment during the Get.
 GetLinearizable == \A g \in Getters : pc[g] = "g_done" => tent[g] \in gseen[g]
@@ -982,9 +1017,13 @@ GateWaitOK == \A t \in gateWait : pc[t] \in {"g_gate", "w_rstripe", "fi_stripe"}
 \* announced: whatever it does there, for however long, it is in nobody's
 \* way but that of a View or a maintenance operation.
 BetweenChunks ==
-  pc[Flusher] = "f_chunk" =>
-     /\ flushMu = Flusher /\ stripeX = None /\ ~sweepPending
-     /\ writeMu # Flusher /\ wstripeX # Flusher
+  /\ pc[Flusher] = "f_chunk" =>
+        /\ flushMu = Flusher /\ stripeX = None /\ ~sweepPending
+        /\ writeMu # Flusher /\ wstripeX # Flusher
+  \* Yielding to a View, the flusher holds nothing (L3).
+  /\ pc[Flusher] = "f_yield" =>
+        /\ flushMu # Flusher /\ stripeX # Flusher /\ ~flushWaiting
+        /\ writeMu # Flusher /\ wstripeX # Flusher
 
 -----------------------------------------------------------------------------
 (* Liveness (checked with LiveSpec).                                       *)
