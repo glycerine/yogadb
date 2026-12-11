@@ -685,6 +685,29 @@ func (vl *valueLog) read(vp VPtr) ([]byte, error) {
 	return vlogVerifyEntry(buf, vp)
 }
 
+// readAppend is read without the per-call allocation: the entry is read
+// into scratch (grown if needed, and returned for reuse), verified, and its
+// value appended to dst. Pass dst == nil for a fresh value slice, or
+// buf[:0] to reuse buf's capacity. scratch must not alias dst.
+func (vl *valueLog) readAppend(dst []byte, vp VPtr, scratch []byte) (val, newScratch []byte, err error) {
+	if err := validateVPtrForRead(vp); err != nil {
+		return dst, scratch, err
+	}
+	entrySize := vlogEntryHeaderSize + int(vp.Length)
+	if cap(scratch) < entrySize {
+		scratch = make([]byte, entrySize)
+	}
+	buf := scratch[:entrySize]
+	if err := vl.readAt(buf, int64(vp.Offset), "vlog"); err != nil {
+		return dst, scratch, err
+	}
+	v, err := vlogVerifyEntry(buf, vp)
+	if err != nil {
+		return dst, scratch, err
+	}
+	return append(dst, v...), scratch, nil
+}
+
 // vlogVerifyEntry checks one whole entry (header + value bytes) against vp
 // and its checksums (header CRC, value CRC, blake3) and returns the value,
 // a subslice of buf.

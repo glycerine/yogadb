@@ -1,7 +1,7 @@
 package yogadb
 
 import (
-	//"fmt"
+	"fmt"
 	"sort"
 	"sync/atomic"
 )
@@ -167,6 +167,10 @@ type Iter struct {
 
 	// Sequential VLOG readahead for value scans (see vlogReadahead).
 	ra vlogReadahead
+
+	// vScratch is reused by FetchVAppend to read one whole VLOG entry
+	// (header + value) for verification without a per-value allocation.
+	vScratch []byte
 }
 
 // PathCounts returns diagnostic counters showing which Next() code paths were taken.
@@ -1638,6 +1642,42 @@ func (it *Iter) FetchV() (val []byte, vtyp uint64, hlc HLC, err error) {
 		return it.Vin(), it.pKV.Vtyp(), it.pKV.Hlc, nil
 	}
 	return it.db.resolveVPtr(*it.pKV, it.x)
+}
+
+// FetchVAppend is FetchV that appends the current value to dst and
+// returns the extended slice, so the caller controls allocation: pass
+// nil for a fresh slice, or buf[:0] to reuse buf's capacity (append
+// grows it when it is too small; keep the returned slice for next
+// time). Inline and VLOG values are both appended. When there is no
+// value to return (invalid iterator, skipValues, tombstone), dst is
+// returned unchanged.
+func (it *Iter) FetchVAppend(dst []byte) (val []byte, vtyp uint64, hlc HLC, err error) {
+	if !it.valid || it.pKV == nil || it.skipValues {
+		return dst, 0, 0, nil
+	}
+	kv := it.pKV
+	if kv.isTombstone() {
+		return dst, 0, 0, ErrTomb
+	}
+	if !kv.HasVPtr() {
+		return append(dst, kv.Value...), kv.Vtyp(), kv.Hlc, nil
+	}
+	if it.db.vlog == nil {
+		return dst, 0, 0, fmt.Errorf("flexdb: VPtr but VLOG is nil")
+	}
+	val, it.vScratch, err = it.db.vlog.readAppend(dst, kv.Vptr, it.vScratch)
+	return val, kv.Vtyp(), kv.Hlc, err
+}
+
+// GetAnySizeAppend is GetAnySize that appends the value to dst, with
+// the same allocation control as FetchVAppend.
+func (it *Iter) GetAnySizeAppend(dst []byte) (key string, val []byte, vtyp uint64, hlc HLC, found bool, err error) {
+	if !it.valid || it.pKV == nil {
+		return "", dst, 0, 0, false, nil
+	}
+	key = it.pKV.Key
+	val, vtyp, hlc, err = it.FetchVAppend(dst)
+	return key, val, vtyp, hlc, true, err
 }
 
 // ====================== Callback-based iteration ======================

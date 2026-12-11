@@ -1684,3 +1684,81 @@ func TestIterKV_AfterSync(t *testing.T) {
 		return nil
 	})
 }
+
+// TestFlexDB_IterFetchVAppend checks FetchVAppend/GetAnySizeAppend against
+// FetchV for large (VLOG), inline and empty values, both before and after
+// the memtable is flushed, and that a reused dst is written in place with
+// no per-value allocation.
+func TestFlexDB_IterFetchVAppend(t *testing.T) {
+	db, _ := openTestDB(t, nil)
+
+	big1 := makeTestValue(vlogInlineThreshold + 1)
+	big2 := makeTestValue(300)
+	mustPutVtyp(t, db, "a_big1", big1, 7)
+	mustPut(t, db, "b_big2", big2)
+	mustPutVtyp(t, db, "c_small", "tiny", 9)
+	mustPut(t, db, "d_empty", "")
+
+	check := func(phase string) {
+		db.View(func(roDB *ReadOnlyTx) error {
+			it := roDB.NewIter()
+			defer it.Close()
+			var buf []byte
+			n := 0
+			for it.SeekFirst(); it.Valid(); it.Next() {
+				n++
+				want, wvtyp, whlc, err := it.FetchV()
+				if err != nil {
+					t.Fatalf("%s %s: FetchV: %v", phase, it.Key(), err)
+				}
+				// nil dst: fresh slice with the value.
+				got, vtyp, hlc, err := it.FetchVAppend(nil)
+				if err != nil || string(got) != string(want) || vtyp != wvtyp || hlc != whlc {
+					t.Fatalf("%s %s: FetchVAppend(nil) = (%d bytes, %d, %v, %v), want (%d bytes, %d, %v)",
+						phase, it.Key(), len(got), vtyp, hlc, err, len(want), wvtyp, whlc)
+				}
+				// Appends after existing dst contents.
+				got, _, _, _ = it.FetchVAppend([]byte("pre:"))
+				if string(got) != "pre:"+string(want) {
+					t.Fatalf("%s %s: FetchVAppend(pre) = %q", phase, it.Key(), got)
+				}
+				// Reused buffer with enough capacity is written in place.
+				if cap(buf) < len(want) {
+					buf = make([]byte, 0, 512)
+				}
+				got, _, _, _ = it.FetchVAppend(buf[:0])
+				if string(got) != string(want) {
+					t.Fatalf("%s %s: FetchVAppend(buf) = %q", phase, it.Key(), got)
+				}
+				if len(want) > 0 && &got[0] != &buf[:1][0] {
+					t.Fatalf("%s %s: FetchVAppend did not reuse dst", phase, it.Key())
+				}
+				k, got2, _, _, found, err := it.GetAnySizeAppend(buf[:0])
+				if err != nil || !found || k != it.Key() || string(got2) != string(want) {
+					t.Fatalf("%s %s: GetAnySizeAppend = (%q, %d bytes, %v, %v)", phase, it.Key(), k, len(got2), found, err)
+				}
+			}
+			if n != 4 {
+				t.Fatalf("%s: iterated %d keys, want 4", phase, n)
+			}
+
+			// Once the scratch and dst are sized, a VLOG fetch allocates nothing.
+			it.Seek("b_big2")
+			if !it.Valid() || !it.Large() {
+				t.Fatalf("%s: expected large value at b_big2", phase)
+			}
+			buf, _, _, _ = it.FetchVAppend(buf[:0])
+			allocs := testing.AllocsPerRun(100, func() {
+				buf, _, _, _ = it.FetchVAppend(buf[:0])
+			})
+			if allocs != 0 {
+				t.Fatalf("%s: FetchVAppend with reused dst: %v allocs/op, want 0", phase, allocs)
+			}
+			return nil
+		})
+	}
+
+	check("memtable")
+	panicOn(db.Sync())
+	check("flushed")
+}
