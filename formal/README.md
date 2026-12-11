@@ -67,9 +67,10 @@ shard. The locks of an open view group are held by one model value,
 | `CounterStored`, `CounterExact` | the stored counter is the sum of layer entries; stored minus pending is the true live count (C1 to C4) |
 | `RecoveryOK` | after a crash at any step, recovery yields a prefix of the write history that includes every write reported durable |
 | `NoOvertake` | nobody is admitted to `flushMu` while the flusher waits for it |
-| `NoViewMidFlush` | with no flush failures, a View never finds a partly installed frozen memtable |
+| `NoViewMidFlush` | with no flush failures and `ViewsBetweenChunks` off, a View never finds a partly installed frozen memtable |
+| `ViewWaitsOneChunk` | a View waiting to open its group waits for at most one chunk of a flush to be installed |
 | `ReaderNotPassed`, `GateWaitOK` | no read-stripe sweep is announced while a thread is registered at the read gate (R1); only a thread about to take a read stripe is registered |
-| `BetweenChunks` | between two chunks the flusher holds `flushMu` and nothing else, and no sweep is announced. This is what makes its wait there safe: see below. |
+| `BetweenChunks` | between two chunks the flusher holds `flushMu` and nothing else, and no sweep is announced; yielding to a View it holds nothing. This is what makes its waits there safe: see below. |
 | `FlusherGetsIn` (liveness) | the flusher gets `flushMu`, with only weak fairness on its own lock step |
 | `FlushCompletes` (liveness) | a frozen memtable is eventually flushed and dropped |
 | `AllFinish` (liveness) | every operation that starts, finishes |
@@ -86,16 +87,16 @@ may fail between chunks and retry (except `Safety_noabort`). Liveness runs:
 | `StripedLock.cfg` | 3 readers, 2 sweepers, 3 stripes | 1,476,150 | pass, including refinement of `RWLock`, sweep liveness and reader progress |
 | `Safety_core.cfg` | 2 writers, 1 getter | 2,932,852 | pass |
 | `Safety_merge.cfg` | 2 writers (one merging), 1 getter | 5,943,384 | pass |
-| `Safety_views.cfg` | 2 writers, 2 viewers | 1,594,206 | pass |
-| `Safety_readers.cfg` | 1 writer, 1 getter, 1 viewer, 1 finder | 23,618,558 | pass |
-| `Safety_maint.cfg` | 1 writer, 1 getter, 1 viewer, 1 maintenance | 18,793,340 | pass |
-| `Safety_noabort.cfg` | as `Safety_readers`, adds `NoViewMidFlush` | 16,570,478 | pass |
-| `Safety_all.cfg` | 2 writers (one merging), 1 getter, 2 viewers, 1 finder, 1 maintenance | 425,717,004 | pass (depth 83, 41 minutes) |
-| `Live_views.cfg` | 1 writer, 2 viewers | 32,112 | pass |
-| `Live_finder.cfg` | 1 writer, 1 viewer, 1 finder | 38,326 | pass |
-| `Live_maint.cfg` | 1 writer, 1 getter, 1 viewer, 1 maintenance | 270,476 | pass |
-| `Live_gate.cfg` | 1 writer, 1 getter, 1 finder, 1 maintenance; weakly fair at the read gate | 201,806 | pass, including `GateWaiterGetsIn` |
-| `Live_gate_merge.cfg` | 1 merging writer, 1 getter, 1 maintenance; weakly fair at the read gate | 65,706 | pass, including `GateWaiterGetsIn` |
+| `Safety_views.cfg` | 2 writers, 2 viewers | 4,383,578 | pass |
+| `Safety_readers.cfg` | 1 writer, 1 getter, 1 viewer, 1 finder | 60,090,844 | pass |
+| `Safety_maint.cfg` | 1 writer, 1 getter, 1 viewer, 1 maintenance | 43,159,236 | pass |
+| `Safety_noabort.cfg` | as `Safety_readers`, with no flush failures | 48,281,804 | pass |
+| `Safety_all.cfg` | 2 writers (one merging), 1 getter, 2 viewers, 1 finder, 1 maintenance | running | before `ViewsBetweenChunks`: 425,717,004 states, pass (depth 83, 41 minutes) |
+| `Live_views.cfg` | 1 writer, 2 viewers | 90,464 | pass |
+| `Live_finder.cfg` | 1 writer, 1 viewer, 1 finder | 95,604 | pass |
+| `Live_maint.cfg` | 1 writer, 1 getter, 1 viewer, 1 maintenance | 616,652 | pass |
+| `Live_gate.cfg` | 1 writer, 1 getter, 1 finder, 1 maintenance; weakly fair at the read gate | 358,802 | pass, including `GateWaiterGetsIn` |
+| `Live_gate_merge.cfg` | 1 merging writer, 1 getter, 1 maintenance; weakly fair at the read gate | 112,782 | pass, including `GateWaiterGetsIn` |
 
 ### Seeded bugs
 
@@ -116,6 +117,8 @@ caught, which is the evidence that the properties above are not vacuous.
 | `Bug_viewflush.cfg` | a view group does not take `flushMu` | `PhysExclusion` violated: an install runs during the View |
 | `Bug_priority.cfg`, `Bug_priority_live.cfg` | the `flushWaiting` flag | `NoOvertake` violated; `FlusherGetsIn` violated |
 | `Bug_midflush.cfg` | none: asserts a View never sees a partly installed frozen memtable even when a flush fails | `ViewSeesWholeFlush` violated, which is why readers search the frozen layer |
+| `Bug_viewwaits.cfg` | `ViewsBetweenChunks`: the flusher does not let a waiting View in | `ViewWaitsOneChunk` violated: the View waits for the whole flush |
+| `Reach_viewmidflush.cfg` | none: with no flush failures, asserts a View never sees a partly installed frozen memtable | `ViewSeesWholeFlush` violated: with `ViewsBetweenChunks` a View does run part-way through a flush |
 | `Bug_waitroom.cfg` | L3: a writer waits for room while holding its write stripe | `AllFinish` violated: the flusher can never rotate |
 | `Bug_turnstile.cfg` | T1: the turnstile | `AllFinish` violated: two Views keep the group open and a writer never runs |
 
@@ -124,15 +127,30 @@ deadlock check, because other threads can still move. They take the
 liveness property. For the same reason "no deadlock" below always means
 `AllFinish`, not the built-in check.
 
-### The flusher's wait between chunks
+### The flusher's waits between chunks
 
-`doFlush` waits between two chunks when the last one held readers up and
-nobody is waiting for the flush to be over. The model has no step for
-that, and needs none: the flusher at `f_chunk` takes its next step when
-it likes, so every behavior with a wait there, of any length, is already
-explored, and `BetweenChunks` says what it holds meanwhile. What a model
-without a clock cannot say is how much of the time readers get; that is
-measured, in `TestFlushFairness_ReadersRunDuringFlush`.
+`doFlush` waits between two chunks in two cases.
+
+**Readers' turn.** When the last chunk held readers up and nobody waits
+for `flushMu`, it waits as long as the chunk took. The model has no step
+for that, and needs none: the flusher at `f_chunk` takes its next step
+when it likes, so every behavior with a wait there, of any length, is
+already explored, and `BetweenChunks` says what it holds meanwhile. What a
+model without a clock cannot say is how much of the time readers get; that
+is measured, in `TestFlushFairness_ReadersRunDuringFlush`.
+
+**Yield to a View** (constant `ViewsBetweenChunks`). When a View or a
+maintenance operation is waiting for `flushMu` and there is more to
+install, the flusher lets `flushMu` go as it installs a chunk (`FInstall`),
+waits holding nothing until one of them has taken it and passed its
+`flushWaiting` check (`FYield`, on `yieldDone`), and then wants it back
+with priority, as at the start of a flush. This is a real step, and the
+model has it. A flush that fails between chunks (`AllowAbort`) already let
+anyone in part-way, so the safety properties had been checked against a
+View that reads a partly installed frozen memtable all along; what is new
+is the hand-off itself. It is checked for deadlock and starvation by the
+liveness runs: the flusher installs a chunk before it can yield again, so
+Views arriving one after another cannot stop a flush (`FlushCompletes`).
 
 ## Lean theorems
 
