@@ -91,7 +91,7 @@ may fail between chunks and retry (except `Safety_noabort`). Liveness runs:
 | `Safety_readers.cfg` | 1 writer, 1 getter, 1 viewer, 1 finder | 60,090,844 | pass |
 | `Safety_maint.cfg` | 1 writer, 1 getter, 1 viewer, 1 maintenance | 43,159,236 | pass |
 | `Safety_noabort.cfg` | as `Safety_readers`, with no flush failures | 48,281,804 | pass |
-| `Safety_all.cfg` | 2 writers (one merging), 1 getter, 2 viewers, 1 finder, 1 maintenance | running | before `ViewsBetweenChunks`: 425,717,004 states, pass (depth 83, 41 minutes) |
+| `Safety_all.cfg` | 2 writers (one merging), 1 getter, 2 viewers, 1 finder, 1 maintenance | 1,118,713,192 | pass (depth 97; 4,318,238,104 states generated in 2h23m on 48 cores; TLC's estimate that a fingerprint collision hid some states: 0.19-0.33) |
 | `Live_views.cfg` | 1 writer, 2 viewers | 90,464 | pass |
 | `Live_finder.cfg` | 1 writer, 1 viewer, 1 finder | 95,604 | pass |
 | `Live_maint.cfg` | 1 writer, 1 getter, 1 viewer, 1 maintenance | 616,652 | pass |
