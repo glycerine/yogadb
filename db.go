@@ -61,6 +61,9 @@ const (
 
 	// see memtable.go for memtable
 	defaultBackgroundFlushInterval = 5 * time.Second
+	// flushQuietTick is how often the flush worker looks for writes
+	// having gone quiet; it flushes after one tick with no write.
+	flushQuietTick = 100 * time.Millisecond
 )
 
 var sep = string(os.PathSeparator)
@@ -6169,8 +6172,23 @@ func greenMEMWALTornTail(err error) bool {
 func (db *FlexDB) flushWorker() {
 
 	ticker := time.NewTicker(db.cfg.BackgroundFlushInterval)
+	// Every write ticks the HLC. When it has not moved for a
+	// flushQuietTick, but has since the last flush here, the writes
+	// have gone quiet: flush now, rather than up to
+	// BackgroundFlushInterval later, while readers may want the
+	// database and every scan merges the memtable in. Only the HLC is
+	// read, so an idle database costs a load per tick.
+	quiet := time.NewTicker(flushQuietTick)
+	lastSeen := db.hlc.Aload()
+	flushedAt := lastSeen
+	flush := func() {
+		db.safeDoFlush()
+		flushedAt = db.hlc.Aload()
+		lastSeen = flushedAt
+	}
 	defer func() {
 		ticker.Stop()
+		quiet.Stop()
 		db.flushHalt.ReqStop.Close()
 		db.flushHalt.Done.Close()
 	}()
@@ -6180,9 +6198,16 @@ func (db *FlexDB) flushWorker() {
 		case <-db.flushHalt.ReqStop.Chan:
 			return
 		case <-db.flushTrigger:
-			db.safeDoFlush()
+			flush()
 		case <-ticker.C:
-			db.safeDoFlush()
+			flush()
+		case <-quiet.C:
+			h := db.hlc.Aload()
+			if h == lastSeen && h != flushedAt {
+				flush()
+			} else {
+				lastSeen = h
+			}
 		}
 	}
 }
