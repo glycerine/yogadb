@@ -46,7 +46,11 @@ const (
 	memtableCap                       = 1 << 30               // 1 GB
 	memtableWalBufCap                 = 8 << 20               // 8 MB log buffer (must be at least 2x than MaxKeySize + space for a KV struct) so we don't deadlock trying to flush the memtable and write a new large key.
 	memtableFlushBatch                = 1024
-	flexdbUnsortedWriteQuota          = 6 // 8 // 15 // 200 // was 200 ; limited to 127 anyway in flexdbTagUnsorted(tag uint16) uint8 { return uint8((tag >> 1) & 0x7f) }; 2=>6.261; 4=>5.553; 8=>5.662, 9.699; 15=>6.037; 3=>6.753; 6=>6.819,6.312,6.329; 5=>7.3; 4=> 9.401, 7.485;
+	// flushGroupMax caps a flush group. A View waiting for flushMu
+	// waits for at most the group being installed; a whole interval
+	// (up to flexdbSparseIntervalCount keys) takes a millisecond or more.
+	flushGroupMax            = 256
+	flexdbUnsortedWriteQuota = 6 // 8 // 15 // 200 // was 200 ; limited to 127 anyway in flexdbTagUnsorted(tag uint16) uint8 { return uint8((tag >> 1) & 0x7f) }; 2=>6.261; 4=>5.553; 8=>5.662, 9.699; 15=>6.037; 3=>6.753; 6=>6.819,6.312,6.329; 5=>7.3; 4=> 9.401, 7.485;
 	// sparseInterval = sortedCount + unsortedQuota + 1 = 32
 	flexdbSparseInterval        = flexdbSparseIntervalCount + flexdbUnsortedWriteQuota + 1
 	intervalCachePartitionCount = 1024 // 1024=>7.288; 512=>7.840; 2048=>7.505
@@ -1355,6 +1359,8 @@ type FlexDB struct {
 	// flushGroups counts the groups (one anchor interval's worth of
 	// memtable entries) a flush has installed in FlexSpace.
 	flushGroups atomic.Int64
+	// flushKeys counts the memtable entries those groups held.
+	flushKeys atomic.Int64
 
 	// exclEpoch counts releases of the exclusive lock. sharedWritesOff
 	// is set, at each release, when writes have to take the exclusive
@@ -6511,6 +6517,7 @@ func (db *FlexDB) flushMemtableChunk(m *memtable, x bool, budget time.Duration) 
 			return false
 		}
 		db.flushGroups.Add(1)
+		db.flushKeys.Add(int64(len(group)))
 		m.flushThrough = group[len(group)-1].Key
 		m.flushAny = true
 		group = group[:0]
@@ -6527,7 +6534,7 @@ func (db *FlexDB) flushMemtableChunk(m *memtable, x bool, budget time.Duration) 
 			startGroup(item)
 			return true
 		}
-		if len(group) >= flexdbSparseIntervalCount || (haveGroupEnd && item.Key >= groupEnd) {
+		if len(group) >= flushGroupMax || (haveGroupEnd && item.Key >= groupEnd) {
 			if !flushGroup() {
 				return false
 			}
@@ -6579,7 +6586,22 @@ func (db *FlexDB) putPassthroughBatch(kvs []KV, nh *memSparseIndexTreeHandler) e
 		return err
 	}
 
-	merged, size := intervalCacheEntryMergeUpsertSorted(fce.kvs[:fce.count], kvs)
+	var merged []KV
+	var size int
+	if fce.count > 0 && kvs[0].Key > fce.kvs[fce.count-1].Key {
+		// Every key goes after the interval's last (keys appended in
+		// order, which a flush feeds an interval flushGroupMax at a
+		// time): append them in place, as cacheEntryInsert does,
+		// rather than copying the interval for each group. Past
+		// fce.count the backing array is unused.
+		merged = append(fce.kvs[:fce.count], kvs...)
+		size = fce.size
+		for i := range kvs {
+			size += kvSizeApprox(&kvs[i])
+		}
+	} else {
+		merged, size = intervalCacheEntryMergeUpsertSorted(fce.kvs[:fce.count], kvs)
+	}
 	fitTarget := int(anchor.psize)
 	if fitTarget < slottedPageMaxSize {
 		fitTarget = slottedPageMaxSize

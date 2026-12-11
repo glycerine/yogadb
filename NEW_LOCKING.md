@@ -489,8 +489,10 @@ of one sub-table do not share. E is bounded by the alternation of section
 - The wormhole memtable's insert is not safe for more than one writer, so
   its writers take turns on one mutex in place of `shardMu`. Its readers
   are not affected.
-- A chunk of the flush is one interval of the lower layer (up to 2,000
-  keys), which takes a millisecond or two: the 500 microsecond budget, and
-  whether a View is waiting, are only looked at between intervals. There is no rotation trigger by size
+- A chunk of the flush is made of groups: the memtable entries of one
+  interval of the lower layer, at most 256 of them (`flushGroupMax`; a
+  whole interval of 2,000 keys takes a millisecond or two). The 500
+  microsecond budget, and whether a View is waiting, are looked at
+  between groups, so a View waits for one group. There is no rotation trigger by size
   yet.
 

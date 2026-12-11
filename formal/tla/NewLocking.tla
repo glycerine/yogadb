@@ -631,7 +631,7 @@ FRotate ==
   /\ stripeX' = None /\ sweepPending' = FALSE
   /\ wstripeX' = None /\ wsweepPending' = FALSE /\ writeMu' = None
   /\ vwait' = [v \in Viewers |-> 0]     \* counted per flush
-  /\ UNCHANGED vpause
+  /\ vpause' = [v \in Viewers |-> FALSE]
   /\ Goto(Flusher, "f_chunk")
   /\ UNCHANGED <<crashed, gateWait, rpassed, yieldDone, GateVars, flushMu, wstripeR, stripeR, MiscVars,
                  lower, C, lowerDur, pendingInst, GhostVars, LocalVars>>
@@ -986,7 +986,10 @@ NoViewMidFlush == ~AllowAbort /\ ~ViewsBetweenChunks => ViewSeesWholeFlush
 \* flush, and yields only after a chunk.)
 ViewWaitsOneChunk == \A v \in Viewers : vwait[v] <= 1
 \* A View that began waiting while the flusher paused between chunks
-\* waits for no chunk at all: it is let in before the next one.
+\* waits for no more chunks of that flush: it, or a maintenance operation
+\* that finishes the flush, is let in before the next one. (A flush that
+\* starts later, the flusher taking flushMu back with priority, counts
+\* afresh, as for ViewWaitsOneChunk.)
 ViewFromPauseWaitsNoChunk == \A v \in Viewers : vpause[v] => vwait[v] = 0
 
 \* A Get returns a value its key held at some moment during the Get.
