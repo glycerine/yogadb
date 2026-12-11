@@ -1629,8 +1629,8 @@ func (it *Iter) Large() bool {
 // (and the error will be nil).
 //
 // Like all iterator value reads, a VLOG value is verified by its header
-// and value CRC32Cs but not by its blake3 hash, which point reads
-// (Get, FetchLarge) still check; see vlogVerifyEntryCRC.
+// and value CRC32Cs, and by its blake3 hash only if Blake3_OnScan is set;
+// point reads (Get, FetchLarge) always check blake3.
 func (it *Iter) FetchV() (val []byte, vtyp uint64, hlc HLC, err error) {
 	if !it.valid || it.pKV == nil || it.skipValues {
 		return nil, 0, 0, nil

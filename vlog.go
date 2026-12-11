@@ -702,12 +702,19 @@ func vlogVerifyEntry(buf []byte, vp VPtr) ([]byte, error) {
 	return value, nil
 }
 
+// Blake3_OnScan selects whether scans (iterator value reads, through
+// vlogReadahead) verify each VLOG value's blake3 hash in addition to its
+// header and value CRC32Cs. Point reads (Get, FetchLarge) always check
+// blake3. Off because blake3 of a 256-byte value costs ~420ns, about 77%
+// of a full-scan row, while the CRC32Cs cost ~26ns and still detect
+// on-disk corruption; turning it on cut full-scan throughput from ~10.9M
+// to ~1.9M rows/s (1M keys, 256B values).
+const Blake3_OnScan = false
+
 // vlogVerifyEntryCRC is vlogVerifyEntry without the blake3 check: it
 // verifies the length, the header CRC and the value CRC (CRC32C over the
 // value bytes), and returns the value, a subslice of buf. Scans use it
-// (see vlogReadahead): blake3 of a 256-byte value costs ~420ns, about 77%
-// of a full-scan row, while the CRC32Cs cost ~26ns and still detect
-// on-disk corruption. Point reads (Get, FetchLarge) keep the blake3 check.
+// unless Blake3_OnScan is set.
 func vlogVerifyEntryCRC(buf []byte, vp VPtr) ([]byte, error) {
 	// Verify length field.
 	storedLen := binary.LittleEndian.Uint64(buf[12:20])
@@ -842,8 +849,8 @@ func (vl *valueLog) reopen(path string) error {
 // up to vlogReadaheadMax, and later values are served from one large read.
 // A non-sequential access drops back to single-entry reads, so a scattered
 // VLOG is never over-read. Every entry's length, header CRC and value CRC
-// are verified before its value is returned; the blake3 check is skipped
-// on scans (see vlogVerifyEntryCRC). Not safe for concurrent use: one per
+// are verified before its value is returned, and its blake3 hash only if
+// Blake3_OnScan is set. Not safe for concurrent use: one per
 // iterator.
 type vlogReadahead struct {
 	buf       []byte
@@ -943,10 +950,16 @@ func (vl *valueLog) readAheadAppend(dst []byte, vp VPtr, ra *vlogReadahead, back
 	return vlogAppendVerified(dst, ra.buf[start-cs:end-cs], vp)
 }
 
-// vlogAppendVerified verifies one whole entry against vp (CRCs, not
-// blake3: it serves scans) and appends its value to dst.
+// vlogAppendVerified verifies one whole entry against vp and appends its
+// value to dst. It serves scans, so it checks blake3 only if Blake3_OnScan.
 func vlogAppendVerified(dst, entry []byte, vp VPtr) ([]byte, error) {
-	val, err := vlogVerifyEntryCRC(entry, vp)
+	var val []byte
+	var err error
+	if Blake3_OnScan {
+		val, err = vlogVerifyEntry(entry, vp)
+	} else {
+		val, err = vlogVerifyEntryCRC(entry, vp)
+	}
 	if err != nil {
 		return dst, err
 	}

@@ -806,8 +806,8 @@ func (f corruptReadAtFileForTest) ReadAt(p []byte, off int64) (int, error) {
 	return n, err
 }
 
-// Scans (the readahead path) skip the blake3 check but keep the CRC
-// checks; point reads (valueLog.read) keep all of them.
+// Scans (the readahead path) check blake3 only if Blake3_OnScan, and
+// always keep the CRC checks; point reads (valueLog.read) keep all of them.
 func TestValueLogScanSkipsBlake3KeepsCRC(t *testing.T) {
 	fs, dir := newTestFS(t)
 	vl, err := openValueLog(filepath.Join(dir, "LARGE.VLOG"), fs)
@@ -837,7 +837,8 @@ func TestValueLogScanSkipsBlake3KeepsCRC(t *testing.T) {
 	}
 
 	// 1. Stored blake3 is wrong but the header CRC matches it (so only the
-	// blake3 check can notice): point read rejects, scan read accepts.
+	// blake3 check can notice): point read rejects; scan read rejects only
+	// if Blake3_OnScan.
 	vl.fd = corruptReadAtFileForTest{File: clean, mutate: at(func(e []byte) {
 		e[24] ^= 0xff
 		binary.LittleEndian.PutUint32(e[0:4], crc32.Checksum(e[4:56], crc32cTable))
@@ -847,7 +848,11 @@ func TestValueLogScanSkipsBlake3KeepsCRC(t *testing.T) {
 	}
 	var ra vlogReadahead
 	got, err := vl.readAheadAppend(nil, vp, &ra, false)
-	if err != nil || string(got) != string(want) {
+	if Blake3_OnScan {
+		if err == nil || !strings.Contains(err.Error(), "blake3 mismatch") {
+			t.Fatalf("scan read with bad blake3 (Blake3_OnScan): err=%v, want blake3 mismatch", err)
+		}
+	} else if err != nil || string(got) != string(want) {
 		t.Fatalf("scan read with bad blake3: err=%v, value ok=%v; want the value (blake3 skipped)", err, string(got) == string(want))
 	}
 
