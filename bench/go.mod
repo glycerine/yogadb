@@ -8,7 +8,7 @@ require (
 	github.com/glycerine/rbtree v0.2.1
 	github.com/glycerine/uart v0.12.16
 	github.com/glycerine/vfs v0.4.2
-	github.com/glycerine/yogadb v0.20.8
+	github.com/glycerine/yogadb v0.22.2
 	github.com/google/btree v1.1.3
 	github.com/puzpuzpuz/xsync/v3 v3.5.1
 	github.com/snissn/gomap v0.6.1
@@ -43,7 +43,6 @@ require (
 	github.com/kr/text v0.2.0 // indirect
 	github.com/matttproud/golang_protobuf_extensions v1.0.4 // indirect
 	github.com/minio/minlz v1.3.3-0.20261207155419-ea216686b5de // indirect
-	github.com/pierrec/lz4/v4 v4.1.22 // indirect
 	github.com/pkg/errors v0.9.1 // indirect
 	github.com/prometheus/client_golang v1.16.0 // indirect
 	github.com/prometheus/client_model v0.3.0 // indirect
@@ -62,4 +61,4 @@ require (
 
 replace github.com/glycerine/yogadb => ..
 
-//replace github.com/snissn/gomap => /home/jaten/go/src/github.com/snissn/gomap
+replace github.com/snissn/gomap => /home/jaten/go/src/github.com/snissn/gomap
