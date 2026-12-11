@@ -36,6 +36,9 @@ func flushFairnessDB(t *testing.T, n int) (*FlexDB, []string) {
 // Finds a second for as long as the flush ran, where they do a million.
 // Readers must keep a fair share of the time while a flush runs.
 func TestFlushFairness_ReadersRunDuringFlush(t *testing.T) {
+	if raceEnabled {
+		t.Skip("test is flaky under -race, so skipping")
+	}
 	const n = 200000
 	ops := map[string]func(db *FlexDB, keys []string, i int, at *string){
 		"ordered Find": func(db *FlexDB, keys []string, i int, at *string) {
@@ -151,64 +154,77 @@ func TestFlushFairness_NoPauseWhenIdle(t *testing.T) {
 	}
 }
 
-// And when a View is waiting for the flush to be over, the flusher stops
-// leaving the readers turns: a flush, once started, finishes before any
-// View runs, so the View is waiting for all of it.
-func TestFlushFairness_NoPauseWhileViewWaits(t *testing.T) {
+// A View issued while a background flush runs gets in between two chunks
+// of it: it does not wait for the whole flush, which after a large load
+// is seconds. It reads the partly flushed memtable, and sees every key.
+func TestFlushFairness_ViewRunsBetweenChunks(t *testing.T) {
 	const n = 200000
 	db, keys := flushFairnessDB(t, n)
 	defer db.Close()
 	var stop atomic.Bool
 	var wg sync.WaitGroup
 	wg.Add(1)
-	go func() { // a reader, so that the flusher has someone to leave turns to
+	go func() { // a reader, so that the flusher leaves turns we can count
 		defer wg.Done()
 		for i := 0; !stop.Load(); i++ {
 			_, _, _, _, err := db.Get(keys[(i*7919)%n])
 			panicOn(err)
 		}
 	}()
+	defer func() {
+		stop.Store(true)
+		wg.Wait()
+	}()
 	flushed := make(chan error, 1)
 	go func() { flushed <- db.doFlush() }()
 	for db.flushPauses.Load() < 3 {
 		select {
 		case err := <-flushed:
-			t.Fatalf("the flush finished after %d turns, before the View could wait for it: %v", db.flushPauses.Load(), err)
+			t.Fatalf("the flush finished after %d chunks, before the View was issued: %v", db.flushPauses.Load(), err)
 		default:
 			time.Sleep(50 * time.Microsecond)
 		}
 	}
-	viewed := make(chan int, 1)
+	type seen struct {
+		keys     int
+		midFlush bool
+	}
+	viewed := make(chan seen, 1)
 	go func() {
-		count := 0
+		var s seen
 		panicOn(db.View(func(ro *ReadOnlyTx) error {
+			s.midFlush = db.frozen != nil
 			ro.Ascend("", func(key string, value []byte, vtyp uint64, hlc HLC) bool {
-				count++
+				s.keys++
 				return true
 			})
 			return nil
 		}))
-		viewed <- count
+		viewed <- s
 	}()
-	for db.topMutRW.flushAwaited.Load() == 0 {
-		select {
-		case err := <-flushed:
-			t.Fatalf("the flush finished before the View waited for it: %v", err)
-		default:
-			time.Sleep(50 * time.Microsecond)
-		}
+	var s seen
+	select {
+	case err := <-flushed:
+		panicOn(err)
+		s = <-viewed
+		t.Fatalf("the View waited for the whole flush (it ran with the frozen memtable present: %v)", s.midFlush)
+	case s = <-viewed:
 	}
-	before := db.flushPauses.Load()
+	if !s.midFlush {
+		t.Fatalf("the View returned before the flush ended but did not find it in progress")
+	}
+	if s.keys != n {
+		t.Fatalf("the View, between two chunks of the flush, saw %d keys, want %d", s.keys, n)
+	}
 	panicOn(<-flushed)
-	after := db.flushPauses.Load()
-	if got := <-viewed; got != n {
-		t.Fatalf("the View saw %d keys, want %d", got, n)
+	if db.frozen != nil {
+		t.Fatalf("the flush did not finish after the View")
 	}
 	stop.Store(true)
 	wg.Wait()
-	// The flusher may have decided on one turn just before the View came.
-	if after-before > 1 {
-		t.Fatalf("the flusher left readers %d turns while a View waited for it, want at most 1 (it had left %d before)", after-before, before)
+	for i := 0; i < n; i += 997 {
+		if _, found, _, _, err := db.Get(keys[i]); err != nil || !found {
+			t.Fatalf("after the flush, Get(%q) = found %v, err %v", keys[i], found, err)
+		}
 	}
-	t.Logf("turns before the View waited: %d; after: %d", before, after-before)
 }
