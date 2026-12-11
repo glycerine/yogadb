@@ -74,6 +74,7 @@ type Batch struct {
 	aliasLastKey          string
 	keyArena              []byte
 	valueArena            []byte
+	keyBytes, valueBytes  int // copied into the arenas
 	logicalBytes          int64
 	recordsNeedValidation bool
 	allValuesAliasKeys    bool
@@ -81,10 +82,44 @@ type Batch struct {
 }
 
 const (
-	batchInitialPutCap        = 64      // grows by append; a bulk load amortizes it
-	batchInitialKeyArenaCap   = 4 << 10 // the arenas, too, grow by append
+	batchInitialPutCap        = 64
+	batchInitialKeyArenaCap   = 4 << 10
 	batchInitialValueArenaCap = 4 << 10
+
+	// A new batch starts as large as the last one committed, up to these:
+	// a small batch after a large one allocates at most this much more
+	// than it needs, once.
+	batchMaxHintPuts  = 1 << 15
+	batchMaxHintBytes = 4 << 20
+	// An arena block is at most this, unless one value is larger.
+	batchMaxArenaBlock = 4 << 20
 )
+
+// batchArenaCopy copies b into *arena and returns the copy. When the arena
+// is full it starts a new block, twice the size of the last, and leaves the
+// old one as it is: the copies already made point into it. So each byte is
+// copied once. (append would copy the whole arena each time it grew, and
+// past 256 bytes it grows by a quarter at a time: a bulk load allocated
+// five times what it held.)
+func batchArenaCopy(arena *[]byte, b []byte, initCap int) []byte {
+	a := *arena
+	if cap(a)-len(a) < len(b) {
+		c := max(initCap, min(2*cap(a), batchMaxArenaBlock), len(b))
+		a = make([]byte, 0, c)
+	}
+	start := len(a)
+	a = append(a, b...)
+	*arena = a
+	return a[start:len(a):len(a)]
+}
+
+// batchHintCap is a size remembered from the last batch, bounded.
+func batchHintCap(hint int64, def, most int) int {
+	if hint <= int64(def) {
+		return def
+	}
+	return int(min(hint, int64(most)))
+}
 
 // NewBatch returns an empty new Batch.
 //
@@ -104,10 +139,26 @@ func (db *FlexDB) NewBatch() (b *Batch) {
 	return
 }
 
+// ensurePutsCap makes room for one more put. The first allocation is as
+// large as the last committed batch; after that the slice doubles.
 func (s *Batch) ensurePutsCap() {
 	if s.puts == nil {
-		s.puts = make([]KV, 0, batchInitialPutCap)
+		s.puts = make([]KV, 0, batchHintCap(s.db.batchHintPuts.Load(), batchInitialPutCap, batchMaxHintPuts))
+		return
 	}
+	if len(s.puts) == cap(s.puts) {
+		grown := make([]KV, len(s.puts), 2*cap(s.puts))
+		copy(grown, s.puts)
+		s.puts = grown
+	}
+}
+
+// rememberSize records this batch's size, so the next one starts at it.
+func (s *Batch) rememberSize() {
+	db := s.db
+	db.batchHintPuts.Store(int64(len(s.puts) + len(s.aliasKeys)))
+	db.batchHintKeyBytes.Store(int64(s.keyBytes))
+	db.batchHintValueBytes.Store(int64(s.valueBytes))
 }
 
 func (s *Batch) ensureAliasKeysCap() {
@@ -215,16 +266,9 @@ func (s *Batch) SetBytes(key []byte, value []byte, vtyp uint64) (err error) {
 		}
 		return err
 	}
-	if s.keyArena == nil {
-		capHint := batchInitialKeyArenaCap
-		if len(key) > capHint {
-			capHint = len(key)
-		}
-		s.keyArena = make([]byte, 0, capHint)
-	}
-	start := len(s.keyArena)
-	s.keyArena = append(s.keyArena, key...)
-	keyCopy := s.keyArena[start:]
+	keyCopy := batchArenaCopy(&s.keyArena, key,
+		batchHintCap(s.db.batchHintKeyBytes.Load(), batchInitialKeyArenaCap, batchMaxHintBytes))
+	s.keyBytes += len(key)
 	keyString := unsafe.String(unsafe.SliceData(keyCopy), len(keyCopy))
 
 	var valueCopy []byte
@@ -249,16 +293,9 @@ func (s *Batch) SetBytes(key []byte, value []byte, vtyp uint64) (err error) {
 		} else {
 			s.materializeAliasKeys()
 			s.allValuesAliasKeys = false
-			if s.valueArena == nil {
-				capHint := batchInitialValueArenaCap
-				if len(value) > capHint {
-					capHint = len(value)
-				}
-				s.valueArena = make([]byte, 0, capHint)
-			}
-			start := len(s.valueArena)
-			s.valueArena = append(s.valueArena, value...)
-			valueCopy = s.valueArena[start:]
+			valueCopy = batchArenaCopy(&s.valueArena, value,
+				batchHintCap(s.db.batchHintValueBytes.Load(), batchInitialValueArenaCap, batchMaxHintBytes))
+			s.valueBytes += len(value)
 		}
 	} else {
 		s.materializeAliasKeys()
@@ -327,6 +364,7 @@ func (s *Batch) CommitGetMetrics(doFsync bool) (HLCInterval, *Metrics, error) {
 
 func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCInterval, metrics *Metrics, err error) {
 	db := s.db
+	s.rememberSize()
 
 	db.lockSnapshotWriter()
 	x := true
@@ -350,6 +388,7 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 		s.aliasLastKey = ""
 		s.keyArena = nil
 		s.valueArena = nil
+		s.keyBytes, s.valueBytes = 0, 0
 		s.logicalBytes = 0
 		s.recordsNeedValidation = false
 		s.allValuesAliasKeys = true
@@ -491,6 +530,7 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 				s.aliasLastKey = ""
 				s.keyArena = nil
 				s.valueArena = nil
+				s.keyBytes, s.valueBytes = 0, 0
 				s.recordsNeedValidation = false
 				s.allValuesAliasKeys = true
 				return HLCInterval{}, nil, err
@@ -531,6 +571,7 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 				s.aliasLastKey = ""
 				s.keyArena = nil
 				s.valueArena = nil
+				s.keyBytes, s.valueBytes = 0, 0
 				s.logicalBytes = 0
 				s.recordsNeedValidation = false
 				s.allValuesAliasKeys = true
@@ -571,6 +612,7 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 			s.aliasLastKey = ""
 			s.keyArena = nil
 			s.valueArena = nil
+			s.keyBytes, s.valueBytes = 0, 0
 			s.logicalBytes = 0
 			s.recordsNeedValidation = false
 			s.allValuesAliasKeys = true
@@ -701,6 +743,7 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 	s.aliasLastKey = ""
 	s.keyArena = nil
 	s.valueArena = nil
+	s.keyBytes, s.valueBytes = 0, 0
 	s.logicalBytes = 0
 	s.recordsNeedValidation = false
 	s.allValuesAliasKeys = true
@@ -723,6 +766,7 @@ func (s *Batch) Reset() {
 	s.aliasLastKey = ""
 	s.keyArena = nil
 	s.valueArena = nil
+	s.keyBytes, s.valueBytes = 0, 0
 	s.logicalBytes = 0
 	s.recordsNeedValidation = false
 	s.allValuesAliasKeys = true
@@ -738,6 +782,7 @@ func (s *Batch) Close() {
 	s.aliasLastKey = ""
 	s.keyArena = nil
 	s.valueArena = nil
+	s.keyBytes, s.valueBytes = 0, 0
 	s.logicalBytes = 0
 	s.recordsNeedValidation = false
 	s.allValuesAliasKeys = true
@@ -1284,6 +1329,9 @@ type FlexDB struct {
 	// memtable: no frozen memtable and an empty FlexSpace. Concurrent
 	// writers read it; see refreshBelowMaybe.
 	belowMaybe atomic.Bool
+
+	// The size of the last committed Batch, which the next starts at.
+	batchHintPuts, batchHintKeyBytes, batchHintValueBytes atomic.Int64
 
 	// flushPauses counts the turns a background flush has left readers
 	// between its chunks (doFlush).
