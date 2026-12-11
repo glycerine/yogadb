@@ -75,7 +75,11 @@ one exception, the view group's exit (rule L5).
 | 8 | `shardMu[64]` | padded `sync.Mutex` | one sub-table of the active memtable and its counters. |
 | 9 | leaf mutexes | `sync.Mutex` | `walMu` (the MEMWAL spill buffer; see Put), `vlogMu` (the VLOG write buffer), the VLOG's `syncMu`, interval-cache partitions, `pendingMu`. Where two are held together the order is `syncMu` before `vlogMu`, `walMu` before `vlogMu`, and `pendingMu` before a cache partition. |
 
-`W` and `S` are powers of two, at least 2×GOMAXPROCS.
+`W` is the smallest power of two that is at least GOMAXPROCS, and `S` is
+twice that. A reader can hold its stripe through a disk read, so there are
+enough read stripes that a few probes nearly always find a free one. A
+writer holds its stripe for microseconds, and every View, ordered Find and
+rotation sweeps all the write stripes.
 
 Three flags, all atomic:
 
@@ -311,7 +315,7 @@ are stopped, so everyone who reads them sees all of them.
 - The flusher waits only for the view group or maintenance operation that
   was already admitted when it set `flushWaiting`.
 - Writers share the MEMWAL buffer's length (one compare-and-swap each),
-  the HLC, and the single flusher (about 1.3 million distinct keys per
+  the HLC (one atomic add each), and the single flusher (about 1.3 million distinct keys per
   second on one core). Those are the remaining ceilings on write
   throughput.
 
@@ -381,20 +385,22 @@ All four steps are done.
 `sync.RWMutex`.
 
 Hot Puts against hot Gets, 100,000 keys, 32-byte values, 3 seconds
-(the convoy of section 1):
+(the convoy of section 1; `TestLockingConvoyTable`):
 
 | Writers | Readers | Puts/s before | Puts/s now | Gets/s before | Gets/s now |
 |---|---|---|---|---|---|
-| 1 | 0 | 2.92M | 2.78M | | |
-| 1 | 4 | 232k | 1.53M | 0.97M | 9.6M |
-| 1 | 47 | 12k | 1.06M | 1.2M | 50.6M |
-| 8 | 0 | 1.35M | 2.99M | | |
-| 8 | 4 | 184k | 3.10M | 0.80M | 6.6M |
-| 8 | 47 | 12k | 2.82M | 1.18M | 40.6M |
+| 1 | 0 | 2.92M | 2.73M | | |
+| 1 | 4 | 232k | 1.52M | 0.97M | 9.2M |
+| 1 | 47 | 12k | 1.10M | 1.2M | 50.1M |
+| 8 | 0 | 1.35M | 4.59M | | |
+| 8 | 4 | 184k | 4.40M | 0.80M | 8.2M |
+| 8 | 47 | 12k | 3.17M | 1.18M | 40.3M |
+| 47 | 0 | 1.30M | 4.57M | | |
+| 24 | 24 | 28k | 4.51M | 1.02M | 27.9M |
 
 The same with 4,000,000 keys for 16 seconds, so that every 5-second flush
 installs millions of entries: 8 writers and 47 readers did 10.9k Puts/s
-and 0.86M Gets/s before, and do 2.46M Puts/s and 22.4M Gets/s now. With
+and 0.86M Gets/s before, and do 3.09M Puts/s and 21.6M Gets/s now. With
 no writer the 47 readers do 53M Gets/s.
 
 `yogabench ycsb`, 48 threads, 5,000,000 keys, `udb` sizes (127-byte values,
@@ -403,11 +409,13 @@ so every Put appends to the VLOG and waits for its fsync):
 | Workload | ops/s before | ops/s now |
 |---|---|---|
 | A: 50% Get, 50% Put | 6.4k | 64k to 91k |
-| B: 95% Get, 5% Put | 50k | 400k |
-| C: Get | 837k | 841k |
-| D: 95% Get, 5% Put, latest keys | 326k | 3.28M |
-| E: 95% scan in a View, 5% Put | 16k | 60k |
-| F: 50% Get, 50% Merge | 6.4k | 45k |
+| B: 95% Get, 5% Put | 50k | 370k to 400k |
+| C: Get | 837k | 815k to 841k |
+| D: 95% Get, 5% Put, latest keys | 326k | 3.1M to 3.4M |
+| E: 95% scan in a View, 5% Put | 16k | 58k to 61k |
+| F: 50% Get, 50% Merge | 6.4k | 41k to 45k |
+
+The ranges are over three or four runs.
 
 A, B and F are bounded by the VLOG fsync, which concurrent Puts now share.
 F shares less: a Merge fsyncs while it holds its key's `shardMu`, so Merges
