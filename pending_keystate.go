@@ -122,7 +122,7 @@ func (db *FlexDB) lookupFlexSpaceSorted(keys []string, fn func(key string, old K
 // FlexSpace versions into m.pendingDelta. Caller holds topMutRW (shared or
 // exclusive) and m.pendingMu.
 func (db *FlexDB) resolvePendingKeyStatesLocked() {
-	m := &db.mt
+	m := db.mt
 	if m.pendingResolved == len(m.pendingKS) {
 		return
 	}
@@ -147,7 +147,7 @@ func (db *FlexDB) resolvePendingKeyStatesLocked() {
 // liveCounts returns exact live-key counts. Caller holds topMutRW (shared
 // or exclusive). The stored counters are not modified.
 func (db *FlexDB) liveCounts() (live, big, small int64) {
-	m := &db.mt
+	m := db.mt
 	if len(m.pendingKS) == 0 || m.flushCorrectedAny {
 		// (flushCorrectedAny: a flush failed part way; its applied
 		// corrections are already in the counters.)
@@ -171,7 +171,7 @@ func (db *FlexDB) liveCountsTotal() int64 {
 // un-counted for that version, and the version is noted as obsolete for
 // auto-vacuum. Caller holds topMutRW exclusively.
 func (db *FlexDB) correctFlushGroupCountsLocked(group []KV) {
-	m := &db.mt
+	m := db.mt
 	if len(m.pendingKS) == 0 || len(group) == 0 {
 		return
 	}
@@ -216,7 +216,7 @@ func (db *FlexDB) correctFlushGroupCountsLocked(group []KV) {
 // merge). Caller holds topMutRW exclusively; FlexSpace must not yet contain
 // this memtable's versions.
 func (db *FlexDB) foldPendingKeyStatesXLocked() {
-	m := &db.mt
+	m := db.mt
 	if len(m.pendingKS) == 0 {
 		return
 	}

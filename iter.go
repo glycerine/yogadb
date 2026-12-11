@@ -839,7 +839,7 @@ func (it *Iter) mergedSeekGE(target string, strict bool, x bool) (kv *KV, found 
 		var have [2]bool
 
 		// Memtable: one-shot seek
-		candidates[0], have[0] = memtableSeekGE(&db.mt, target, strict, x)
+		candidates[0], have[0] = memtableSeekGE(db.mt, target, strict, x)
 
 		// FlexSpace: use stateful cursor
 		it.positionFlexCursorForSeek(target, strict)
@@ -1049,7 +1049,7 @@ func (it *Iter) mergedSeekLE(target string, strict bool, x bool) (kv *KV, found 
 		var candidates [2]KV
 		var have [2]bool
 
-		candidates[0], have[0] = memtableSeekLE(&db.mt, target, strict, x)
+		candidates[0], have[0] = memtableSeekLE(db.mt, target, strict, x)
 
 		// FlexSpace: use stateful cursor
 		it.positionFlexCursorForSeekLE(target, strict)

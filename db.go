@@ -381,7 +381,7 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 	for i := range s.puts {
 		s.puts[i].Hlc = curHLC
 	}
-	mt := &db.mt
+	mt := db.mt
 	useBulkInitial := db.bulkInitialFastPathEligibleLocked(mt)
 	autoVacuumEnabled := db.cfg.AutoVacuumPct > 0
 
@@ -1279,7 +1279,7 @@ type FlexDB struct {
 	keyBloom         *keyBloom
 	keyBloomComplete bool
 
-	mt            memtable // single memtable (was dual; see commit history)
+	mt            *memtable // the active memtable
 	flushSeq      uint64   // incremented on each memtable flush (inline or background)
 	dirSyncNeeded bool
 
@@ -1560,7 +1560,7 @@ func (db *FlexDB) materializeBulkInitialXLocked() error {
 		return db.mergeReloadBulkXLocked()
 	}
 	if db.mt.bulk.count > 0 && db.mt.bulk.dirty {
-		db.reconcileBulkInitialCountsLocked(&db.mt)
+		db.reconcileBulkInitialCountsLocked(db.mt)
 	}
 	db.mt.materializeBulk()
 	return nil
@@ -1770,7 +1770,7 @@ func openFlexEngine(path string, cfg Config, fs vfs.FS, passive bool) (*FlexDB, 
 	for i := range db.cache.partitions {
 		db.cache.partitions[i].db = db
 	}
-	db.mt = *newMemtableWithKind(walFD, cfg.MemtableKind)
+	db.mt = newMemtableWithKind(walFD, cfg.MemtableKind)
 	db.installVLOGOrderingHooks()
 	db.mt.memWalBytesWritten = &db.MemWALBytesWritten
 	db.mt.memWalFsyncs = &db.MemWALFsyncs
@@ -6032,7 +6032,7 @@ func (db *FlexDB) doFlush() (err error) {
 }
 
 func (db *FlexDB) flushMemtable(x bool) error {
-	m := &db.mt
+	m := db.mt
 	if !db.allowReads.Load() && m.bulk.count > 0 && db.ff.Size() > 0 {
 		// This path does not apply the deferred key-count corrections
 		// itself (flushMemtableByAnchor does): apply them before FlexSpace
