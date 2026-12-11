@@ -1,0 +1,238 @@
+package yogadb
+
+import (
+	"fmt"
+	"sync/atomic"
+	"testing"
+
+	"github.com/glycerine/vfs"
+)
+
+type countingReadBytesFileForTest struct {
+	vfs.File
+	reads, bytes atomic.Int64
+}
+
+func (f *countingReadBytesFileForTest) ReadAt(p []byte, off int64) (int, error) {
+	f.reads.Add(1)
+	f.bytes.Add(int64(len(p)))
+	return f.File.ReadAt(p, off)
+}
+
+func scanTestValue(k string, gen int) []byte {
+	return []byte(fmt.Sprintf(`{"k":"%s","gen":%d,"pad":"%0180d"}`, k, gen, gen))
+}
+
+// loadScanTestDB bulk-loads n keys (random order) with ~220B values (VLOG).
+func loadScanTestDB(t *testing.T, n int) (*FlexDB, [][]byte) {
+	fs, dir := newTestFS(t)
+	db, err := OpenFlexDB(dir, &Config{FS: fs, OmitMemWalFsync: true, DisableBackgroundFlush: true})
+	panicOn(err)
+	keys := generateBenchKeysNseed(n, 21)
+	b := db.NewBatch()
+	for i, k := range keys {
+		panicOn(b.SetBytes(k, scanTestValue(string(k), 0), 0))
+		if (i+1)%5000 == 0 {
+			_, err := b.Commit(false)
+			panicOn(err)
+			b = db.NewBatch()
+		}
+	}
+	_, err = b.Commit(false)
+	panicOn(err)
+	db.AllowReads()
+	return db, keys
+}
+
+// vlogKeyOrderContiguity returns the fraction of key-order-adjacent VLOG
+// values that are physically contiguous in the VLOG.
+func vlogKeyOrderContiguity(db *FlexDB) float64 {
+	var prevEnd uint64
+	var contig, total int
+	db.View(func(ro *ReadOnlyTx) error {
+		it := ro.NewIter()
+		defer it.Close()
+		for it.SeekFirst(); it.Valid(); it.Next() {
+			kv := it.pKV
+			if kv == nil || !kv.HasVPtr() {
+				continue
+			}
+			if total > 0 && kv.Vptr.Offset == prevEnd {
+				contig++
+			}
+			total++
+			prevEnd = kv.Vptr.Offset + vlogEntryHeaderSize + kv.Vptr.Length
+		}
+		return nil
+	})
+	if total <= 1 {
+		return 1
+	}
+	return float64(contig) / float64(total-1)
+}
+
+// Audit finding: a key+value scan over 256B values cost ~1.6us/key - one
+// VLOG pread per value, because values sit in the VLOG in insertion order.
+// Compaction (VacuumVLOG) must leave live values in key order, and a second
+// compaction of an already-ordered, garbage-free VLOG must be a no-op.
+func TestVacuumVLOGClustersValuesInKeyOrder(t *testing.T) {
+	db, _ := loadScanTestDB(t, 20_000)
+	defer db.Close()
+	if c := vlogKeyOrderContiguity(db); c > 0.1 {
+		t.Fatalf("precondition: random-order load already %.2f contiguous", c)
+	}
+	st, err := db.VacuumVLOG()
+	panicOn(err)
+	t.Logf("first VacuumVLOG: %v", st)
+	if c := vlogKeyOrderContiguity(db); c < 0.99 {
+		t.Fatalf("after VacuumVLOG only %.3f of key-adjacent values are VLOG-contiguous; want >= 0.99", c)
+	}
+	st2, err := db.VacuumVLOG()
+	panicOn(err)
+	if st2.EntriesCopied != 0 || st2.IntervalsRewritten != 0 {
+		t.Fatalf("second VacuumVLOG of an ordered, garbage-free VLOG copied %d / rewrote %d; want 0/0",
+			st2.EntriesCopied, st2.IntervalsRewritten)
+	}
+}
+
+func checkScanValues(t *testing.T, db *FlexDB, want map[string][]byte, when string) {
+	t.Helper()
+	n := 0
+	db.View(func(ro *ReadOnlyTx) error {
+		ro.Ascend("", func(key string, value []byte, vtyp uint64, hlc HLC) bool {
+			if string(value) != string(want[key]) {
+				t.Fatalf("%s: Ascend %q = %q, want %q", when, key, value, want[key])
+			}
+			n++
+			return true
+		})
+		return nil
+	})
+	if n != len(want) {
+		t.Fatalf("%s: Ascend saw %d keys, want %d", when, n, len(want))
+	}
+	n = 0
+	db.View(func(ro *ReadOnlyTx) error {
+		ro.Descend("", func(key string, value []byte, vtyp uint64, hlc HLC) bool {
+			if string(value) != string(want[key]) {
+				t.Fatalf("%s: Descend %q = %q, want %q", when, key, value, want[key])
+			}
+			n++
+			return true
+		})
+		return nil
+	})
+	if n != len(want) {
+		t.Fatalf("%s: Descend saw %d keys, want %d", when, n, len(want))
+	}
+}
+
+// A forward scan of a key-ordered VLOG must read values in large chunks,
+// not one pread per value.
+func TestScanReadsKeyOrderedVLOGInChunks(t *testing.T) {
+	const n = 20_000
+	db, keys := loadScanTestDB(t, n)
+	defer db.Close()
+	_, err := db.VacuumVLOG()
+	panicOn(err)
+	want := make(map[string][]byte, n)
+	for _, k := range keys {
+		want[string(k)] = scanTestValue(string(k), 0)
+	}
+
+	cf := &countingReadBytesFileForTest{File: db.vlog.fd}
+	db.vlog.fd = cf
+	defer func() { db.vlog.fd = cf.File }()
+	db.View(func(ro *ReadOnlyTx) error {
+		cnt := 0
+		ro.Ascend("", func(key string, value []byte, vtyp uint64, hlc HLC) bool {
+			if string(value) != string(want[key]) {
+				t.Fatalf("Ascend %q = %q", key, value)
+			}
+			cnt++
+			return true
+		})
+		if cnt != n {
+			t.Fatalf("scanned %d, want %d", cnt, n)
+		}
+		return nil
+	})
+	if r := cf.reads.Load(); r > n/50 {
+		t.Fatalf("scan of %d key-ordered VLOG values did %d VLOG reads; want chunked (<= %d)", n, r, n/50)
+	}
+	checkScanValues(t, db, want, "ordered")
+}
+
+// On a scattered (insertion-order) VLOG, readahead must not inflate the
+// bytes read: it must fall back to per-entry reads.
+func TestScanReadaheadDoesNotOverreadScatteredVLOG(t *testing.T) {
+	const n = 20_000
+	db, keys := loadScanTestDB(t, n)
+	defer db.Close()
+	var entryBytes int64
+	for _, k := range keys {
+		entryBytes += vlogEntryHeaderSize + int64(len(scanTestValue(string(k), 0)))
+	}
+	cf := &countingReadBytesFileForTest{File: db.vlog.fd}
+	db.vlog.fd = cf
+	defer func() { db.vlog.fd = cf.File }()
+	cnt := 0
+	db.View(func(ro *ReadOnlyTx) error {
+		ro.Ascend("", func(key string, value []byte, vtyp uint64, hlc HLC) bool {
+			cnt++
+			return true
+		})
+		return nil
+	})
+	if cnt != n {
+		t.Fatalf("scanned %d, want %d", cnt, n)
+	}
+	if b := cf.bytes.Load(); b > 2*entryBytes {
+		t.Fatalf("scattered-VLOG scan read %d bytes for %d bytes of entries; readahead over-reads", b, entryBytes)
+	}
+}
+
+// Readahead must stay correct across writes after compaction: overwrites
+// (some still in the unflushed VLOG append buffer, some flushed), deletes,
+// and new keys, scanning forward and backward.
+func TestScanReadaheadCorrectWithInterleavedWrites(t *testing.T) {
+	const n = 10_000
+	db, keys := loadScanTestDB(t, n)
+	defer db.Close()
+	_, err := db.VacuumVLOG()
+	panicOn(err)
+	want := make(map[string][]byte, n)
+	for _, k := range keys {
+		want[string(k)] = scanTestValue(string(k), 0)
+	}
+	for i := 0; i < n; i += 7 {
+		k := string(keys[i])
+		v := scanTestValue(k, 1)
+		_, err := db.Put(k, v, 0)
+		panicOn(err)
+		want[k] = v
+	}
+	panicOn(db.Sync())
+	for i := 3; i < n; i += 11 {
+		k := string(keys[i])
+		v := scanTestValue(k, 2) // stays in the VLOG append buffer (no flush)
+		_, err := db.Put(k, v, 0)
+		panicOn(err)
+		want[k] = v
+	}
+	for i := 5; i < n; i += 13 {
+		k := string(keys[i])
+		panicOn(db.Delete(k))
+		delete(want, k)
+	}
+	for i := 0; i < 500; i++ {
+		k := fmt.Sprintf("zz-new-%05d", i)
+		v := scanTestValue(k, 3)
+		_, err := db.Put(k, v, 0)
+		panicOn(err)
+		want[k] = v
+	}
+	checkScanValues(t, db, want, "interleaved, unflushed")
+	panicOn(db.Sync())
+	checkScanValues(t, db, want, "interleaved, flushed")
+}

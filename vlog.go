@@ -102,6 +102,10 @@ type valueLog struct {
 	wbuf    []byte
 	wbufOff atomic.Int64
 
+	// gen changes whenever the file behind fd is replaced (reopen), so a
+	// scan's readahead buffer never serves bytes from a previous file.
+	gen atomic.Int64
+
 	batchBuf       []byte
 	batchB3s       [][32]byte
 	batchDedup     []bool
@@ -131,8 +135,13 @@ func openValueLog(path string, fs vfs.FS) (*valueLog, error) {
 		tail: fi.Size(),
 	}
 	vl.wbufOff.Store(vl.tail)
+	vl.gen.Store(vlogGenCounter.Add(1))
 	return vl, nil
 }
+
+// vlogGenCounter hands out valueLog.gen values, unique across valueLog
+// objects in the process.
+var vlogGenCounter atomic.Int64
 
 // vlogWriteBufCap bounds the single-entry append buffer.
 const vlogWriteBufCap = 1 << 20
@@ -621,7 +630,13 @@ func (vl *valueLog) read(vp VPtr) ([]byte, error) {
 	if err := vl.readAt(buf, int64(vp.Offset), "vlog"); err != nil {
 		return nil, err
 	}
+	return vlogVerifyEntry(buf, vp)
+}
 
+// vlogVerifyEntry checks one whole entry (header + value bytes) against vp
+// and its checksums (header CRC, value CRC, blake3) and returns the value,
+// a subslice of buf.
+func vlogVerifyEntry(buf []byte, vp VPtr) ([]byte, error) {
 	// Verify length field.
 	storedLen := binary.LittleEndian.Uint64(buf[12:20])
 	if storedLen != vp.Length {
@@ -751,7 +766,105 @@ func (vl *valueLog) reopen(path string) error {
 	}
 	vl.fd = fd
 	vl.tail = fi.Size()
+	vl.gen.Store(vlogGenCounter.Add(1))
 	vl.wbuf = vl.wbuf[:0]
 	vl.wbufOff.Store(vl.tail)
 	return nil
+}
+
+// vlogReadahead is a scan's adaptive VLOG read window (like OS readahead).
+// Each value starts as a single-entry read. When successive values are
+// (nearly) adjacent in the VLOG in the scan's direction - as after
+// VacuumVLOG, which lays live values out in key order - the window doubles
+// up to vlogReadaheadMax, and later values are served from one large read.
+// A non-sequential access drops back to single-entry reads, so a scattered
+// VLOG is never over-read. Every entry is fully verified (CRCs + blake3)
+// before its value is returned. Not safe for concurrent use: one per
+// iterator.
+type vlogReadahead struct {
+	buf       []byte
+	off       int64 // file offset of buf[0]
+	n         int64 // valid bytes in buf
+	gen       int64 // valueLog.gen the buffer was read from
+	win       int64 // current window; 0 = single-entry reads
+	lastStart int64
+	lastEnd   int64
+	have      bool // lastStart/lastEnd valid
+}
+
+const (
+	vlogReadaheadMin = 16 << 10
+	vlogReadaheadMax = 256 << 10
+	// vlogReadaheadGap tolerates small holes (dead or skipped entries)
+	// between consecutive values that still count as sequential.
+	vlogReadaheadGap = 4 << 10
+)
+
+// readAhead returns vp's value (a fresh copy the caller may keep), reading
+// through ra. backward is the scan direction (descending keys).
+func (vl *valueLog) readAhead(vp VPtr, ra *vlogReadahead, backward bool) ([]byte, error) {
+	if err := validateVPtrForRead(vp); err != nil {
+		return nil, err
+	}
+	start := int64(vp.Offset)
+	end := start + vlogEntryHeaderSize + int64(vp.Length)
+	gen := vl.gen.Load()
+	if ra.gen != gen {
+		*ra = vlogReadahead{buf: ra.buf, gen: gen}
+	}
+	if ra.n > 0 && start >= ra.off && end <= ra.off+ra.n {
+		ra.lastStart, ra.lastEnd, ra.have = start, end, true
+		return vlogCopyVerified(ra.buf[start-ra.off:end-ra.off], vp)
+	}
+
+	seq := false
+	if ra.have {
+		if backward {
+			seq = end <= ra.lastStart && ra.lastStart-end <= vlogReadaheadGap
+		} else {
+			seq = start >= ra.lastEnd && start-ra.lastEnd <= vlogReadaheadGap
+		}
+	}
+	if seq {
+		ra.win = min(max(2*ra.win, vlogReadaheadMin), vlogReadaheadMax)
+	} else {
+		ra.win = 0
+	}
+	ra.lastStart, ra.lastEnd, ra.have = start, end, true
+
+	// Only the already-written region of the file is read in chunks;
+	// entries still in the append buffer take the normal path.
+	limit := vl.wbufOff.Load()
+	if ra.win == 0 || end > limit {
+		return vl.read(vp)
+	}
+	var cs, ce int64
+	if backward {
+		ce = end
+		cs = max(end-max(ra.win, end-start), 0)
+	} else {
+		cs = start
+		ce = min(start+max(ra.win, end-start), limit)
+	}
+	need := int(ce - cs)
+	if cap(ra.buf) < need {
+		ra.buf = make([]byte, need, max(need, int(vlogReadaheadMax)))
+	}
+	ra.buf = ra.buf[:need]
+	if err := readAtFull(vl.fd, ra.buf, cs, "vlog readahead"); err != nil {
+		ra.n = 0
+		return nil, err
+	}
+	ra.off, ra.n = cs, int64(need)
+	return vlogCopyVerified(ra.buf[start-cs:end-cs], vp)
+}
+
+func vlogCopyVerified(entry []byte, vp VPtr) ([]byte, error) {
+	val, err := vlogVerifyEntry(entry, vp)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]byte, len(val))
+	copy(out, val)
+	return out, nil
 }

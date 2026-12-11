@@ -164,6 +164,9 @@ type Iter struct {
 	pfSpans     [maxPrefetchSpans]prefetchSpan
 	pfSpanCount int // number of recorded spans
 	pfSpanIdx   int // current span being served
+
+	// Sequential VLOG readahead for value scans (see vlogReadahead).
+	ra vlogReadahead
 }
 
 // PathCounts returns diagnostic counters showing which Next() code paths were taken.
@@ -1663,7 +1666,14 @@ func (it *Iter) iterResolvedValue() []byte {
 		return it.Vin()
 	}
 
-	val, _, _, err := it.db.resolveVPtr(*it.pKV, it.x)
+	if it.pKV.Vptr.Length == rawVlenTombstone || it.db.vlog == nil {
+		val, _, _, err := it.db.resolveVPtr(*it.pKV, it.x)
+		if err != nil {
+			iterIOPanic(err)
+		}
+		return val
+	}
+	val, err := it.db.vlog.readAhead(it.pKV.Vptr, &it.ra, it.dir < 0)
 	if err != nil {
 		iterIOPanic(err)
 	}
