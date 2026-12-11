@@ -31,7 +31,7 @@ several GB. Lean needs the toolchain named in `lean-toolchain` (4.36.0).
 | Module | What it is |
 |---|---|
 | `RWLock.tla` | an abstract reader-writer lock |
-| `StripedLock.tla` | an array of stripe mutexes with its `pending` flag, three readers, two sweepers, three stripes. Both stripe arrays of the design are instances of it. |
+| `StripedLock.tla` | an array of stripe mutexes with its `pending` flag, its gate and the count of readers registered there (rule R1): three readers, two sweepers, three stripes. Both stripe arrays of the design are instances of it; only the read stripes use R1. |
 | `NewLocking.tla` | the protocol: concurrent writers (some doing Merge), getters, a view group, an ordered finder, the flusher, maintenance, a crash |
 | `MCNewLocking.tla` | adds symmetry for the safety runs |
 
@@ -39,6 +39,17 @@ In `NewLocking.tla` each stripe array is the abstract lock that
 `StripedLock.tla` is shown to implement. Each key is its own memtable
 shard. The locks of an open view group are held by one model value,
 `Group`, whichever View took them.
+
+### Properties checked in `StripedLock.tla`
+
+| Property | Meaning |
+|---|---|
+| `Refines` | it is a reader-writer lock (`RWLock.tla`) |
+| `Exclusion`, `ExclOwnsAll`, `SweeperHoldsOuter`, `PendingUnderGate`, `RegOK` | a sweep excludes readers and other sweeps; the sweeper holds the outer mutex and, while the flag is set, the gate; a reader is registered exactly from registering to holding a stripe |
+| `ReaderPassedOnce` | once a reader has registered, at most one more sweep is announced before it reads (R1). The one is a sweeper that looked for registered readers just before this one registered. |
+| `SweepCompletes` (liveness) | a sweep that has been announced gets every stripe, under weak fairness |
+| `SweeperGetsIn` (liveness) | R1 does not hold a sweeper off for ever |
+| `ReaderGetsIn` (liveness) | a registered reader reads, with no strong fairness against a sweeper |
 
 ### Properties checked in `NewLocking.tla`
 
@@ -57,9 +68,12 @@ shard. The locks of an open view group are held by one model value,
 | `RecoveryOK` | after a crash at any step, recovery yields a prefix of the write history that includes every write reported durable |
 | `NoOvertake` | nobody is admitted to `flushMu` while the flusher waits for it |
 | `NoViewMidFlush` | with no flush failures, a View never finds a partly installed frozen memtable |
+| `ReaderNotPassed`, `GateWaitOK` | no read-stripe sweep is announced while a thread is registered at the read gate (R1); only a thread about to take a read stripe is registered |
+| `BetweenChunks` | between two chunks the flusher holds `flushMu` and nothing else, and no sweep is announced. This is what makes its wait there safe: see below. |
 | `FlusherGetsIn` (liveness) | the flusher gets `flushMu`, with only weak fairness on its own lock step |
 | `FlushCompletes` (liveness) | a frozen memtable is eventually flushed and dropped |
 | `AllFinish` (liveness) | every operation that starts, finishes |
+| `GateWaiterGetsIn` (liveness) | a thread registered at the read gate gets its stripe, checked with `GateLiveSpec`, which makes it only weakly fair there |
 
 ### Results
 
@@ -106,12 +120,22 @@ deadlock check, because other threads can still move. They take the
 liveness property. For the same reason "no deadlock" below always means
 `AllFinish`, not the built-in check.
 
+### The flusher's wait between chunks
+
+`doFlush` waits between two chunks when the last one held readers up and
+nobody is waiting for the flush to be over. The model has no step for
+that, and needs none: the flusher at `f_chunk` takes its next step when
+it likes, so every behavior with a wait there, of any length, is already
+explored, and `BetweenChunks` says what it holds meanwhile. What a model
+without a clock cannot say is how much of the time readers get; that is
+measured, in `TestFlushFairness_ReadersRunDuringFlush`.
+
 ## Lean theorems
 
 | File | Theorem | Statement |
 |---|---|---|
 | `LockOrder.lean` | `no_deadlock_except` | for any locks, threads and rank function: if every blocked thread holds only lower-ranked locks, or waits on a lock whose holder is not blocked, no set of threads is deadlocked |
-| | `plan_sorted` | every operation in section 5 takes its locks in strictly increasing rank, for any number of stripes and shards |
+| | `plan_sorted` | every operation in section 5 takes its locks in strictly increasing rank, for any number of stripes and shards. R1's wait is in the plans as a lock, `readTurn`, ranked between the write stripes and `sweepGate`: a reader holds it from registering until it has its stripe, and a sweeper of the read stripes waits for it. |
 | | `yoga_no_deadlock` | the two combined, with the view group's exit (L5) as the one exception |
 | `Striped.lean` | `sweep_excludes_readers`, `sweep_unique`, `sweep_blocks_lock` | for any number of stripes: a sweep excludes every reader and every other sweep |
 | `Layers.lean` | `view_rotate`, `view_install`, `view_drop` | rotation, install and drop do not change what a reader sees |
@@ -143,6 +167,12 @@ liveness property. For the same reason "no deadlock" below always means
   MEMWAL, so no write is still on its way into that generation.
 - **T1 was added** with the view group: without the turnstile, overlapping
   Views keep the group open forever and writers starve.
+- **R1 was added** after the implementation showed what the fairness
+  assumption below was hiding: during a background flush the readers got
+  in about once a millisecond. The models had every reader strongly fair,
+  so no run could show a reader passed by one sweep after another.
+  `StripedLock.tla` now states reader progress without that assumption,
+  fails it with R1 off, and passes it with R1 on.
 - **Batches do not hold several shard locks.** Only Views and ordered Finds
   read several keys atomically, and they stop the writers.
 
@@ -154,5 +184,12 @@ liveness property. For the same reason "no deadlock" below always means
   W1 to W4, C1 to C4, L1 to L5, O1), not by a mechanical refinement proof.
 - Fairness is assumed for mutex acquisition (Go's mutex hands off to a
   waiter that has waited 1ms) everywhere except the flusher's own wait for
-  `flushMu`.
+  `flushMu` and, since R1, a reader's wait at the read gate. Wherever it
+  is still assumed, a waiter can be passed for a millisecond at a time by
+  a goroutine that takes the same mutex in a loop. One case was measured
+  and not looked into further: with one goroutine looping on Get and one
+  on ordered Find, an exclusive operation got in about 2,000 times a
+  second.
+- The models have no clock. They say who gets in, not how soon or how
+  often.
 - See section 12 of `NEW_LOCKING.md` for what is out of scope.
