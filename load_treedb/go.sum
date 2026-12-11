@@ -40,8 +40,8 @@ github.com/mattn/go-colorable v0.1.13 h1:fFA4WZxdEF4tXPZVKMLwD8oUnCTTo08duU7wxec
 github.com/mattn/go-colorable v0.1.13/go.mod h1:7S9/ev0klgBDR4GtXTXX8a3vIGJpMovkB8vQcUbaXHg=
 github.com/mattn/go-isatty v0.0.17 h1:BTarxUcIeDqL27Mc+vyvdWYSL28zpIhv3RoTdsLMPng=
 github.com/mattn/go-isatty v0.0.17/go.mod h1:kYGgaQfpe5nmfYZH+SKPsOc2e4SrIfOl2e/yFXSvRLM=
-github.com/minio/minlz v1.3.3-0.20261207155419-ea216686b5de h1:t3E7miFDByOhAyPl0281JCVRTaBFjI4r+tjZWiXHE1E=
-github.com/minio/minlz v1.3.3-0.20261207155419-ea216686b5de/go.mod h1:o206WeWCfIgkQIroikyeb8J99bJxFU5qe77WVK+cK0A=
+github.com/minio/minlz v1.3.3 h1:ci3VR/SBQ37PFXjeHsDr056JNfp9vTvCATdFVVKzBew=
+github.com/minio/minlz v1.3.3/go.mod h1:o206WeWCfIgkQIroikyeb8J99bJxFU5qe77WVK+cK0A=
 github.com/parquet-go/bitpack v1.1.1 h1:mygqlCBk/rnvtqqP5Oy7IkIPAxZ3bDM7V4yce/ms6pE=
 github.com/parquet-go/bitpack v1.1.1/go.mod h1:XnVk9TH+O40eOOmvpAVZ7K2ocQFrQwysLMnc6M/8lgs=
 github.com/parquet-go/jsonlite v1.5.7 h1:FxIrc2MBZ9QLpljM1+3F3JuCuug+BWOt8Yx+S4o3bl8=

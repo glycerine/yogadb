@@ -25,10 +25,12 @@ package yogadb
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"sort"
 
+	"github.com/klauspost/compress/s2"
 	"github.com/minio/minlz"
 )
 
@@ -41,12 +43,17 @@ const (
 
 	// CompressMinLZFast stores one minlz block at minlz.LevelFastest.
 	CompressMinLZFast CompressCodec = 1
+
+	// CompressS2 stores one s2 block (github.com/klauspost/compress/s2,
+	// s2.Encode: its default, fastest level).
+	CompressS2 CompressCodec = 2
 )
 
-// vlogDefaultCodec compresses every new VLOG value with minlz level
-// Fastest. It compresses at ~0.7-6 GB/s and stores incompressible values
-// raw (tried and rejected at ~2-6 GB/s); decoding runs at ~1.5-4 GB/s.
-const vlogDefaultCodec = CompressMinLZFast
+// vlogDefaultCodec compresses every new VLOG value with s2 (s2.Encode).
+// On 256B-4KB values it compresses about like minlz level Fastest, at
+// ~1.4-4.7 GB/s, and decodes ~30% faster (~4-5 GB/s); incompressible
+// values are stored raw.
+const vlogDefaultCodec = CompressS2
 
 const (
 	vlogEntryHeaderSize = 66
@@ -57,7 +64,15 @@ const (
 	vlogHdrCodec  = 28
 	vlogHdrValCRC = 30
 	vlogHdrB3     = 34
+
+	// vlogMaxCompressLen: larger values are stored raw, whatever the
+	// codec (minlz blocks hold at most this much). A compressed entry is
+	// therefore at most vlogMaxStoredCompressed bytes after its header.
+	vlogMaxCompressLen = minlz.MaxBlockSize
 )
+
+// vlogMaxStoredCompressed bounds the stored bytes of a compressed entry.
+var vlogMaxStoredCompressed = uint64(max(minlz.MaxEncodedLen(vlogMaxCompressLen), s2.MaxEncodedLen(vlogMaxCompressLen)))
 
 type vlogHeader struct {
 	hlc    HLC
@@ -108,7 +123,7 @@ func parseVLOGHeader(hdr []byte, vp VPtr) (h vlogHeader, err error) {
 	switch h.codec {
 	case CompressNone:
 		ok = h.stored == h.vlen
-	case CompressMinLZFast:
+	case CompressMinLZFast, CompressS2:
 		ok = h.stored > 0 && h.stored < h.vlen
 	}
 	if !ok {
@@ -122,10 +137,18 @@ func parseVLOGHeader(hdr []byte, vp VPtr) (h vlogHeader, err error) {
 // returned extended, or replaced when full - stored bytes already handed
 // out keep the old backing array), else value itself with CompressNone.
 func vlogStore(arena, value []byte, codec CompressCodec) (newArena, stored []byte, used CompressCodec) {
-	if codec != CompressMinLZFast || len(value) > minlz.MaxBlockSize || len(value) <= vlogInlineThreshold {
+	if len(value) > vlogMaxCompressLen || len(value) <= vlogInlineThreshold {
 		return arena, value, CompressNone
 	}
-	need := minlz.MaxEncodedLen(len(value))
+	var need int
+	switch codec {
+	case CompressMinLZFast:
+		need = minlz.MaxEncodedLen(len(value))
+	case CompressS2:
+		need = s2.MaxEncodedLen(len(value))
+	default:
+		return arena, value, CompressNone
+	}
 	if need < 0 {
 		return arena, value, CompressNone
 	}
@@ -133,11 +156,19 @@ func vlogStore(arena, value []byte, codec CompressCodec) (newArena, stored []byt
 		arena = make([]byte, 0, max(2*cap(arena), need, 64<<10))
 	}
 	start := len(arena)
-	out, err := minlz.Encode(arena[start:], value, minlz.LevelFastest)
-	if err != nil || len(out) >= len(value) {
+	var out []byte
+	if codec == CompressS2 {
+		out = s2.Encode(arena[start:], value)
+	} else {
+		var err error
+		if out, err = minlz.Encode(arena[start:], value, minlz.LevelFastest); err != nil {
+			return arena, value, CompressNone
+		}
+	}
+	if len(out) >= len(value) {
 		return arena, value, CompressNone
 	}
-	return arena[:start+len(out)], out, CompressMinLZFast
+	return arena[:start+len(out)], out, codec
 }
 
 // storeBatch sets vl.batchStored[i] and vl.batchCodecs[i] to how
@@ -204,9 +235,18 @@ func vlogDecodeAppend(dst, stored []byte, h vlogHeader, vp VPtr) ([]byte, error)
 	if h.codec == CompressNone {
 		return append(dst, stored...), nil
 	}
-	ok, size, err := minlz.IsMinLZ(stored)
-	if err != nil || !ok || uint64(size) != h.vlen {
-		return dst, fmt.Errorf("vlog: bad minlz block at offset %d (decoded size %d, want %d): %v", vp.Offset, size, h.vlen, err)
+	var size int
+	var err error
+	if h.codec == CompressS2 {
+		size, err = s2.DecodedLen(stored)
+	} else {
+		var ok bool
+		if ok, size, err = minlz.IsMinLZ(stored); err == nil && !ok {
+			err = errors.New("not a minlz block")
+		}
+	}
+	if err != nil || uint64(size) != h.vlen {
+		return dst, fmt.Errorf("vlog: bad codec %d block at offset %d (decoded size %d, want %d): %v", h.codec, vp.Offset, size, h.vlen, err)
 	}
 	n := len(dst)
 	if cap(dst)-n < size {

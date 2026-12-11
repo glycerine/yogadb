@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"github.com/minio/minlz"
 	"hash"
 	"hash/crc32"
 	"io"
@@ -246,7 +245,7 @@ func (r *walImportReader) Read(p []byte) (int, error) {
 // validateSnapshotValue copies one VLOG entry (header and stored bytes)
 // from r to w, checking it is a valid entry for a value of length bytes,
 // and returns the entry's length. A raw value, even of many gigabytes,
-// streams through the fixed-size buf; a compressed one (at most a minlz
+// streams through the fixed-size buf; a compressed one (at most one codec
 // block) is decoded in memory to check its blake3.
 // The HLC in a deduplicated value header can precede the record's HLC.
 func validateSnapshotValue(r io.Reader, w io.Writer, length uint64, buf []byte) (int64, error) {
@@ -262,7 +261,7 @@ func validateSnapshotValue(r io.Reader, w io.Writer, length uint64, buf []byte) 
 	if err != nil {
 		return 0, errors.New("invalid snapshot value header")
 	}
-	if h.codec != CompressNone && h.stored > uint64(minlz.MaxEncodedLen(minlz.MaxBlockSize)) {
+	if h.codec != CompressNone && h.stored > vlogMaxStoredCompressed {
 		return 0, errors.New("invalid snapshot value header")
 	}
 	if _, err := w.Write(hdr[:]); err != nil {

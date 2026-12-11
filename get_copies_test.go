@@ -2,6 +2,7 @@ package yogadb
 
 import (
 	"bytes"
+	"github.com/klauspost/compress/s2"
 	"github.com/minio/minlz"
 	"runtime"
 	"testing"
@@ -96,7 +97,7 @@ func TestBatch_LargeValueCopies(t *testing.T) {
 		// Compressing the value needs an output buffer of the size minlz
 		// may produce; that is not a copy of the value.
 		if db.vlog.codec != CompressNone {
-			limit += uint64(minlz.MaxEncodedLen(n))
+			limit += uint64(max(minlz.MaxEncodedLen(n), s2.MaxEncodedLen(n)))
 		}
 		// with -tags memfs the VLOG file is heap memory, which grows (and
 		// copies itself) as it is written: no bound on yogadb's copies

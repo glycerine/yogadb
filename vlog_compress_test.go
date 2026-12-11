@@ -31,13 +31,20 @@ func randomBytes(rng *rand.Rand, n int) []byte {
 // byte and the stored size. Compressible values are stored compressed
 // (minlz, level Fastest) and incompressible ones raw.
 func TestVLOGCompress_HeaderRecordsCodecAndStoredSize(t *testing.T) {
+	for _, codec := range []CompressCodec{CompressMinLZFast, CompressS2} {
+		t.Run(fmt.Sprint(codec), func(t *testing.T) { testVLOGHeaderRecordsCodec(t, codec) })
+	}
+}
+
+func testVLOGHeaderRecordsCodec(t *testing.T, codec CompressCodec) {
 	fs, dir := newTestFS(t)
 	vl, err := openValueLog(filepath.Join(dir, "VLOG"), fs)
 	panicOn(err)
 	defer vl.close()
-	if vl.codec != CompressMinLZFast {
-		t.Fatalf("default codec = %d, want CompressMinLZFast", vl.codec)
+	if vl.codec != vlogDefaultCodec {
+		t.Fatalf("codec = %d, want the default %d", vl.codec, vlogDefaultCodec)
 	}
+	vl.codec = codec
 	rng := rand.New(rand.NewSource(1))
 	comp := repeatTail64(rng, 256)
 	raw := randomBytes(rng, 256)
@@ -51,8 +58,8 @@ func TestVLOGCompress_HeaderRecordsCodecAndStoredSize(t *testing.T) {
 	panicOn(vl.readAt(hdr, int64(vpC.Offset), "test"))
 	h, err := parseVLOGHeader(hdr, vpC)
 	panicOn(err)
-	if h.codec != CompressMinLZFast || CompressCodec(binary.LittleEndian.Uint16(hdr[vlogHdrCodec:])) != CompressMinLZFast {
-		t.Fatalf("compressible value: codec %d, want %d", h.codec, CompressMinLZFast)
+	if h.codec != codec || CompressCodec(binary.LittleEndian.Uint16(hdr[vlogHdrCodec:])) != codec {
+		t.Fatalf("compressible value: codec %d, want %d", h.codec, codec)
 	}
 	if h.stored >= 200 || h.stored == 0 {
 		t.Fatalf("compressible 256B value stored in %d bytes, want < 200", h.stored)
@@ -108,8 +115,15 @@ func TestVLOGCompress_HeaderRecordsCodecAndStoredSize(t *testing.T) {
 // overwrites, scans both ways, reopen and VacuumVLOG - compressible values
 // take much less VLOG space and every value reads back as written.
 func TestVLOGCompress_DBRoundTripAndSmallerVLOG(t *testing.T) {
+	for _, codec := range []CompressCodec{CompressMinLZFast, CompressS2} {
+		t.Run(fmt.Sprint(codec), func(t *testing.T) { testVLOGCompressDBRoundTrip(t, codec) })
+	}
+}
+
+func testVLOGCompressDBRoundTrip(t *testing.T, codec CompressCodec) {
 	fs, dir := newTestFS(t)
 	db := openTestDBAt(fs, t, dir, nil)
+	db.vlog.codec = codec
 	rng := rand.New(rand.NewSource(2))
 	want := map[string][]byte{}
 	var rawBytes int64
@@ -191,6 +205,7 @@ func TestVLOGCompress_DBRoundTripAndSmallerVLOG(t *testing.T) {
 
 	db.Close()
 	db = openTestDBAt(fs, t, dir, nil)
+	db.vlog.codec = codec
 	check("after reopen")
 
 	// Overwrite half the batch keys, then vacuum.
