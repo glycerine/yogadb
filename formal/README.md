@@ -90,7 +90,7 @@ may fail between chunks and retry (except `Safety_noabort`). Liveness runs:
 | `Safety_readers.cfg` | 1 writer, 1 getter, 1 viewer, 1 finder | 23,618,558 | pass |
 | `Safety_maint.cfg` | 1 writer, 1 getter, 1 viewer, 1 maintenance | 18,793,340 | pass |
 | `Safety_noabort.cfg` | as `Safety_readers`, adds `NoViewMidFlush` | 16,570,478 | pass |
-| `Safety_all.cfg` | 2 writers (one merging), 1 getter, 2 viewers, 1 finder, 1 maintenance | not yet rerun with R1 | before R1: 378,943,286 states, pass (depth 83, 44 minutes) |
+| `Safety_all.cfg` | 2 writers (one merging), 1 getter, 2 viewers, 1 finder, 1 maintenance | 425,717,004 | pass (depth 83, 41 minutes) |
 | `Live_views.cfg` | 1 writer, 2 viewers | 32,112 | pass |
 | `Live_finder.cfg` | 1 writer, 1 viewer, 1 finder | 38,326 | pass |
 | `Live_maint.cfg` | 1 writer, 1 getter, 1 viewer, 1 maintenance | 270,476 | pass |
