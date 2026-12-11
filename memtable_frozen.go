@@ -97,9 +97,15 @@ const (
 	memWalFrozenName = "FLEXDB.MEMWAL.FROZEN"
 )
 
-// flushChunkBudget bounds how long one chunk of a background flush holds
-// everyone else out.
+// flushChunkBudget is how long a chunk of a background flush goes on
+// starting new intervals. A chunk writes at least one interval, of up to
+// flexdbSparseIntervalCount keys, and that takes a millisecond or two; so
+// a chunk is one interval, and that is how long it holds the readers out.
 const flushChunkBudget = 500 * time.Microsecond
+
+// flushPauseMax bounds the turn that a background flush leaves readers
+// between two chunks (dbLocks.flusherMayPause).
+const flushPauseMax = 4 * flushChunkBudget
 
 // lockMaint takes the exclusive lock for an operation that works on
 // FlexSpace directly, and finishes any background flush first. Such an

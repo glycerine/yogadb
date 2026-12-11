@@ -58,6 +58,20 @@ type dbLocks struct {
 	// flushMu, so the flush runs next.
 	flushWaiting atomic.Bool
 
+	// gateWaiters counts the readers that found a sweep of the read
+	// stripes announced and have not yet got their stripe. Rule R1: no
+	// sweep of the read stripes starts while it is not zero. A reader
+	// let go at the end of a sweep needs longer to wake than a sweeper
+	// needs to start the next sweep, and without this rule only the
+	// mutex's own fairness, which in Go takes a millisecond to act, gets
+	// that reader in (formal/tla/StripedLock.tla).
+	gateWaiters atomic.Int32
+
+	// flushAwaited counts Views and maintenance operations waiting for
+	// flushMu, which is to say for a flush to finish. The flusher reads
+	// it between chunks (flusherMayPause).
+	flushAwaited atomic.Int32
+
 	// onWritersStopped, if set, runs each time the writers have been
 	// stopped (at the end of sweepW), before anyone relies on it.
 	onWritersStopped func()
@@ -121,11 +135,41 @@ func (l *dbLocks) unsweepW() {
 // sweepR stops every point read. Only the holder of flushMu calls it
 // (rule L2).
 func (l *dbLocks) sweepR() {
+	l.waitReadersIn()
 	l.sweepGate.Lock()
 	l.sweepPending.Store(true)
 	for i := range l.stripes {
 		l.stripes[i].mu.Lock()
 	}
+}
+
+// sweepRSawReaders is sweepR for the flusher, which wants to know whether
+// any reader was in its way: it reports whether a stripe was held.
+func (l *dbLocks) sweepRSawReaders() (readers bool) {
+	l.waitReadersIn()
+	l.sweepGate.Lock()
+	l.sweepPending.Store(true)
+	for i := range l.stripes {
+		if !l.stripes[i].mu.TryLock() {
+			readers = true
+			l.stripes[i].mu.Lock()
+		}
+	}
+	return readers
+}
+
+// flusherMayPause is for the flusher to call at the end of a chunk, with
+// the read stripes still held. A background flush is in nobody's way but
+// the readers', a chunk at a time. Rule R1 lets each reader that a chunk
+// held up take one stripe before the next chunk, and that is one read for
+// each chunk. So when its chunk held readers up, and nobody is waiting
+// for the flush to be over, the flusher leaves the readers a turn as long
+// as the chunk before its next one. Between chunks it holds flushMu and
+// nothing else, so the wait is in nobody's way (BetweenChunks in
+// formal/tla/NewLocking.tla). sawReaders is what sweepRSawReaders
+// returned.
+func (l *dbLocks) flusherMayPause(sawReaders bool) bool {
+	return (sawReaders || l.gateWaiters.Load() > 0) && l.flushAwaited.Load() == 0
 }
 
 func (l *dbLocks) unsweepR() {
@@ -140,7 +184,11 @@ func (l *dbLocks) unsweepR() {
 
 // lockRead takes one read stripe and returns its index for unlockRead.
 func (l *dbLocks) lockRead() uint32 {
-	if l.sweepPending.Load() {
+	// A reader that finds a sweep announced registers, and stays
+	// registered until it has its stripe (R1).
+	heldUp := l.sweepPending.Load()
+	if heldUp {
+		l.gateWaiters.Add(1)
 		l.sweepGate.Lock()
 		l.sweepGate.Unlock()
 	}
@@ -148,11 +196,31 @@ func (l *dbLocks) lockRead() uint32 {
 	for p := uint32(0); p < stripeProbes; p++ {
 		j := (i + p) & l.stripeMask
 		if l.stripes[j].mu.TryLock() {
+			if heldUp {
+				l.gateWaiters.Add(-1)
+			}
 			return j
 		}
 	}
 	l.stripes[i].mu.Lock()
+	if heldUp {
+		l.gateWaiters.Add(-1)
+	}
 	return i
+}
+
+// waitReadersIn is rule R1, for a sweeper of the read stripes before it
+// locks the gate: the readers that the last sweep held up go first. None
+// registers while no sweep is announced, so the wait is for those readers
+// to take a stripe each and no longer.
+func (l *dbLocks) waitReadersIn() {
+	for spins := 0; l.gateWaiters.Load() > 0; spins++ {
+		if spins < 20 {
+			runtime.Gosched()
+		} else {
+			time.Sleep(20 * time.Microsecond)
+		}
+	}
 }
 
 func (l *dbLocks) unlockRead(i uint32) {
@@ -218,7 +286,9 @@ func (l *dbLocks) lockView() {
 			l.viewMu.Unlock()
 			return
 		}
+		l.flushAwaited.Add(1)
 		l.flushMu.Lock()
+		l.flushAwaited.Add(-1)
 		if l.flushWaiting.Load() {
 			l.flushMu.Unlock()
 			l.viewMu.Unlock()
@@ -281,7 +351,9 @@ func (l *dbLocks) Lock() {
 	for {
 		l.waitNoFlushWaiting()
 		l.viewTurn.Lock()
+		l.flushAwaited.Add(1)
 		l.flushMu.Lock()
+		l.flushAwaited.Add(-1)
 		l.viewTurn.Unlock()
 		if !l.flushWaiting.Load() {
 			break

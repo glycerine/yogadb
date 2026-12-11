@@ -1285,6 +1285,10 @@ type FlexDB struct {
 	// writers read it; see refreshBelowMaybe.
 	belowMaybe atomic.Bool
 
+	// flushPauses counts the turns a background flush has left readers
+	// between its chunks (doFlush).
+	flushPauses atomic.Int64
+
 	// exclEpoch counts releases of the exclusive lock. sharedWritesOff
 	// is set, at each release, when writes have to take the exclusive
 	// lock (beginWrite), so a Put can tell before it holds anything.
@@ -6186,8 +6190,10 @@ func (db *FlexDB) doFlush() (err error) {
 
 	fz := db.frozen
 	for {
-		L.sweepR()
+		t0 := time.Now()
+		sawReaders := L.sweepRSawReaders()
 		done, err := db.flushMemtableChunk(fz, false, flushChunkBudget)
+		pause := L.flusherMayPause(sawReaders)
 		L.unsweepR()
 		if err != nil {
 			L.unlockFlush()
@@ -6196,7 +6202,13 @@ func (db *FlexDB) doFlush() (err error) {
 		if done {
 			break
 		}
-		runtime.Gosched()
+		if !pause {
+			runtime.Gosched()
+			continue
+		}
+		// The readers get as long as the chunk took them.
+		db.flushPauses.Add(1)
+		time.Sleep(min(time.Since(t0), flushPauseMax))
 	}
 	if err := db.finishFrozenFlush(); err != nil {
 		L.unlockFlush()

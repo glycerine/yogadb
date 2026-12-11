@@ -104,3 +104,111 @@ func TestFlushFairness_ReadersRunDuringFlush(t *testing.T) {
 		})
 	}
 }
+
+// Rule R1 of NEW_LOCKING.md: a sweep of the read stripes does not start
+// while a reader that the last sweep held up is still waiting. Without it
+// the second sweep below is taken before the reader has woken.
+func TestFlushFairness_SweepWaitsForHeldUpReader(t *testing.T) {
+	var l dbLocks
+	l.init()
+	for round := 0; round < 200; round++ {
+		l.sweepR()
+		var got atomic.Bool
+		done := make(chan struct{})
+		go func() {
+			i := l.lockRead() // finds the sweep announced
+			got.Store(true)
+			l.unlockRead(i)
+			close(done)
+		}()
+		for l.gateWaiters.Load() == 0 {
+			time.Sleep(10 * time.Microsecond)
+		}
+		l.unsweepR()
+		l.sweepR() // back to back
+		if !got.Load() {
+			t.Fatalf("round %d: a second sweep started before the reader that the first one held up had its stripe", round)
+		}
+		l.unsweepR()
+		<-done
+		if n := l.gateWaiters.Load(); n != 0 {
+			t.Fatalf("round %d: gateWaiters = %d with nobody waiting", round, n)
+		}
+	}
+}
+
+// With nobody reading, a background flush leaves no turns: it costs what
+// it did.
+func TestFlushFairness_NoPauseWhenIdle(t *testing.T) {
+	db, _ := flushFairnessDB(t, 100000)
+	defer db.Close()
+	panicOn(db.doFlush())
+	if db.frozen != nil {
+		t.Fatalf("the flush did not finish")
+	}
+	if n := db.flushPauses.Load(); n != 0 {
+		t.Fatalf("a flush with no readers left them %d turns, want 0", n)
+	}
+}
+
+// And when a View is waiting for the flush to be over, the flusher stops
+// leaving the readers turns: a flush, once started, finishes before any
+// View runs, so the View is waiting for all of it.
+func TestFlushFairness_NoPauseWhileViewWaits(t *testing.T) {
+	const n = 400000
+	db, keys := flushFairnessDB(t, n)
+	defer db.Close()
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() { // a reader, so that the flusher has someone to leave turns to
+		defer wg.Done()
+		for i := 0; !stop.Load(); i++ {
+			_, _, _, _, err := db.Get(keys[(i*7919)%n])
+			panicOn(err)
+		}
+	}()
+	flushed := make(chan error, 1)
+	go func() { flushed <- db.doFlush() }()
+	for db.flushPauses.Load() < 3 {
+		select {
+		case err := <-flushed:
+			t.Fatalf("the flush finished after %d turns, before the View could wait for it: %v", db.flushPauses.Load(), err)
+		default:
+			time.Sleep(50 * time.Microsecond)
+		}
+	}
+	viewed := make(chan int, 1)
+	go func() {
+		count := 0
+		panicOn(db.View(func(ro *ReadOnlyTx) error {
+			ro.Ascend("", func(key string, value []byte, vtyp uint64, hlc HLC) bool {
+				count++
+				return true
+			})
+			return nil
+		}))
+		viewed <- count
+	}()
+	for db.topMutRW.flushAwaited.Load() == 0 {
+		select {
+		case err := <-flushed:
+			t.Fatalf("the flush finished before the View waited for it: %v", err)
+		default:
+			time.Sleep(50 * time.Microsecond)
+		}
+	}
+	before := db.flushPauses.Load()
+	panicOn(<-flushed)
+	after := db.flushPauses.Load()
+	if got := <-viewed; got != n {
+		t.Fatalf("the View saw %d keys, want %d", got, n)
+	}
+	stop.Store(true)
+	wg.Wait()
+	// The flusher may have decided on one turn just before the View came.
+	if after-before > 1 {
+		t.Fatalf("the flusher left readers %d turns while a View waited for it, want at most 1 (it had left %d before)", after-before, before)
+	}
+	t.Logf("turns before the View waited: %d; after: %d", before, after-before)
+}

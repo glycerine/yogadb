@@ -92,6 +92,13 @@ Three flags, all atomic:
   operation takes `flushMu`, while it is set; one that finds it set just
   after taking `flushMu` releases and retries.
 
+Two counters, both atomic, neither on a fast path:
+
+- `gateWaiters`: the readers that found `sweepPending` set and do not yet
+  hold a stripe (rule R1).
+- `flushAwaited`: the Views and maintenance operations blocked on
+  `flushMu`. The flusher reads it between chunks (section 6).
+
 ### Lock rules
 
 - **L1 (order).** Locks are acquired in strictly increasing rank. Stripes
@@ -111,6 +118,15 @@ Three flags, all atomic:
   `viewMu`. A Put that cannot take a write stripe at once, and any
   operation whose first lock is `writeMu`, or `flushMu` for maintenance,
   holds `viewTurn` until it has that lock.
+- **R1 (readers' turn).** A reader that finds `sweepPending` set adds
+  itself to `gateWaiters` before it waits at `sweepGate`, and takes itself
+  off when it holds a stripe. A sweeper of the read stripes waits for
+  `gateWaiters` to be zero before it locks `sweepGate`. So the readers that
+  one sweep held up each get a stripe before the next sweep starts. None
+  registers while no sweep is announced, so the sweeper's wait ends.
+  Without R1 a reader let go at the end of a sweep has to wake before the
+  sweeper starts its next one, and loses; only the fairness of the mutex
+  then gets it in, which in Go acts after a millisecond of waiting.
 - **O1 (per-key order).** A writer holds its key's `shardMu` while it
   assigns the HLC, appends the MEMWAL record and inserts into the
   memtable. So for one key the HLC order, the MEMWAL order and the order
@@ -190,9 +206,10 @@ ordinary buffer again.
 
 ### Get
 
-1. If `sweepPending`: lock and unlock `sweepGate`.
+1. If `sweepPending`: add one to `gateWaiters`, then lock and unlock
+   `sweepGate`.
 2. Lock one read stripe (pseudo-random start, probe with `TryLock`, then
-   block).
+   block). If step 1 added to `gateWaiters`, take one off (R1).
 3. If the key's sub-table is non-empty: lock its `shardMu`, look up,
    unlock. If found, return it.
 4. Look up in the frozen memtable, then the lower layer.
@@ -231,8 +248,16 @@ took them. Go's `sync.Mutex` permits that.
    file (the old one is renamed); release both sweeps and `writeMu`.
 3. Build the sorted order of the frozen memtable without modifying it.
 4. For each chunk (one or more anchor groups, bounded by a time budget):
-   prepare it, then sweep the read stripes, install it into the lower
-   layer, apply its counter corrections, release the stripes.
+   prepare it, then sweep the read stripes (after R1's wait, as for every
+   sweep of them), install it into the lower layer, apply its counter
+   corrections, release the stripes. Between two chunks the flusher holds
+   `flushMu` and nothing else. If the chunk held readers up (a stripe was
+   held when the sweep began, or `gateWaiters` is not zero when it ends)
+   and `flushAwaited` is zero, the flusher waits as long as the chunk took
+   before the next one: R1 alone gives each waiting reader one read for
+   each chunk, and this gives them half the time. With no readers, or with
+   a View or a maintenance operation waiting for the flush to be over, it
+   goes straight on.
 5. Sweep the read stripes; flush dirty pages and sync the lower layer;
    clear the frozen pointer; release the stripes.
 6. Empty, fsync and delete the frozen generation's MEMWAL, so that a lost
@@ -300,7 +325,9 @@ are stopped, so everyone who reads them sees all of them.
 - A read-stripe sweep waits only for Gets that already hold a stripe. A
   write-stripe sweep waits only for Puts already in flight. New arrivals
   stand aside while the sweep's flag is set.
-- Gets stall for one chunk install at a time.
+- Gets stall for one chunk install at a time, and a Get that a chunk held
+  up runs before the next chunk (R1). While a background flush runs and
+  nobody waits for it to finish, readers have about half the time.
 - Puts stall for a rotation (one write-stripe sweep, one MEMWAL fsync, one
   read-stripe sweep), for an open view group, for an ordered Find, `Len`
   or Batch, and for maintenance. They do not stall for the flush.
@@ -325,9 +352,9 @@ See `formal/README.md` for how to run them and for the results.
 
 | File | Covers |
 |---|---|
-| `formal/tla/RWLock.tla`, `StripedLock.tla` | a stripe array refines a reader-writer lock; a sweep completes under weak fairness with its flag, and can starve without it |
+| `formal/tla/RWLock.tla`, `StripedLock.tla` | a stripe array refines a reader-writer lock; a sweep completes under weak fairness with its flag, and can starve without it; with R1 a registered reader is passed by at most one more sweep and reads with no strong fairness against sweepers, and without R1 it can be passed for ever |
 | `formal/tla/NewLocking.tla` | the protocol of sections 5–8 with interleaved concurrent writers, getters, a view group, an ordered Find, the flusher, maintenance and a crash |
-| `formal/lean/NewLocking/LockOrder.lean` | L1 with the L5 exception implies no deadlocked set of goroutines; every row of section 5 obeys L1 |
+| `formal/lean/NewLocking/LockOrder.lean` | L1 with the L5 exception implies no deadlocked set of goroutines; every row of section 5 obeys L1, with R1's wait as a ranked lock between the write stripes and `sweepGate` |
 | `formal/lean/NewLocking/Striped.lean` | a sweep excludes stripe holders, for any number of stripes |
 | `formal/lean/NewLocking/Layers.lean` | rotation, install and drop never change what readers see; the two-step Get is correct |
 | `formal/lean/NewLocking/Order.lean` | O1: per-key agreement between MEMWAL order and insert order is enough |
@@ -358,6 +385,11 @@ See `formal/README.md` for how to run them and for the results.
   Both are inside what the models treat as one atomic append; they are
   checked by `TestSharedWAL_ReplayMatchesMemtable` and the race detector.
 - A parallel flush.
+- How long anything takes. The models have no clock: they show that the
+  flusher's wait between chunks is safe (it is the flusher not having
+  taken its next step) and that R1 gets a waiting reader in, not what
+  share of the time readers get. `TestFlushFairness_ReadersRunDuringFlush`
+  measures that.
 - Performance. The stripe counts, the `TryLock` probe count, the chunk
   time budget and the rotation trigger (the 5s timer, plus a size
   threshold so a flush can start while Puts are still arriving) are to be
@@ -434,6 +466,8 @@ of one sub-table do not share. E is bounded by the alternation of section
 - The wormhole memtable's insert is not safe for more than one writer, so
   its writers take turns on one mutex in place of `shardMu`. Its readers
   are not affected.
-- The flusher installs chunks back to back, 500 microseconds each, and
-  yields between them. There is no rotation trigger by size yet.
+- A chunk of the flush is one interval of the lower layer (up to 2,000
+  keys), which takes a millisecond or two: the 500 microsecond budget is
+  only looked at between intervals. There is no rotation trigger by size
+  yet.
 
