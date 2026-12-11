@@ -76,7 +76,7 @@ may fail between chunks and retry (except `Safety_noabort`). Liveness runs:
 | `Safety_readers.cfg` | 1 writer, 1 getter, 1 viewer, 1 finder | 20,897,446 | pass |
 | `Safety_maint.cfg` | 1 writer, 1 getter, 1 viewer, 1 maintenance | 17,605,806 | pass |
 | `Safety_noabort.cfg` | as `Safety_readers`, adds `NoViewMidFlush` | 14,424,742 | pass |
-| `Safety_all.cfg` | 2 writers (one merging), 1 getter, 2 viewers, 1 finder, 1 maintenance | over 128 million | not finished when this was written; no violation so far |
+| `Safety_all.cfg` | 2 writers (one merging), 1 getter, 2 viewers, 1 finder, 1 maintenance | 378,943,286 | pass (depth 83, 44 minutes) |
 | `Live_views.cfg` | 1 writer, 2 viewers | 32,112 | pass |
 | `Live_finder.cfg` | 1 writer, 1 viewer, 1 finder | 34,950 | pass |
 | `Live_maint.cfg` | 1 writer, 1 getter, 1 viewer, 1 maintenance | 241,994 | pass |

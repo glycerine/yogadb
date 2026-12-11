@@ -1,8 +1,10 @@
 # NEW_LOCKING: replacing `topMutRW`
 
-Status: design, formally modelled (section 10 and `formal/README.md`). No
-Go code has been changed. This document is the specification the TLA+ and
-Lean work in `formal/` is written against.
+Status: implemented (`locks.go`, `memtable_shared.go`, `memtable_frozen.go`,
+`memtable_shard.go`), and formally modelled (section 10 and
+`formal/README.md`). This document is the specification the TLA+ and Lean
+work in `formal/` is written against. Section 14 has the measurements and
+lists where the code is more conservative than the design.
 
 ## 1. Problems this solves
 
@@ -50,8 +52,9 @@ Three layers, searched top-down. The first layer that has the key wins.
 | Frozen memtable | at most one; a former active memtable | nobody (immutable from rotation until dropped) |
 | Lower | FlexSpace: sparse index, anchors, cached pages, FlexTree, key bloom | flush install, maintenance |
 
-Each memtable has a generation number and its own MEMWAL file
-(`FLEXDB.MEMWAL.<generation>`).
+Each memtable has its own MEMWAL file. The active memtable's is
+`FLEXDB.MEMWAL`. Rotation renames it to `FLEXDB.MEMWAL.FROZEN` and starts a
+new `FLEXDB.MEMWAL`, so the two files are the two generations there can be.
 
 ## 4. Locks
 
@@ -70,7 +73,7 @@ one exception, the view group's exit (rule L5).
 | 6 | `sweepGate` | `sync.Mutex` | held for the duration of a read-stripe sweep. |
 | 7 | `stripes[S]` | padded `sync.Mutex` array | **read stripes.** A Get locks any one. A sweep locks all of them. |
 | 8 | `shardMu[64]` | padded `sync.Mutex` | one sub-table of the active memtable and its counters. |
-| 9 | leaf mutexes | `sync.Mutex` | `walMu` (the MEMWAL buffer and the HLC), `vlogMu` (the VLOG write buffer), interval-cache partitions, `pendingMu`. |
+| 9 | leaf mutexes | `sync.Mutex` | `walMu` (the MEMWAL spill buffer; see Put), `vlogMu` (the VLOG write buffer), the VLOG's `syncMu`, interval-cache partitions, `pendingMu`. Where two are held together the order is `syncMu` before `vlogMu`, `walMu` before `vlogMu`, and `pendingMu` before a cache partition. |
 
 `W` and `S` are powers of two, at least 2×GOMAXPROCS.
 
@@ -104,30 +107,33 @@ Three flags, all atomic:
   `viewMu`. A Put that cannot take a write stripe at once, and any
   operation whose first lock is `writeMu`, or `flushMu` for maintenance,
   holds `viewTurn` until it has that lock.
-- **O1 (per-key order).** A writer holds its key's `shardMu` from its
-  MEMWAL append through its memtable insert. The HLC is assigned under
-  `walMu`, at the append.
+- **O1 (per-key order).** A writer holds its key's `shardMu` while it
+  assigns the HLC, appends the MEMWAL record and inserts into the
+  memtable. So for one key the HLC order, the MEMWAL order and the order
+  of inserts are the same. Across keys the MEMWAL need not be in HLC
+  order.
 
 ## 5. What each operation takes
 
 | Operation | Locks, in order | Held for |
 |---|---|---|
-| Put, Delete | one write stripe; then `shardMu[h(key)]`, then `walMu` | the stripe for the Put; the shard for the append and insert |
-| Merge | one write stripe, one read stripe, `shardMu[h(key)]`, then `walMu` | the shard for the read, the callback, the append and the insert |
+| Put, Delete | for a large value, first one read stripe for the VLOG append and its fsync, released; then one write stripe; then `shardMu[h(key)]` | the write stripe for the MEMWAL append and the insert; the shard for the same |
+| Merge | one write stripe, one read stripe, `shardMu[h(key)]` | the shard for the read, the callback, the append and the insert |
 | Get, exact Find | one read stripe, then `shardMu[h(key)]` if that sub-table is non-empty | the Get; the shard only for the table lookup |
-| Ordered Find, `Len`, `LenBigSmall`, metrics, Batch commit | `viewTurn`, `writeMu`, write-stripe sweep, one read stripe | the operation |
+| Ordered Find, `Len`, `LenBigSmall`, metrics | `viewTurn`, `writeMu`, write-stripe sweep, one read stripe | the operation |
+| Writing out a full MEMWAL buffer | `viewTurn`, `writeMu`, write-stripe sweep | the write |
 | View, `BeginView`…`Close` | `viewTurn` (pass through), `viewMu`; the first View in also takes `flushMu`, `writeMu` and a write-stripe sweep on behalf of the group | the group's locks until the last View leaves |
 | Rotate (flusher only) | `flushMu`, `writeMu`, write-stripe sweep, read-stripe sweep | the swap; the outgoing MEMWAL is fsynced after the write-stripe sweep |
 | Flush install chunk | `flushMu`, read-stripe sweep | one chunk |
 | Drop frozen memtable | `flushMu`, read-stripe sweep | the pointer clear |
-| Maintenance: `Sync`, `Update`/WriteTx, vacuum, `MergeFrom`, snapshots, `Clear`, `DeleteRange`, `CheckIntegrity`, `Close`, everything before `AllowReads` | `viewTurn`, `flushMu`, `writeMu`, both sweeps | the operation |
+| Maintenance: `Sync`, `Update`/WriteTx, Batch commit, vacuum, `MergeFrom`, snapshots, `Clear`, `DeleteRange`, `CheckIntegrity`, `Close`, everything before `AllowReads` | `viewTurn`, `flushMu`, `writeMu`, both sweeps | the operation |
 
 What excludes what:
 
-- **Put against Put:** only the shard mutex of a shared sub-table, and
-  `walMu` for the length of one append.
+- **Put against Put:** only the shard mutex of a shared sub-table. The
+  MEMWAL append takes no mutex unless the buffer is full.
 - **Put against Get:** only the shard mutex.
-- **Put against View, ordered Find, Len, Batch, rotation, maintenance:**
+- **Put against View, ordered Find, Len, rotation, maintenance:**
   the write stripe it holds against their sweep.
 - **Get against rotation, install, drop, maintenance:** the read stripe it
   holds against their sweep.
@@ -146,24 +152,37 @@ unchanged.
 
 ### Put
 
-1. Fast path: if `wsweepPending` is clear, `TryLock` a write stripe
+1. If the value is large: lock one read stripe; append the value to the
+   VLOG under `vlogMu`; wait for an fsync that covers it (one fsync serves
+   every writer whose entry it covers); note the exclusive-lock epoch;
+   unlock the stripe. A write stripe held through an fsync would keep
+   every View waiting for it. A read stripe keeps out only the flush's
+   installs and maintenance.
+2. Fast path: if `wsweepPending` is clear, `TryLock` a write stripe
    (pseudo-random start, a few probes). Slow path otherwise: lock
    `viewTurn`; lock and unlock `wsweepGate`; lock a write stripe; unlock
    `viewTurn`.
-2. If the active memtable is at capacity: unlock the stripe, signal the
-   flusher, wait until there is room, go to 1 (rule L3). With background
-   flush disabled, do a `Sync` instead of waiting.
-3. If the value is large, append it to the VLOG under `vlogMu`.
-4. Lock `shardMu[h(key)]`.
-5. Under `walMu`: assign the HLC and append the record to the active
-   MEMWAL buffer.
-6. Insert into the sub-table; update its counters (section 8).
-7. Unlock the shard. If this Put must be durable, fsync the MEMWAL under
-   `walMu`. Unlock the stripe.
+3. If the active memtable is at capacity: unlock the stripe, flush it
+   under the maintenance lock (which waits for a flush that is under way),
+   go to 2 (rule L3).
+4. If the exclusive-lock epoch has changed since step 1, maintenance may
+   have rewritten the VLOG: append the value again.
+5. Lock `shardMu[h(key)]`.
+6. Assign the HLC. Encode the MEMWAL record in a buffer that belongs to
+   the write stripe. Append it by moving the buffer's length with a
+   compare-and-swap and copying the record into the bytes obtained. If it
+   does not fit, close the buffer and append to the spill buffer under
+   `walMu`; every later record then goes there too, so the order of the
+   records is the order of the appends.
+7. Insert into the sub-table. Count the write (section 8); this tests and
+   updates the key bloom filter, which is safe for concurrent use.
+8. Unlock the shard. Unlock the stripe. If step 6 spilled: stop the
+   writers (`writeMu`, write-stripe sweep) and write the buffer to the
+   MEMWAL file.
 
-A Put reads nothing from the frozen or lower layers. The bloom-filter test
-that today decides whether to record a pending key moves to the code that
-resolves pending keys, which holds a read stripe.
+A Put reads nothing from the frozen or lower layers. Everything else that
+touches the MEMWAL buffer does so with the writers stopped, when it is an
+ordinary buffer again.
 
 ### Get
 
@@ -204,16 +223,17 @@ took them. Go's `sync.Mutex` permits that.
 2. If there is no frozen memtable and the active one is non-empty,
    **rotate**: lock `writeMu`; sweep the write stripes; flush and fsync
    the active MEMWAL; sweep the read stripes; make the active memtable the
-   frozen one and install an empty active memtable with a new generation
-   and a new MEMWAL file; release both sweeps and `writeMu`; wake writers
-   waiting for room.
+   frozen one and install an empty active memtable with a new MEMWAL
+   file (the old one is renamed); release both sweeps and `writeMu`.
 3. Build the sorted order of the frozen memtable without modifying it.
 4. For each chunk (one or more anchor groups, bounded by a time budget):
    prepare it, then sweep the read stripes, install it into the lower
    layer, apply its counter corrections, release the stripes.
-5. Flush dirty pages and sync the lower layer.
-6. Sweep the read stripes; clear the frozen pointer; release them.
-7. Delete the frozen generation's MEMWAL.
+5. Sweep the read stripes; flush dirty pages and sync the lower layer;
+   clear the frozen pointer; release the stripes.
+6. Empty, fsync and delete the frozen generation's MEMWAL, so that a lost
+   unlink leaves an empty file and never a stale generation.
+7. Keep the memtable for the next rotation.
 8. Unlock `flushMu`.
 
 If a chunk fails, the flusher unlocks `flushMu` and retries later from the
@@ -234,12 +254,13 @@ installed entry is identical to the frozen entry it came from.
 
 Durability rules:
 
-- **W1.** One MEMWAL file per generation.
+- **W1.** One MEMWAL file per generation: `FLEXDB.MEMWAL` for the active
+  one, `FLEXDB.MEMWAL.FROZEN` for the frozen one.
 - **W2.** Rotation fsyncs the outgoing MEMWAL before the swap. So a frozen
   memtable's MEMWAL is always completely durable.
 - **W3.** A generation's MEMWAL is deleted only after a lower-layer sync
   that includes every one of its entries.
-- **W4.** Recovery replays MEMWAL files in increasing generation order.
+- **W4.** Recovery replays the frozen MEMWAL, then the active one.
 
 The write history is the order of records in the MEMWAL. Rule O1 makes
 that order agree, key by key, with the order of memtable inserts, so
@@ -264,8 +285,11 @@ small and byte counters use other weights):
   `w` of its lower entry. `Len` stops the writers and holds a read stripe
   to read these consistently.
 
-Each sub-table of the active memtable keeps its own share of the stored
-counter under its `shardMu`.
+The stored counters are atomics: concurrent writers and the flush's
+installs both add to them. Each sub-table keeps, under its `shardMu`, the
+list of its keys that still owe a correction and its share of the
+memtable's size; both are gathered into the memtable each time the writers
+are stopped, so everyone who reads them sees all of them.
 
 ## 9. Contention and liveness
 
@@ -286,9 +310,10 @@ counter under its `shardMu`.
   it waits for `flushMu`, so Puts continue.
 - The flusher waits only for the view group or maintenance operation that
   was already admitted when it set `flushWaiting`.
-- Every writer appends under one `walMu`. That, and the single flusher
-  (about 1.3 million distinct keys per second on one core), are the
-  remaining ceilings on write throughput.
+- Writers share the MEMWAL buffer's length (one compare-and-swap each),
+  the HLC, and the single flusher (about 1.3 million distinct keys per
+  second on one core). Those are the remaining ceilings on write
+  throughput.
 
 ## 10. Formal models
 
@@ -311,8 +336,8 @@ See `formal/README.md` for how to run them and for the results.
   (when a writer is waiting, as with `sync.RWMutex` today).
 - `db.Get` inside a View no longer risks deadlock. `db.Put` inside a View
   still deadlocks.
-- Ordered `Find`, `Len`, metrics and Batch commits stop the writers and
-  wait for an open view group.
+- Ordered `Find`, `Len` and metrics stop the writers and wait for an open
+  view group.
 - Two Puts to different keys may reach the MEMWAL in one order and become
   visible in the other. Two Puts to the same key never do.
 - A Merge callback runs while its key's `shardMu` is held, and must not
@@ -325,8 +350,9 @@ See `formal/README.md` for how to run them and for the results.
   hand-off: all are maintenance-class and keep today's logic.
 - Go memory-model questions inside one component. Each needs its own leaf
   mutex or atomic, checked with the race detector.
-- Group commit for fsynced Puts. A durable Put fsyncs under `walMu`, so
-  durable Puts still serialize at the fsync.
+- The lock-free MEMWAL append and the VLOG group commit of section 6.
+  Both are inside what the models treat as one atomic append; they are
+  checked by `TestSharedWAL_ReplayMatchesMemtable` and the race detector.
 - A parallel flush.
 - Performance. The stripe counts, the `TryLock` probe count, the chunk
   time budget and the rotation trigger (the 5s timer, plus a size
@@ -344,3 +370,62 @@ Each step is shippable and keeps the full test suite green.
    convoy table in section 1 is the acceptance test.
 4. Let Put, Delete and Merge take a single write stripe instead: concurrent
    writers. YCSB workloads A, E and F are the acceptance test.
+
+All four steps are done.
+
+## 14. As implemented
+
+### Measurements
+
+48 CPUs, Go 1.27. "Before" is commit 67a33c9, the last one with the
+`sync.RWMutex`.
+
+Hot Puts against hot Gets, 100,000 keys, 32-byte values, 3 seconds
+(the convoy of section 1):
+
+| Writers | Readers | Puts/s before | Puts/s now | Gets/s before | Gets/s now |
+|---|---|---|---|---|---|
+| 1 | 0 | 2.92M | 2.78M | | |
+| 1 | 4 | 232k | 1.53M | 0.97M | 9.6M |
+| 1 | 47 | 12k | 1.06M | 1.2M | 50.6M |
+| 8 | 0 | 1.35M | 2.99M | | |
+| 8 | 4 | 184k | 3.10M | 0.80M | 6.6M |
+| 8 | 47 | 12k | 2.82M | 1.18M | 40.6M |
+
+The same with 4,000,000 keys for 16 seconds, so that every 5-second flush
+installs millions of entries: 8 writers and 47 readers did 10.9k Puts/s
+and 0.86M Gets/s before, and do 2.46M Puts/s and 22.4M Gets/s now. With
+no writer the 47 readers do 53M Gets/s.
+
+`yogabench ycsb`, 48 threads, 5,000,000 keys, `udb` sizes (127-byte values,
+so every Put appends to the VLOG and waits for its fsync):
+
+| Workload | ops/s before | ops/s now |
+|---|---|---|
+| A: 50% Get, 50% Put | 6.4k | 64k to 91k |
+| B: 95% Get, 5% Put | 50k | 400k |
+| C: Get | 837k | 841k |
+| D: 95% Get, 5% Put, latest keys | 326k | 3.28M |
+| E: 95% scan in a View, 5% Put | 16k | 60k |
+| F: 50% Get, 50% Merge | 6.4k | 45k |
+
+A, B and F are bounded by the VLOG fsync, which concurrent Puts now share.
+F shares less: a Merge fsyncs while it holds its key's `shardMu`, so Merges
+of one sub-table do not share. E is bounded by the alternation of section
+9: each Put drains the open view group.
+
+### Where the code is more conservative than the design
+
+- Batch commit and WriteTx take the maintenance lock, so they wait for a
+  whole flush. Section 5 once listed Batch commit with ordered Find.
+- With auto-vacuum configured, and during a snapshot or a restore, Put,
+  Delete and Merge take the maintenance lock too. The auto-vacuum trigger
+  is evaluated, and the lock handed to the vacuum, by an exclusive holder.
+- A full active memtable is flushed inline under the maintenance lock. The
+  design has the writer wait for the flusher instead.
+- The wormhole memtable's insert is not safe for more than one writer, so
+  its writers take turns on one mutex in place of `shardMu`. Its readers
+  are not affected.
+- The flusher installs chunks back to back, 500 microseconds each, and
+  yields between them. There is no rotation trigger by size yet.
+
