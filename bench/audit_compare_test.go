@@ -105,13 +105,13 @@ var auditEngines = []string{"YogaDB bulk-then-AllowReads", "YogaDB online RW nof
 
 func auditTable(t *testing.T, out *strings.Builder, name, vdesc string, keys, vals, newVals [][]byte) {
 	fmt.Fprintf(out, "\n### %d keys x 21B/%s\n\n", len(keys), vdesc)
-	fmt.Fprintf(out, "| Engine / Mode | Insert | Disk Pre -> Post | Compact | ScanCnt | ScanKV | RandGet | OnlinePut |\n")
-	fmt.Fprintf(out, "|---|---|---|---|---|---|---|---|\n")
+	fmt.Fprintf(out, "| Engine / Mode | Insert | Disk Pre -> Post | Compact | ScanCnt | ScanKV | RandGet | OnlinePut | Disk after Puts |\n")
+	fmt.Fprintf(out, "|---|---|---|---|---|---|---|---|---|\n")
 	for _, eng := range auditEngines {
 		r := auditRun(t, eng, keys, vals, newVals)
-		fmt.Fprintf(out, "| %s | %s | %.2fM -> %.2fM | %s | %.1f ns | %.1f ns | %s | %s |\n",
+		fmt.Fprintf(out, "| %s | %s | %.2fM -> %.2fM | %s | %.1f ns | %.1f ns | %s | %s | %.2fM |\n",
 			eng, r.insert.Round(time.Millisecond), r.pre/(1<<20), r.post/(1<<20), r.compact.Round(time.Millisecond),
-			r.scanCnt, r.scanKV, r.randGet.Round(time.Nanosecond), r.onlinePut.Round(time.Nanosecond))
+			r.scanCnt, r.scanKV, r.randGet.Round(time.Nanosecond), r.onlinePut.Round(time.Nanosecond), r.afterPuts/(1<<20))
 		t.Logf("%s %s done", name, eng)
 	}
 }
@@ -121,9 +121,15 @@ type auditResult struct {
 	pre, post          float64
 	scanCnt, scanKV    float64
 	randGet, onlinePut time.Duration
+	afterPuts          float64 // directory size after the OnlinePut phase
 }
 
 const auditOps = 100_000
+
+// auditPutOps is the OnlinePut write count: at least 1M (and at least the
+// key count), so the phase runs well past YogaDB's memtable and caches and
+// into the regime of steady-state flushing and compaction.
+func auditPutOps(n int) int { return max(1_000_000, n) }
 
 func auditRun(t *testing.T, eng string, keys, vals, newVals [][]byte) (r auditResult) {
 	dir := t.TempDir()
@@ -202,13 +208,16 @@ func auditRun(t *testing.T, eng string, keys, vals, newVals [][]byte) (r auditRe
 		}
 		r.randGet = time.Since(t0) / auditOps
 
+		puts := auditPutOps(n)
 		t0 = time.Now()
-		for i := 0; i < auditOps; i++ {
+		for i := 0; i < puts; i++ {
 			j := probe(i + n/2)
 			_, err := db.Put(string(keys[j]), newVals[j], 0)
 			panicOn(err)
 		}
-		r.onlinePut = time.Since(t0) / auditOps
+		panicOn(db.Sync()) // count the deferred flush work
+		r.onlinePut = time.Since(t0) / time.Duration(puts)
+		r.afterPuts = auditDirSize(dir)
 		return
 	}
 
@@ -278,11 +287,14 @@ func auditRun(t *testing.T, eng string, keys, vals, newVals [][]byte) (r auditRe
 	r.randGet = time.Since(t0) / auditOps
 
 	t0 = time.Now()
-	for i := 0; i < auditOps; i++ {
+	puts := auditPutOps(n)
+	for i := 0; i < puts; i++ {
 		j := probe(i + n/2)
 		panicOn(db.Set(keys[j], newVals[j]))
 	}
-	r.onlinePut = time.Since(t0) / auditOps
+	panicOn(db.Checkpoint()) // count the deferred flush work
+	r.onlinePut = time.Since(t0) / time.Duration(puts)
+	r.afterPuts = auditDirSize(dir)
 	return
 }
 
