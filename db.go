@@ -643,6 +643,16 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 		}
 	}
 
+	// A batch that fits in the memtable, whose MEMWAL records are already
+	// appended, goes into the memtable in one step, on several cores; the
+	// loop below then does the rest for each entry with what its put
+	// returned.
+	var batchRes []memPutResult
+	if batchWalAppended && !useBulkInitial && x {
+		batchRes = mt.putBatchX(s.puts)
+		defer mt.releaseBatchResults(batchRes)
+	}
+
 	largeLookupIdx := 0
 	for idx := 0; idx < len(s.puts); idx++ {
 
@@ -691,9 +701,12 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 		}
 		var old KV
 		var replaced bool
-		if useBulkInitial {
+		switch {
+		case batchRes != nil:
+			old, replaced = batchRes[idx].old, batchRes[idx].replaced
+		case useBulkInitial:
 			old, replaced = mt.putBulk(putKV)
-		} else {
+		default:
 			old, replaced = mt.put(putKV, x)
 		}
 		mt.empty.Store(false)

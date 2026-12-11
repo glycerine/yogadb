@@ -2,9 +2,12 @@ package yogadb
 
 import (
 	"math"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/cespare/xxhash/v2"
 )
@@ -103,6 +106,114 @@ func (m *memtable) shardsPut(kv KV, x bool) (old KV, replaced bool) {
 	}
 	m.ordDirty.Store(true)
 	return old, replaced
+}
+
+// memPutResult is what put returned for one entry of a batch.
+type memPutResult struct {
+	old      KV
+	replaced bool
+}
+
+// memBatchParallelPuts is the smallest batch putBatchX splits among cores.
+const memBatchParallelPuts = 1024
+
+// putBatchX puts a batch of entries, as put(kv, true) for each in order
+// would, and returns what each put returned. The caller has exclusive
+// access, and the memtable has room for the batch. A large batch is put
+// on several cores, each taking whole sub-tables: a key always goes to
+// the same sub-table, so for each key its writes still happen in batch
+// order. Adding ascending new keys to the end of the ordered index (see
+// shardsPut) depends on the order of all the keys, so that is done after,
+// in batch order, with the slots the keys got. The caller hands the
+// results back with releaseBatchResults when it is done with them.
+func (m *memtable) putBatchX(puts []KV) []memPutResult {
+	n := len(puts)
+	res := m.batchRes[:0]
+	if cap(res) < n {
+		res = make([]memPutResult, n)
+	}
+	res = res[:n]
+	if m.kind != MemtableKeyStable || n < memBatchParallelPuts {
+		for i, kv := range puts {
+			res[i].old, res[i].replaced = m.put(kv, true)
+		}
+		return res
+	}
+	hs := m.batchHashes[:0]
+	if cap(hs) < n {
+		hs = make([]uint64, n)
+	}
+	hs = hs[:n]
+	slots := m.batchSlots[:0]
+	if cap(slots) < n {
+		slots = make([]uint32, n)
+	}
+	slots = slots[:n]
+	for i := range puts {
+		hs[i] = xxhash.Sum64String(puts[i].Key)
+	}
+
+	workers := min(runtime.GOMAXPROCS(0), 8, memShardCount)
+	var size atomic.Int64
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			var d int64
+			for i := range puts {
+				shi := memShardOf(hs[i])
+				if shi%workers != w {
+					continue
+				}
+				ks := &m.shards[shi].ks
+				old, replaced := ks.setH(puts[i], hs[i], true)
+				res[i] = memPutResult{old: old, replaced: replaced}
+				slots[i] = uint32(len(ks.kvs) - 1)
+				d += int64(kvSizeApprox(&puts[i]))
+				if replaced {
+					d -= int64(kvSizeApprox(&old))
+				}
+			}
+			size.Add(d)
+		}(w)
+	}
+	wg.Wait()
+	if m.size.Add(size.Load()) <= 0 {
+		panicf("bad: memtable with some content should have size(%v) > 0", m.size.Load())
+	}
+
+	// The ordered index, as shardsPut would have kept it, key by key.
+	for i := range puts {
+		if res[i].replaced {
+			continue
+		}
+		if m.ordDirty.Load() {
+			break
+		}
+		shi := memShardOf(hs[i])
+		sh := m.shards[shi]
+		key := puts[i].Key
+		if sh.merged == int(slots[i]) && (len(m.ord) == 0 || m.ordKey(m.ord[len(m.ord)-1]) < key) {
+			m.ord = append(m.ord, memOrdEnt{pfx: keyStablePrefix(key), sh: uint32(shi), slot: slots[i]})
+			sh.merged = int(slots[i]) + 1
+			continue
+		}
+		m.ordDirty.Store(true)
+	}
+	m.batchHashes, m.batchSlots = hs, slots
+	return res
+}
+
+// releaseBatchResults keeps res for the next batch, cleared of the old KVs
+// it holds, unless it is very large.
+func (m *memtable) releaseBatchResults(res []memPutResult) {
+	clear(res)
+	if cap(res) > 1<<16 {
+		m.batchRes = nil
+		return
+	}
+	m.batchRes = res[:0]
 }
 
 func (m *memtable) shardsGet(key string, x bool) (KV, bool) {
