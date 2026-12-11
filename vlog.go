@@ -106,6 +106,13 @@ type valueLog struct {
 	// scan's readahead buffer never serves bytes from a previous file.
 	gen atomic.Int64
 
+	// Group commit for concurrent writers (appendDedupGroupSync): every
+	// byte below syncedTo has been fsynced, and syncMu, taken before mu,
+	// lets one fsync run at a time. syncedTo is reset when the file is
+	// replaced, and each time the exclusive FlexDB lock is released.
+	syncMu   sync.Mutex
+	syncedTo atomic.Int64
+
 	batchBuf       []byte
 	batchB3s       [][32]byte
 	batchDedup     []bool
@@ -346,6 +353,51 @@ func (vl *valueLog) appendDedupAndSync(value []byte, hlc HLC, oldVP VPtr, skipSy
 		defer vl.mu.Unlock()
 	}
 	return vl.appendDedupAndSyncLocked(value, hlc, oldVP, skipSync, newB3)
+}
+
+// appendDedupGroupSync is appendDedupAndSync for one of many concurrent
+// writers. The append is under mu; the fsync is not, and one fsync serves
+// every writer whose entry it covers, so N writers cost about one fsync
+// instead of N in turn.
+func (vl *valueLog) appendDedupGroupSync(value []byte, hlc HLC, oldVP VPtr, skipSync bool) (VPtr, bool, error) {
+	newB3 := blake3checksum32(value)
+	vl.mu.Lock()
+	vp, reused, err := vl.appendDedupAndSyncLocked(value, hlc, oldVP, true, newB3)
+	end := vl.tail
+	vl.mu.Unlock()
+	if err != nil || reused || skipSync {
+		return vp, reused, err
+	}
+	if err := vl.syncThrough(end); err != nil {
+		return vp, false, fmt.Errorf("vlog: sync: %w", err)
+	}
+	return vp, false, nil
+}
+
+// syncThrough returns once every byte below end has been fsynced.
+func (vl *valueLog) syncThrough(end int64) error {
+	if vl.syncedTo.Load() >= end {
+		return nil
+	}
+	vl.syncMu.Lock()
+	defer vl.syncMu.Unlock()
+	if vl.syncedTo.Load() >= end {
+		return nil // an fsync that started after our append covered it
+	}
+	vl.mu.Lock()
+	err := vl.flushBufLocked()
+	target := vl.tail
+	fd := vl.fd
+	vl.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if err := fd.Sync(); err != nil {
+		return err
+	}
+	atomic.AddInt64(&vl.VLOGFsyncs, 1)
+	vl.syncedTo.Store(target) // only the holder of syncMu raises it
+	return nil
 }
 
 func (vl *valueLog) appendDedupAndSyncLocked(value []byte, hlc HLC, oldVP VPtr, skipSync bool, newB3 [32]byte) (VPtr, bool, error) {
@@ -766,6 +818,7 @@ func (vl *valueLog) reopen(path string) error {
 	}
 	vl.fd = fd
 	vl.tail = fi.Size()
+	vl.syncedTo.Store(0)
 	vl.gen.Store(vlogGenCounter.Add(1))
 	vl.wbuf = vl.wbuf[:0]
 	vl.wbufOff.Store(vl.tail)

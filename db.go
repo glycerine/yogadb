@@ -1804,7 +1804,15 @@ func openFlexEngine(path string, cfg Config, fs vfs.FS, passive bool) (*FlexDB, 
 			m.walResume()
 		}
 	}
-	db.topMutRW.beforeUnlock = db.refreshBelowMaybe
+	db.topMutRW.beforeUnlock = func() {
+		db.refreshBelowMaybe()
+		// An exclusive holder may have replaced, truncated or renumbered
+		// the VLOG: forget what the concurrent writers' group commit
+		// knew to be synced. It costs them one fsync.
+		if vl := db.vlog; vl != nil {
+			vl.syncedTo.Store(0)
+		}
+	}
 	db.cache.db = db
 	for i := range db.cache.partitions {
 		db.cache.partitions[i].db = db

@@ -395,7 +395,7 @@ func (db *FlexDB) sharedBuildKV(m *memtable, key string, h uint64, value []byte,
 		// The HLC in a VLOG header is not authoritative (vlog.go, "HLC
 		// STALENESS IN VLOG HEADERS"); the write's own is assigned with
 		// its MEMWAL record.
-		vp, _, err := db.vlog.appendDedupAndSync(value, db.hlc.CreateSendOrLocalEvent(), oldVP, db.cfg.OmitMemWalFsync, x)
+		vp, _, err := db.vlog.appendDedupGroupSync(value, db.hlc.CreateSendOrLocalEvent(), oldVP, db.cfg.OmitMemWalFsync)
 		if err != nil {
 			return KV{}, fmt.Errorf("flexdb: vlog append: %w", err)
 		}
