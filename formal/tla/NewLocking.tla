@@ -1,7 +1,8 @@
 ----------------------------- MODULE NewLocking -----------------------------
 (* The locking protocol of NEW_LOCKING.md, sections 5 to 8.                *)
 (*                                                                         *)
-(* Threads: concurrent writers (Put/Delete), getters (Get), viewers        *)
+(* Threads: concurrent writers (Put/Delete, and Merge for the writers in   *)
+(* Mergers), getters (Get), viewers                                        *)
 (* (View, sharing a view group), finders (ordered Find, Len, and every     *)
 (* other short operation that stops the writers), one flusher,             *)
 (* maintenance (Sync and every other take-everything operation), and one   *)
@@ -23,7 +24,7 @@
 (* FALSE seeds a bug, to confirm that the model can see it.                *)
 EXTENDS Integers, Sequences, FiniteSets
 
-CONSTANTS Writers, Getters, Viewers, Finders, Maints, Flusher, Group,
+CONSTANTS Writers, Mergers, Getters, Viewers, Finders, Maints, Flusher, Group,
           Keys, MaxPuts, Cap, None,
           WaitRoomReleasesStripe,  \* L3: hold nothing while waiting for room
           SyncWalAtRotate,         \* W2: fsync the outgoing MEMWAL at rotation
@@ -33,6 +34,7 @@ CONSTANTS Writers, Getters, Viewers, Finders, Maints, Flusher, Group,
           CountAgainstActiveOnly,  \* C1: a Put never counts against the frozen layer
           HoldShardAcrossWal,      \* O1: shard lock held from MEMWAL append to insert
           RotateSweepsWriters,     \* rotation waits for in-flight writers
+          MergeHoldsShard,         \* a Merge keeps its shard lock from read to insert
           UseTurnstile,            \* T1: the viewTurn mutex
           AllowAbort               \* a flush may fail between chunks and retry
 
@@ -66,6 +68,7 @@ VARIABLES
   acked,         \* highest write reported durable to a caller (ghost)
   started,       \* writes started (bounds the model)
   tkey, tent,    \* per-thread key and entry
+  tread,         \* [writer -> what its Merge read]
   gseen,         \* [getter -> values its key held during the Get] (ghost)
   snap,          \* [viewer or finder -> layers as first read] (ghost)
   crashed, recovered,
@@ -79,7 +82,7 @@ MiscVars  == <<flushWaiting, shardMu>>
 DataVars  == <<active, activeN, frozen, frozenPresent, frozenLeft, lower, C>>
 DurVars   == <<walA, walASynced, walF, walFSynced, lowerDur, pendingInst>>
 GhostVars == <<hist, acked, gseen, snap, recovered, overtook>>
-LocalVars == <<started, tkey, tent>>
+LocalVars == <<started, tkey, tent, tread>>
 
 vars == <<pc, crashed, GateVars, BigVars, WSVars, RSVars, MiscVars, DataVars,
           DurVars, GhostVars, LocalVars>>
@@ -130,6 +133,7 @@ Init ==
   /\ hist = <<>> /\ acked = 0 /\ started = 0
   /\ tkey = [t \in Threads |-> None]
   /\ tent = [t \in Threads |-> NoEnt]
+  /\ tread = [w \in Writers |-> NoEnt]
   /\ gseen = [g \in Getters |-> {}]
   /\ snap = [t \in Viewers \cup Finders |-> <<>>]
   /\ crashed = FALSE /\ recovered = Empty
@@ -159,7 +163,7 @@ WStart(w) ==
         /\ wstripeR' = wstripeR
         /\ Goto(w, "w_turn")
   /\ UNCHANGED <<crashed, GateVars, BigVars, wstripeX, wsweepPending, RSVars,
-                 MiscVars, DataVars, DurVars, GhostVars, tkey, tent>>
+                 MiscVars, DataVars, DurVars, GhostVars, tkey, tent, tread>>
 
 WTurn(w) ==
   /\ pc[w] = "w_turn"
@@ -193,10 +197,11 @@ WCheck(w) ==
        ELSE /\ \E k \in Keys, lv \in BOOLEAN :
                  /\ tkey' = [tkey EXCEPT ![w] = k]
                  /\ tent' = [tent EXCEPT ![w] = [ver |-> 0, live |-> lv]]
-            /\ Goto(w, IF HoldShardAcrossWal THEN "w_shard" ELSE "w_wal")
+            /\ Goto(w, IF w \in Mergers THEN "w_rstripe"
+                        ELSE IF HoldShardAcrossWal THEN "w_shard" ELSE "w_wal")
             /\ UNCHANGED <<wstripeR, started>>
   /\ UNCHANGED <<crashed, GateVars, BigVars, wstripeX, wsweepPending, RSVars,
-                 MiscVars, DataVars, DurVars, GhostVars>>
+                 MiscVars, DataVars, DurVars, GhostVars, tread>>
 
 WRoom(w) ==
   /\ activeN < Cap
@@ -205,13 +210,33 @@ WRoom(w) ==
   /\ UNCHANGED <<crashed, GateVars, BigVars, WSVars, RSVars, MiscVars,
                  DataVars, DurVars, GhostVars, LocalVars>>
 
+\* A Merge reads the lower layer, so it also takes a read stripe.
+WRStripe(w) ==
+  /\ pc[w] = "w_rstripe" /\ CanShare
+  /\ stripeR' = stripeR \cup {w}
+  /\ Goto(w, "w_shard")
+  /\ UNCHANGED <<crashed, GateVars, BigVars, WSVars, stripeX, sweepPending,
+                 MiscVars, DataVars, DurVars, GhostVars, LocalVars>>
+
 WShard(w) ==
-  /\ pc[w] = "w_shard"
+  /\ pc[w] \in {"w_shard", "w_shard2"}
   /\ shardMu[tkey[w]] = None
   /\ shardMu' = [shardMu EXCEPT ![tkey[w]] = w]
-  /\ Goto(w, IF HoldShardAcrossWal THEN "w_wal" ELSE "w_ins")
+  /\ Goto(w, IF pc[w] = "w_shard" /\ w \in Mergers THEN "w_mread"
+              ELSE IF HoldShardAcrossWal THEN "w_wal" ELSE "w_ins")
   /\ UNCHANGED <<crashed, GateVars, BigVars, WSVars, RSVars, flushWaiting,
                  DataVars, DurVars, GhostVars, LocalVars>>
+
+\* A Merge reads its key's current value under the shard lock. The bug
+\* variant drops the shard lock between this read and the write.
+WMRead(w) ==
+  /\ pc[w] = "w_mread"
+  /\ tread' = [tread EXCEPT ![w] = View(tkey[w])]
+  /\ IF MergeHoldsShard
+       THEN shardMu' = shardMu /\ Goto(w, "w_wal")
+       ELSE shardMu' = [shardMu EXCEPT ![tkey[w]] = None] /\ Goto(w, "w_shard2")
+  /\ UNCHANGED <<crashed, GateVars, BigVars, WSVars, RSVars, flushWaiting,
+                 DataVars, DurVars, GhostVars, started, tkey, tent>>
 
 \* Under the MEMWAL mutex: assign the version (the HLC) and append.
 \* O1: in the design the writer already holds its shard lock here.
@@ -225,7 +250,7 @@ WWal(w) ==
   /\ UNCHANGED <<crashed, GateVars, BigVars, WSVars, RSVars, MiscVars,
                  DataVars, walASynced, walF, walFSynced, lowerDur,
                  pendingInst, acked, gseen, snap, recovered, overtook,
-                 started, tkey>>
+                 started, tkey, tread>>
 
 \* C1. The bug variant also subtracts a frozen entry it replaces.
 PutDelta(k, e) ==
@@ -253,15 +278,18 @@ WRelease(w) ==
   /\ \/ UNCHANGED <<walASynced, acked>>
      \/ walASynced' = Len(walA) /\ acked' = Max(acked, tent[w].ver)
   /\ wstripeR' = wstripeR \ {w}
+  /\ stripeR' = stripeR \ {w}
   /\ tkey' = [tkey EXCEPT ![w] = None] /\ tent' = [tent EXCEPT ![w] = NoEnt]
+  /\ tread' = [tread EXCEPT ![w] = NoEnt]
   /\ Goto(w, "idle")
-  /\ UNCHANGED <<crashed, GateVars, BigVars, wstripeX, wsweepPending, RSVars,
-                 MiscVars, DataVars, walA, walF, walFSynced, lowerDur,
-                 pendingInst, hist, gseen, snap, recovered, overtook,
-                 started>>
+  /\ UNCHANGED <<crashed, GateVars, BigVars, wstripeX, wsweepPending,
+                 stripeX, sweepPending, MiscVars, DataVars, walA, walF,
+                 walFSynced, lowerDur, pendingInst, hist, gseen, snap,
+                 recovered, overtook, started>>
 
 WriterNext(w) == WStart(w) \/ WTurn(w) \/ WGate(w) \/ WCheck(w) \/ WRoom(w)
-                 \/ WShard(w) \/ WWal(w) \/ WInsert(w) \/ WRelease(w)
+                 \/ WRStripe(w) \/ WShard(w) \/ WMRead(w) \/ WWal(w)
+                 \/ WInsert(w) \/ WRelease(w)
 
 -----------------------------------------------------------------------------
 (* Getter.                                                                 *)
@@ -275,7 +303,7 @@ GStart(g) ==
   /\ Goto(g, "g_shard")
   /\ UNCHANGED <<crashed, GateVars, BigVars, WSVars, stripeX, sweepPending,
                  MiscVars, DataVars, DurVars, hist, acked, snap, recovered,
-                 overtook, started, tent>>
+                 overtook, started, tent, tread>>
 
 GShard(g) ==
   /\ pc[g] = "g_shard"
@@ -291,7 +319,7 @@ GRead(g) ==
   /\ shardMu' = [shardMu EXCEPT ![tkey[g]] = None]
   /\ Goto(g, "g_below")
   /\ UNCHANGED <<crashed, GateVars, BigVars, WSVars, RSVars, flushWaiting,
-                 DataVars, DurVars, GhostVars, started, tkey>>
+                 DataVars, DurVars, GhostVars, started, tkey, tread>>
 
 GBelow(g) ==
   LET k == tkey[g] IN
@@ -302,7 +330,8 @@ GBelow(g) ==
   /\ stripeR' = stripeR \ {g}
   /\ Goto(g, "g_done")
   /\ UNCHANGED <<crashed, GateVars, BigVars, WSVars, stripeX, sweepPending,
-                 MiscVars, DataVars, DurVars, GhostVars, started, tkey>>
+                 MiscVars, DataVars, DurVars, GhostVars, started, tkey,
+                 tread>>
 
 GDone(g) ==
   /\ pc[g] = "g_done"
@@ -311,7 +340,7 @@ GDone(g) ==
   /\ Goto(g, "idle")
   /\ UNCHANGED <<crashed, GateVars, BigVars, WSVars, RSVars, MiscVars,
                  DataVars, DurVars, hist, acked, snap, recovered, overtook,
-                 started>>
+                 started, tread>>
 
 GetterNext(g) == GStart(g) \/ GShard(g) \/ GRead(g) \/ GBelow(g) \/ GDone(g)
 
@@ -847,9 +876,15 @@ GetLinearizable == \A g \in Getters : pc[g] = "g_done" => tent[g] \in gseen[g]
 \* agree, and what recovery replays is what readers saw.
 MidPut(k) == \E w \in Writers :
                 tkey[w] = k /\ Present(tent[w]) /\ pc[w] \in {"w_shard", "w_ins"}
+
 ViewMatchesHistory ==
   LET h == ApplySeq(Empty, hist) IN
   \A k \in Keys : ~MidPut(k) => View(k) = h[k]
+
+\* A Merge is atomic: from its read to its insert, nobody else changes what
+\* readers see for its key. No lost update.
+MergeAtomic == \A w \in Mergers :
+                 pc[w] \in {"w_wal", "w_ins"} => View(tkey[w]) = tread[w]
 
 \* Layer structure.
 LayerOK ==
