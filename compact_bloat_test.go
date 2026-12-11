@@ -102,15 +102,10 @@ func TestVacuumVLOGNoGarbageIsNoop(t *testing.T) {
 	panicOn(err)
 	db.AllowReads()
 
-	// The random-order load leaves values out of key order: the first
-	// VacuumVLOG reclaims nothing but lays them out in key order (for scan
-	// readahead). A garbage-free, key-ordered VLOG is then a no-op.
+	// No garbage: a no-op, even though the random-order load left the
+	// values out of key order. Putting values in key order (for scan
+	// readahead) happens only when a rewrite is needed to reclaim garbage.
 	st, err := db.VacuumVLOG()
-	panicOn(err)
-	if st.BytesReclaimed != 0 || st.EntriesCopied != int64(len(keys)) {
-		t.Fatalf("first VacuumVLOG (reorder only) should copy all %d entries and reclaim 0: %v", len(keys), st)
-	}
-	st, err = db.VacuumVLOG()
 	panicOn(err)
 	t.Logf("VacuumVLOG no-garbage: %v", st)
 	if st.EntriesCopied != 0 || st.IntervalsRewritten != 0 {

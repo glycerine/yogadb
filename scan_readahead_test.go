@@ -71,16 +71,33 @@ func vlogKeyOrderContiguity(db *FlexDB) float64 {
 	return float64(contig) / float64(total-1)
 }
 
+// makeVLOGGarbage overwrites every 10th key with a new large value and
+// flushes, so the VLOG has garbage and VacuumVLOG must rewrite it.
+func makeVLOGGarbage(db *FlexDB, keys [][]byte, want map[string][]byte) {
+	for i := 0; i < len(keys); i += 10 {
+		k := string(keys[i])
+		v := scanTestValue(k, 9)
+		_, err := db.Put(k, v, 0)
+		panicOn(err)
+		if want != nil {
+			want[k] = v
+		}
+	}
+	panicOn(db.Sync())
+}
+
 // Audit finding: a key+value scan over 256B values cost ~1.6us/key - one
 // VLOG pread per value, because values sit in the VLOG in insertion order.
-// Compaction (VacuumVLOG) must leave live values in key order, and a second
-// compaction of an already-ordered, garbage-free VLOG must be a no-op.
+// When compaction (VacuumVLOG) rewrites the VLOG to reclaim garbage, it
+// must leave live values in key order; a second compaction of the now
+// ordered, garbage-free VLOG must be a no-op.
 func TestVacuumVLOGClustersValuesInKeyOrder(t *testing.T) {
-	db, _ := loadScanTestDB(t, 20_000)
+	db, keys := loadScanTestDB(t, 20_000)
 	defer db.Close()
 	if c := vlogKeyOrderContiguity(db); c > 0.1 {
 		t.Fatalf("precondition: random-order load already %.2f contiguous", c)
 	}
+	makeVLOGGarbage(db, keys, nil)
 	st, err := db.VacuumVLOG()
 	panicOn(err)
 	t.Logf("first VacuumVLOG: %v", st)
@@ -133,12 +150,13 @@ func TestScanReadsKeyOrderedVLOGInChunks(t *testing.T) {
 	const n = 20_000
 	db, keys := loadScanTestDB(t, n)
 	defer db.Close()
-	_, err := db.VacuumVLOG()
-	panicOn(err)
 	want := make(map[string][]byte, n)
 	for _, k := range keys {
 		want[string(k)] = scanTestValue(string(k), 0)
 	}
+	makeVLOGGarbage(db, keys, want)
+	_, err := db.VacuumVLOG()
+	panicOn(err)
 
 	cf := &countingReadBytesFileForTest{File: db.vlog.fd}
 	db.vlog.fd = cf
@@ -199,12 +217,13 @@ func TestScanReadaheadCorrectWithInterleavedWrites(t *testing.T) {
 	const n = 10_000
 	db, keys := loadScanTestDB(t, n)
 	defer db.Close()
-	_, err := db.VacuumVLOG()
-	panicOn(err)
 	want := make(map[string][]byte, n)
 	for _, k := range keys {
 		want[string(k)] = scanTestValue(string(k), 0)
 	}
+	makeVLOGGarbage(db, keys, want)
+	_, err := db.VacuumVLOG()
+	panicOn(err)
 	for i := 0; i < n; i += 7 {
 		k := string(keys[i])
 		v := scanTestValue(k, 1)

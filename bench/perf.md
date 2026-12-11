@@ -236,3 +236,38 @@ overwrites including the final sync. Single runs.
 | Key+value scan, 256B | **TreeDB ahead, about 2–3×** (259–382 ns vs 718–835 ns). |
 | Keys-only scan | TreeDB slightly ahead at 21B; YogaDB ahead at 256B. |
 | Disk, 256B | **TreeDB smaller**: about 4.7× on JSON (compression) and about 20% on random values (YogaDB's 56-byte VLOG header per value). |
+
+## VacuumVLOG no longer rewrites a garbage-free VLOG just to put it in key order
+
+VacuumVLOG on a garbage-free VLOG is a no-op again. Values go into key order
+(for scan readahead) only when a rewrite is needed to reclaim garbage
+anyway. The benchmark loads distinct keys with no overwrites before Compact,
+so Compact is now a no-op for YogaDB, and ScanKV runs on the insertion-order
+VLOG (one read per value). The 256B sets, vs TreeDB main `6c7a2ba21`:
+
+### 1M keys × 21B/256B JSON
+
+| Engine / Mode | Insert | Disk Pre → Post | Compact | ScanCnt | ScanKV | RandGet | OnlinePut | Disk after Puts |
+|---|---|---|---|---|---|---|---|---|
+| YogaDB bulk-then-AllowReads | 2.18s | 348.9M → 348.9M | **439ms** | 268 ns | 1556 ns | 3.46µs | 2.91µs | 668.1M |
+| YogaDB online RW nofsync | 2.67s | 354.0M → 349.6M | 460ms | 257 ns | 1565 ns | 3.56µs | 2.99µs | 721.2M |
+| TreeDB fast | 2.39s | 78.4M → 73.7M | 1.03s | 266 ns | 235 ns | 9.08µs | 4.00µs | 189.3M |
+| TreeDB wal_on_fast | 3.54s | 133.8M → 54.3M | 2.82s | 442 ns | 422 ns | 39.15µs | 7.74µs | 175.6M |
+
+### 1M keys × 21B/256B incompressible random
+
+| Engine / Mode | Insert | Disk Pre → Post | Compact | ScanCnt | ScanKV | RandGet | OnlinePut | Disk after Puts |
+|---|---|---|---|---|---|---|---|---|
+| YogaDB bulk-then-AllowReads | 1.72s | 348.8M → 348.8M | **404ms** | 207 ns | 1491 ns | 3.50µs | 3.15µs | 693.5M |
+| YogaDB online RW nofsync | 2.69s | 354.1M → 349.6M | 503ms | 168 ns | 1555 ns | 3.28µs | 2.65µs | 717.1M |
+| TreeDB fast | 2.54s | 297.8M → 280.6M | 1.08s | 350 ns | 384 ns | 11.47µs | 3.92µs | 723.7M |
+| TreeDB wal_on_fast | 3.10s | 301.8M → 284.6M | 783ms | 329 ns | 351 ns | 8.71µs | 6.74µs | 727.7M |
+
+- **Compaction (256B):** YogaDB 0.40–0.50s (was 2.7–3.1s) vs TreeDB 0.78–2.82s.
+  YogaDB is now ahead.
+- **Key+value scan (256B):** back to about 1.5µs per key (was 0.72–0.84µs
+  with the reorder), vs TreeDB 235–422 ns. This is the cost of the trade:
+  readahead only helps after a VacuumVLOG that had garbage to reclaim.
+- The TreeDB `wal_on_fast` JSON row (RandGet 39µs, Compact 2.8s, Disk Pre
+  133.8M) is out of line with the earlier run (9.1µs, 0.79s, 82.4M). These
+  are single runs; rerun before reading much into it.

@@ -2491,15 +2491,15 @@ func (db *FlexDB) vacuumVLOGXLocked() (*VacuumVLOGStats, error) {
 	// 13-17s on 1M x 256B values for zero bytes reclaimed). Exact equality
 	// is required: shared VPtrs (dedup) make the sum exceed the file size,
 	// and dead entries make it fall short; both take the full path.
-	// The rewrite also lays live values out in key order, which lets scans
-	// read the VLOG sequentially in large chunks (vlogReadahead); so a VLOG
-	// with no garbage is still rewritten once if its values are out of key
-	// order (e.g. after a random-order load), and is a no-op after that.
-	liveBytes, keyOrdered, err := db.vacuumVLOGLiveBytesXLocked()
+	// The full path also lays live values out in key order, which lets
+	// scans read the VLOG sequentially in large chunks (vlogReadahead).
+	// A garbage-free VLOG is not rewritten just to reorder it: that costs
+	// a full copy, so key order comes only with a rewrite that reclaims.
+	liveBytes, err := db.vacuumVLOGLiveBytesXLocked()
 	if err != nil {
 		return stats, err
 	}
-	if liveBytes == stats.OldVLOGSize && keyOrdered {
+	if liveBytes == stats.OldVLOGSize {
 		stats.NewVLOGSize = stats.OldVLOGSize
 		return stats, nil
 	}
@@ -2656,12 +2656,9 @@ func (db *FlexDB) vacuumVLOGXLocked() (*VacuumVLOGStats, error) {
 }
 
 // vacuumVLOGLiveBytesXLocked sums the on-disk VLOG entry bytes (header +
-// value) referenced by every live VPtr in FlexSpace, and reports whether
-// those entries lie back to back from offset 0 in key order. Caller holds
-// topMutRW exclusively and has flushed the memtable.
-func (db *FlexDB) vacuumVLOGLiveBytesXLocked() (live int64, keyOrdered bool, err error) {
-	keyOrdered = true
-	var next uint64 // where the next key's entry must start to be in order
+// value) referenced by every live VPtr in FlexSpace. Caller holds topMutRW
+// exclusively and has flushed the memtable.
+func (db *FlexDB) vacuumVLOGLiveBytesXLocked() (live int64, err error) {
 	for node := db.tree.leafHead; node != nil; node = node.next {
 		nh := memSparseIndexTreeHandler{node: node}
 		memSparseIndexTreeHandlerInfoUpdate(&nh)
@@ -2675,21 +2672,17 @@ func (db *FlexDB) vacuumVLOGLiveBytesXLocked() (live int64, keyOrdered bool, err
 			fce, err := partition.getEntry(anchor, anchorLoff, db)
 			if err != nil {
 				partition.releaseEntry(fce)
-				return 0, false, fmt.Errorf("vacuum: live-bytes getEntry: %w", err)
+				return 0, fmt.Errorf("vacuum: live-bytes getEntry: %w", err)
 			}
 			for i := 0; i < fce.count; i++ {
-				if vp := fce.kvs[i].Vptr; fce.kvs[i].HasVPtr() {
-					live += vlogEntryHeaderSize + int64(vp.Length)
-					if vp.Offset != next {
-						keyOrdered = false
-					}
-					next = vp.Offset + vlogEntryHeaderSize + vp.Length
+				if fce.kvs[i].HasVPtr() {
+					live += vlogEntryHeaderSize + int64(fce.kvs[i].Vptr.Length)
 				}
 			}
 			partition.releaseEntry(fce)
 		}
 	}
-	return live, keyOrdered, nil
+	return live, nil
 }
 
 func (db *FlexDB) recoverVLOGVacuumTemp() error {
