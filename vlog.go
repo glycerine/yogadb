@@ -109,14 +109,20 @@ type valueLog struct {
 	syncMu   sync.Mutex
 	syncedTo atomic.Int64
 
-	batchBuf       []byte
-	batchB3s       [][32]byte
-	batchDedup     []bool
-	headerBatchBuf []byte
-	batchStored    [][]byte
-	batchCodecs    []CompressCodec
-	batchArenas    [][]byte // per compressing worker
-	compBuf        []byte   // compressed bytes of a single append
+	batchBuf        []byte
+	batchB3s        [][32]byte
+	batchDedup      []bool
+	headerBatchBufs [][]byte // per worker of markBatchDedupHits
+	batchStored     [][]byte
+	batchCodecs     []CompressCodec
+	batchArenas     [][]byte // per compressing worker
+	compBuf         []byte   // compressed bytes of a single append
+
+	// Blake3 dedup header reads of batch commits, and the most of them
+	// that ran at once (markBatchDedupHits; for tests).
+	dedupReads            atomic.Int64
+	dedupReadsInFlight    atomic.Int64
+	dedupReadsMaxInFlight atomic.Int64
 
 	// Write-byte counter (accessed atomically)
 	VLOGBytesWritten int64
@@ -470,8 +476,8 @@ func (vl *valueLog) appendBatchDedupAndSyncLocked(values [][]byte, hlc HLC, oldV
 		vl.batchB3s = vl.batchB3s[:len(values)]
 	}
 	b3s := vl.batchB3s
-	blake3checksumsInto(b3s, values)
 
+	// The old headers are read from the file: nothing stays buffered.
 	if err := vl.flushBufLocked(); err != nil {
 		return nil, 0, err
 	}
@@ -493,8 +499,23 @@ func (vl *valueLog) appendBatchDedupAndSyncLocked(values [][]byte, hlc HLC, oldV
 			clear(vl.batchDedup)
 		}
 		dedup = vl.batchDedup
-		vl.markBatchDedupHits(values, b3s, oldVPs, dedup)
 	}
+	// Each worker hashes its values and, for those that may be the same
+	// as the key's old value, reads the old header to compare checksums:
+	// the reads go to random places in the file, a pread each, so they
+	// are spread over the workers too.
+	workers := batchWorkers(values)
+	for len(vl.headerBatchBufs) < workers {
+		vl.headerBatchBufs = append(vl.headerBatchBufs, nil)
+	}
+	forValueChunks(values, workers, func(w, lo, hi int) {
+		for i := lo; i < hi; i++ {
+			b3s[i] = blake3checksum32(values[i])
+		}
+		if dedup != nil {
+			vl.headerBatchBufs[w] = vl.markBatchDedupHits(values[lo:hi], b3s[lo:hi], oldVPs[lo:hi], dedup[lo:hi], vl.headerBatchBufs[w])
+		}
+	})
 	vl.storeBatch(values, dedup)
 	defer vl.releaseBatchStored()
 	stored, codecs := vl.batchStored, vl.batchCodecs
@@ -569,7 +590,11 @@ func (vl *valueLog) appendBatchDedupAndSyncLocked(values [][]byte, hlc HLC, oldV
 	return ptrs, dedupHits, nil
 }
 
-func (vl *valueLog) markBatchDedupHits(values [][]byte, b3s [][32]byte, oldVPs []VPtr, dedup []bool) {
+// markBatchDedupHits sets dedup[i] when values[i] is the same as the
+// entry at oldVPs[i], by its checksum b3s[i]. It reads headers into buf,
+// and returns it to be used again. It may run on several goroutines at
+// once, for different values, while the append buffer is empty.
+func (vl *valueLog) markBatchDedupHits(values [][]byte, b3s [][32]byte, oldVPs []VPtr, dedup []bool, buf []byte) []byte {
 	const minCoalesceHeaders = 8
 	const maxCoalescedOverread = 4
 
@@ -604,15 +629,18 @@ func (vl *valueLog) markBatchDedupHits(values [][]byte, b3s [][32]byte, oldVPs [
 			spanLen64 <= uint64(maxInt) &&
 			int(spanLen64) <= headerBytes*maxCoalescedOverread {
 			spanLen := int(spanLen64)
-			if cap(vl.headerBatchBuf) < spanLen {
-				vl.headerBatchBuf = make([]byte, spanLen)
+			if cap(buf) < spanLen {
+				buf = make([]byte, spanLen)
 			} else {
-				vl.headerBatchBuf = vl.headerBatchBuf[:spanLen]
+				buf = buf[:spanLen]
 			}
-			if err := readAtFull(vl.fd, vl.headerBatchBuf, int64(spanStart), "vlog batch readBlake3"); err == nil {
+			vl.dedupReadBegin()
+			err := readAtFull(vl.fd, buf, int64(spanStart), "vlog batch readBlake3")
+			vl.dedupReadEnd()
+			if err == nil {
 				for j := start; j < i; j++ {
 					off := int(oldVPs[j].Offset - spanStart)
-					if vlogHeaderMatchesB3(vl.headerBatchBuf[off:off+vlogEntryHeaderSize], oldVPs[j], b3s[j]) {
+					if vlogHeaderMatchesB3(buf[off:off+vlogEntryHeaderSize], oldVPs[j], b3s[j]) {
 						dedup[j] = true
 					}
 				}
@@ -621,13 +649,31 @@ func (vl *valueLog) markBatchDedupHits(values [][]byte, b3s [][32]byte, oldVPs [
 		}
 
 		for j := start; j < i; j++ {
+			vl.dedupReadBegin()
 			oldB3, err := vl.readBlake3Locked(oldVPs[j])
+			vl.dedupReadEnd()
 			if err == nil && b3s[j] == oldB3 {
 				dedup[j] = true
 			}
 		}
 	}
+	return buf
 }
+
+// dedupReadBegin and dedupReadEnd bracket a dedup header read, counting
+// it and how many run at once. A pread costs far more than these.
+func (vl *valueLog) dedupReadBegin() {
+	vl.dedupReads.Add(1)
+	n := vl.dedupReadsInFlight.Add(1)
+	for {
+		most := vl.dedupReadsMaxInFlight.Load()
+		if n <= most || vl.dedupReadsMaxInFlight.CompareAndSwap(most, n) {
+			return
+		}
+	}
+}
+
+func (vl *valueLog) dedupReadEnd() { vl.dedupReadsInFlight.Add(-1) }
 
 func vlogHeaderMatchesB3(hdr []byte, vp VPtr, b3 [32]byte) bool {
 	_ = hdr[vlogEntryHeaderSize-1]

@@ -467,21 +467,36 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 				} else {
 					largeOldStates = make([]keyState, len(largeIndices))
 					lookupOrder := make([]int, 0, len(largeIndices))
-					for j, idx := range largeIndices {
-						if db.keyBloomComplete && db.keyBloom != nil {
-							h1, h2 := keyBloomHashes(s.puts[idx].Key)
-							if !db.keyBloom.mayContainHashes(h1, h2) {
-								db.keyBloom.addHashesKnownAbsent(h1, h2)
-								largeOldStates[j] = ksNotExistsKeyBloomAdded
-								continue
+					if db.keyBloomComplete && db.keyBloom != nil {
+						// A key the bloom filter has not seen is new: add
+						// it now. The probes miss the cache, so a large
+						// batch spreads them over the cores, as it does its
+						// checksums; the filter takes concurrent adds. A key
+						// twice in the batch may then look new both times;
+						// either way its lookup, done before any insert,
+						// would find nothing, and the memtable insert of the
+						// second copy reports the first as replaced.
+						forValueChunks(largeValues, batchWorkers(largeValues), func(_, lo, hi int) {
+							for j := lo; j < hi; j++ {
+								h1, h2 := keyBloomHashes(s.puts[largeIndices[j]].Key)
+								if !db.keyBloom.mayContainHashes(h1, h2) {
+									db.keyBloom.addHashesKnownAbsent(h1, h2)
+									largeOldStates[j] = ksNotExistsKeyBloomAdded
+								}
 							}
-							lookupOrder = append(lookupOrder, j)
-							continue
+						})
+						for j := range largeIndices {
+							if largeOldStates[j] != ksNotExistsKeyBloomAdded {
+								lookupOrder = append(lookupOrder, j)
+							}
 						}
-						if db.keyBloomMayExistLocked(s.puts[idx].Key, x) {
-							lookupOrder = append(lookupOrder, j)
-						} else {
-							largeOldStates[j] = ksNotExists
+					} else {
+						for j, idx := range largeIndices {
+							if db.keyBloomMayExistLocked(s.puts[idx].Key, x) {
+								lookupOrder = append(lookupOrder, j)
+							} else {
+								largeOldStates[j] = ksNotExists
+							}
 						}
 					}
 					sort.Slice(lookupOrder, func(i, j int) bool {
