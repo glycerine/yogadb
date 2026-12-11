@@ -1250,6 +1250,9 @@ type PiggybackGCStats struct {
 type FlexDB struct {
 	// hlc must be first field for 64-bit alignment on 32-bit architectures.
 	hlc HLC // hybrid logical clock for timestamping every KV
+	// Every write ticks hlc. Keep the fields every write only reads
+	// (closed, snap, ...) off its cache line.
+	_ [56]byte
 
 	mergeOrder                    uint64
 	closed                        bool // idempotent Close.

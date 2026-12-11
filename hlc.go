@@ -120,32 +120,31 @@ func PhysicalTime48() HLC {
 // POST: r == *hlc
 func (hlc *HLC) CreateSendOrLocalEvent() (r HLC) {
 
+	// The physical clock is read once: a retry below is a few nanoseconds
+	// later, and the result need only be at or after this reading.
+	ptj := PhysicalTime48()
 	for {
 		j := HLC(atomic.LoadInt64((*int64)(hlc)))
 		// equivalent to: j := *hlc
 
-		ptj := PhysicalTime48()
-		jLC := j & getLC
-		jCount := j & getCount
-
-		jLC1 := jLC
-		if ptj > jLC {
-			jLC = ptj
+		if ptj <= j&getLC {
+			// The physical clock has not passed the logical one, so the
+			// next tick is the next count: j + 1. An atomic add does
+			// that without a retry, however many goroutines tick at
+			// once (a compare-and-swap loop here collapses under
+			// concurrent writers). If another goroutine moved the clock
+			// since the load above, the add lands on the newer value,
+			// which is as good: the result is new, and after every
+			// earlier one.
+			return HLC(atomic.AddInt64((*int64)(hlc), 1))
 		}
-		if jLC == jLC1 {
-			jCount++
-		} else {
-			jCount = 0
-		}
-		r = (jLC + jCount)
-
-		// equivalent to: *hlc = r
-		if atomic.CompareAndSwapInt64((*int64)(hlc), int64(j), int64(r)) {
-			return
+		// The physical clock is ahead: move to it, with count 0.
+		// equivalent to: *hlc = ptj
+		if atomic.CompareAndSwapInt64((*int64)(hlc), int64(j), int64(ptj)) {
+			return ptj
 		}
 		// collision with another writer, try again.
 	}
-	return
 }
 
 // CreateAndNow is the same as CreateSendOrLocalEvent

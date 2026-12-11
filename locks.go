@@ -39,11 +39,12 @@ type dbLocks struct {
 	flushMu sync.Mutex
 	writeMu sync.Mutex
 
-	wsweepGate sync.Mutex
-	wstripes   []stripeMutex
-	sweepGate  sync.Mutex
-	stripes    []stripeMutex
-	stripeMask uint32
+	wsweepGate  sync.Mutex
+	wstripes    []stripeMutex
+	sweepGate   sync.Mutex
+	stripes     []stripeMutex
+	stripeMask  uint32
+	wstripeMask uint32
 
 	// Set by a sweeper before it starts on the stripes and cleared when
 	// it has released them. A goroutine that sees one waits at the
@@ -74,13 +75,19 @@ type stripeMutex struct {
 }
 
 func (l *dbLocks) init() {
-	n := 8
-	for n < 2*runtime.GOMAXPROCS(0) {
-		n <<= 1
+	// A reader can hold its stripe through a disk read, so there are
+	// enough read stripes that a few probes nearly always find a free
+	// one. A writer holds its stripe for microseconds, and every View,
+	// ordered Find and rotation sweeps the write stripes, so there are
+	// fewer of those.
+	w := 8
+	for w < runtime.GOMAXPROCS(0) {
+		w <<= 1
 	}
-	l.wstripes = make([]stripeMutex, n)
-	l.stripes = make([]stripeMutex, n)
-	l.stripeMask = uint32(n - 1)
+	l.wstripes = make([]stripeMutex, w)
+	l.wstripeMask = uint32(w - 1)
+	l.stripes = make([]stripeMutex, 2*w)
+	l.stripeMask = uint32(2*w - 1)
 }
 
 // stripeProbes is how many stripes a goroutine tries before it waits.
@@ -156,10 +163,10 @@ func (l *dbLocks) unlockRead(i uint32) {
 
 // lockWrite takes one write stripe and returns its index for unlockWrite.
 func (l *dbLocks) lockWrite() uint32 {
-	i := rand.Uint32() & l.stripeMask
+	i := rand.Uint32() & l.wstripeMask
 	if !l.wsweepPending.Load() {
 		for p := uint32(0); p < stripeProbes; p++ {
-			j := (i + p) & l.stripeMask
+			j := (i + p) & l.wstripeMask
 			if l.wstripes[j].mu.TryLock() {
 				return j
 			}
