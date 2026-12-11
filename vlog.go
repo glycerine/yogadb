@@ -444,9 +444,7 @@ func (vl *valueLog) appendBatchDedupAndSyncLocked(values [][]byte, hlc HLC, oldV
 		vl.batchB3s = vl.batchB3s[:len(values)]
 	}
 	b3s := vl.batchB3s
-	for i, v := range values {
-		b3s[i] = blake3checksum32(v)
-	}
+	blake3checksumsInto(b3s, values)
 
 	if err := vl.flushBufLocked(); err != nil {
 		return nil, 0, err
