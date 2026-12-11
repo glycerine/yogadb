@@ -344,7 +344,6 @@ func (tx *WriteTx) rollbackOpen() error {
 }
 
 func (tx *WriteTx) resetRollbackBaseline() {
-	tx.db.foldPendingKeyStatesXLocked()
 	if tx.db.snap != nil {
 		tx.snapshotBaseline = tx.db.snapshotSavepoint()
 	}
@@ -907,7 +906,6 @@ func (db *FlexDB) beginWriteTxLocked(managedByUpdate bool) (*WriteTx, error) {
 	if err := db.writeLockHeldSync(); err != nil {
 		return nil, fmt.Errorf("flexdb: begin write transaction sync: %w", err)
 	}
-	db.foldPendingKeyStatesXLocked() // (normally a no-op: the sync above flushed)
 	tx := &WriteTx{
 		txBase:          txBase{db: db},
 		managedByUpdate: managedByUpdate,

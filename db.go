@@ -391,8 +391,6 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 	// old VPtr and skip the write. See "HLC STALENESS IN VLOG HEADERS" in vlog.go.
 	var largeIndices []int
 	var largeOldStates []keyState
-	var largeOldKVs []KV
-	var largeOldFound []bool
 	if db.vlog != nil {
 		// Collect large values for batch append. Old FlexSpace probes are done
 		// in key order below so random-key batches do not thrash the interval
@@ -424,10 +422,6 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 					}
 				} else {
 					largeOldStates = make([]keyState, len(largeIndices))
-					if autoVacuumEnabled {
-						largeOldKVs = make([]KV, len(largeIndices))
-						largeOldFound = make([]bool, len(largeIndices))
-					}
 					lookupOrder := make([]int, 0, len(largeIndices))
 					for j, idx := range largeIndices {
 						if db.keyBloomComplete && db.keyBloom != nil {
@@ -451,8 +445,7 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 					})
 					for _, j := range lookupOrder {
 						// Batch commits keep full dedup (unlike single-key
-						// Put): the lookup is needed for key counting anyway,
-						// and re-loading the same data yields adjacent old
+						// Put): re-loading the same data yields adjacent old
 						// VPtrs whose headers markBatchDedupHits reads in
 						// coalesced spans, so identical reloads stay cheap and
 						// do not grow the VLOG.
@@ -462,10 +455,6 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 							largeOldStates[j] = kvToState(oldKV)
 						} else {
 							largeOldStates[j] = ksNotExists
-						}
-						if autoVacuumEnabled {
-							largeOldKVs[j] = oldKV
-							largeOldFound[j] = oldFound
 						}
 					}
 				}
@@ -642,17 +631,11 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 		largeOldLookupDone := false
 		largeOldState := ksNotExists
 		largeOldKeyBloomAdded := false
-		var largeOldKV KV
-		var largeOldKVFound bool
 		if !useBulkInitial && largeLookupIdx < len(largeIndices) && largeIndices[largeLookupIdx] == idx {
 			largeOldState = largeOldStates[largeLookupIdx]
 			if largeOldState == ksNotExistsKeyBloomAdded {
 				largeOldState = ksNotExists
 				largeOldKeyBloomAdded = true
-			}
-			if autoVacuumEnabled {
-				largeOldKV = largeOldKVs[largeLookupIdx]
-				largeOldKVFound = largeOldFound[largeLookupIdx]
 			}
 			largeOldLookupDone = true
 			largeLookupIdx++
@@ -677,14 +660,12 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 		if replaced {
 			oldState = kvToState(old)
 		} else if !useBulkInitial {
-			if largeOldLookupDone {
-				oldState = largeOldState
-				if autoVacuumEnabled {
-					oldKV = largeOldKV
-					oldKVFound = largeOldKVFound
-				}
-			} else if db.ff.Size() != 0 && db.keyBloomMayExistLocked(putKV.Key, x) {
-				// Defer the FlexSpace lookup (pending_keystate.go).
+			if largeOldLookupDone && largeOldState != ksNotExists {
+				// The key has a FlexSpace version: count optimistically and
+				// correct at flush, like every write (pending_keystate.go).
+				db.deferKeyState(putKV)
+				continue
+			} else if !largeOldLookupDone && db.ff.Size() != 0 && db.keyBloomMayExistLocked(putKV.Key, x) {
 				db.deferKeyState(putKV)
 				continue
 			}
@@ -1378,35 +1359,38 @@ func (db *FlexDB) adjustKeyCounters(oldState, newState keyState) {
 }
 
 func (db *FlexDB) noteAutoVacuumObsoleteKV(oldKV KV, oldFound bool, newKV KV) {
-	if !oldFound || oldKV.isTombstone() {
-		return
-	}
-	if newKV.isTombstone() {
-		db.noteAutoVacuumDeletedLogical(oldKV, true)
-		return
-	}
-	if oldKV.HasVPtr() && (!newKV.HasVPtr() || oldKV.Vptr != newKV.Vptr) {
-		db.noteAutoVacuumDeletedLogical(oldKV, false)
-	}
-}
-
-func (db *FlexDB) noteAutoVacuumDeletedLogical(kv KV, includeKey bool) {
 	if db.cfg.AutoVacuumPct <= 0 {
 		return
 	}
-	var n int64
-	if includeKey {
-		n += int64(len(kv.Key))
-	}
-	if kv.HasVPtr() {
-		n += int64(kv.Vptr.Length)
-		atomic.AddInt64(&db.autoVacuumVLOGDeletedBytes, int64(vlogEntryHeaderSize)+int64(kv.Vptr.Length))
-	} else {
-		n += int64(len(kv.Value))
+	n, vlogN := autoVacuumObsoleteBytes(oldKV, oldFound, newKV)
+	if vlogN > 0 {
+		atomic.AddInt64(&db.autoVacuumVLOGDeletedBytes, vlogN)
 	}
 	if n > 0 {
 		atomic.AddInt64(&db.autoVacuumDeletedBytes, n)
 	}
+}
+
+// autoVacuumObsoleteBytes returns the logical bytes (and VLOG entry bytes)
+// that replacing oldKV with newKV makes obsolete.
+func autoVacuumObsoleteBytes(oldKV KV, oldFound bool, newKV KV) (n, vlogN int64) {
+	if !oldFound || oldKV.isTombstone() {
+		return 0, 0
+	}
+	includeKey := newKV.isTombstone()
+	if !includeKey && !(oldKV.HasVPtr() && (!newKV.HasVPtr() || oldKV.Vptr != newKV.Vptr)) {
+		return 0, 0
+	}
+	if includeKey {
+		n += int64(len(oldKV.Key))
+	}
+	if oldKV.HasVPtr() {
+		n += int64(oldKV.Vptr.Length)
+		vlogN = int64(vlogEntryHeaderSize) + int64(oldKV.Vptr.Length)
+	} else {
+		n += int64(len(oldKV.Value))
+	}
+	return n, vlogN
 }
 
 // writeLockHeldKeyState checks FlexSpace for a key's state.
@@ -2200,7 +2184,6 @@ func (db *FlexDB) sessionPhysicalBytes() int64 {
 // persistCounters sets the cumulative counters on the FlexTree so the next
 // SyncCoW() will write them to the cowMeta record.
 func (db *FlexDB) persistCounters() {
-	db.foldPendingKeyStatesXLocked()
 	db.ff.tree.totalLogicalBytesWrit = db.totalLogicalBytesWrit()
 	db.ff.tree.totalPhysicalBytesWrit = db.totalPhysicalBytesWrit()
 	db.ff.tree.MaxHLC = int64(db.hlc.CreateSendOrLocalEvent())
@@ -3535,6 +3518,15 @@ func (db *FlexDB) autoVacuumShouldRunLocked() bool {
 		return false
 	}
 	deleted := atomic.LoadInt64(&db.autoVacuumDeletedBytes)
+	if len(db.mt.pendingKS) != 0 && !db.mt.flushCorrectedAny {
+		// Obsolete bytes of writes whose FlexSpace old version is only
+		// accounted at flush (pending_keystate.go). With auto-vacuum on,
+		// this resolves each deferred key once, as the trigger needs it.
+		db.mt.pendingMu.Lock()
+		db.resolvePendingKeyStatesLocked()
+		deleted += db.mt.pendingDelta.deletedBytes
+		db.mt.pendingMu.Unlock()
+	}
 	if deleted < db.autoVacuumDeletedThresholdBytes() {
 		return false
 	}
@@ -3739,22 +3731,6 @@ func (db *FlexDB) Put(key string, value []byte, vtyp uint64) (hlc HLC, err error
 }
 
 func (db *FlexDB) writeLockHeldPutWithHook(beforeWrite func() error, key string, value []byte, vtyp uint64, doDelete bool) (HLC, error) {
-	return db.writeLockHeldPutKnownOld(beforeWrite, key, value, vtyp, doDelete, nil)
-}
-
-// flexOldVersion is a key's version in FlexSpace, already read by the
-// caller (found is false when FlexSpace has no entry for the key).
-type flexOldVersion struct {
-	kv    KV
-	found bool
-}
-
-// writeLockHeldPutKnownOld is writeLockHeldPutWithHook for callers that have
-// already read the key's FlexSpace version (e.g. Merge's read-modify-write):
-// with flexOld non-nil the key counters and auto-vacuum accounting use it
-// directly instead of deferring a lookup. flexOld is ignored when the
-// memtable holds a newer version.
-func (db *FlexDB) writeLockHeldPutKnownOld(beforeWrite func() error, key string, value []byte, vtyp uint64, doDelete bool, flexOld *flexOldVersion) (HLC, error) {
 	const x = true
 	if doDelete && len(value) > 0 {
 		return 0, fmt.Errorf("flexdb API use error: cannot supply a value and also delete it's key, this is a contradiction. Do not set a value on delete of a key: '%v'.", key)
@@ -3866,9 +3842,10 @@ func (db *FlexDB) writeLockHeldPutKnownOld(beforeWrite func() error, key string,
 
 	old, replaced := db.mt.put(kv, x)
 	db.mt.empty.Store(false)
-	if !replaced && flexOld == nil && db.ff.Size() != 0 && db.keyBloomMayExistLocked(key, x) {
-		// The old version, if any, is in FlexSpace: defer the lookup
-		// instead of reading its page on every Put (pending_keystate.go).
+	if !replaced && db.ff.Size() != 0 && db.keyBloomMayExistLocked(key, x) {
+		// The old version, if any, is in FlexSpace: count optimistically
+		// and correct at flush instead of reading its page on every Put
+		// (pending_keystate.go).
 		db.deferKeyState(kv)
 		return hlcVal, nil
 	}
@@ -3877,11 +3854,6 @@ func (db *FlexDB) writeLockHeldPutKnownOld(beforeWrite func() error, key string,
 	oldKVFound := replaced
 	if replaced {
 		oldState = kvToState(old)
-	} else if flexOld != nil {
-		oldKV, oldKVFound = flexOld.kv, flexOld.found
-		if oldKVFound {
-			oldState = kvToState(oldKV)
-		}
 	}
 	db.noteAutoVacuumObsoleteKV(oldKV, oldKVFound, kv)
 	db.adjustKeyCounters(oldState, newState)
@@ -5122,24 +5094,14 @@ func (db *FlexDB) writeLockHeldMergeWithHook(beforeWrite func() error, key strin
 		}
 	}
 
-	var flexOld *flexOldVersion
-	if !exists && !shadowedByMemtable && db.ff.Size() != 0 {
-		// Phase 2: check FlexSpace. The version read here is also handed to
-		// the write below, so it need not be looked up again for the key
-		// counters and auto-vacuum accounting.
-		kv, found, err := db.getPassthroughKV(key, x)
+	if !exists && !shadowedByMemtable {
+		// Phase 2: check FlexSpace (getPassthrough already resolves VPtrs).
+		val, found, vtyp, _, err := db.getPassthrough(key, x)
 		if err != nil {
-			return fmt.Errorf("flexdb: merge getPassthroughKV: %w", err)
+			return fmt.Errorf("flexdb: merge getPassthrough: %w", err)
 		}
-		flexOld = &flexOldVersion{kv: kv, found: found}
-		if found && !kv.isTombstone() {
-			val, vtyp, _, err := db.resolveVPtr(kv, x)
-			if err != nil {
-				return fmt.Errorf("flexdb: merge resolve value: %w", err)
-			}
-			if len(val) > 0 {
-				oldVal = ownValue(kv, val)
-			}
+		if found {
+			oldVal = val
 			exists = true
 			oldVtyp = vtyp
 		}
@@ -5155,11 +5117,11 @@ func (db *FlexDB) writeLockHeldMergeWithHook(beforeWrite func() error, key strin
 	}
 
 	if doDelete {
-		_, err := db.writeLockHeldPutKnownOld(beforeWrite, key, nil, 0, true, flexOld)
+		_, err := db.writeLockHeldPutWithHook(beforeWrite, key, nil, 0, true)
 		return err
 	}
 
-	_, err := db.writeLockHeldPutKnownOld(beforeWrite, key, newVal, newVtyp, false, flexOld)
+	_, err := db.writeLockHeldPutWithHook(beforeWrite, key, newVal, newVtyp, false)
 	return err
 }
 
@@ -6077,11 +6039,12 @@ func (db *FlexDB) doFlush() (err error) {
 }
 
 func (db *FlexDB) flushMemtable(x bool) error {
-	// Resolve deferred key-state lookups against FlexSpace before the
-	// flush changes it.
-	db.foldPendingKeyStatesXLocked()
 	m := &db.mt
 	if !db.allowReads.Load() && m.bulk.count > 0 && db.ff.Size() > 0 {
+		// This path does not apply the deferred key-count corrections
+		// itself (flushMemtableByAnchor does): apply them before FlexSpace
+		// changes.
+		db.foldPendingKeyStatesXLocked()
 		return db.mergeReloadBulkXLocked()
 	}
 	if ok, err := db.flushMemtableBulkInitial(m, x); ok || err != nil {
@@ -6132,6 +6095,9 @@ func (db *FlexDB) flushMemtableByAnchor(m *memtable, x bool) error {
 		if len(group) == 0 {
 			return true
 		}
+		// Deferred key-count corrections for this group, read from the
+		// page before the group is merged into it (pending_keystate.go).
+		db.correctFlushGroupCountsLocked(group)
 		var nh memSparseIndexTreeHandler
 		if err = db.putPassthroughBatch(group, &nh); err != nil {
 			return false

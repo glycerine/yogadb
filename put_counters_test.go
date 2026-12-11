@@ -261,3 +261,73 @@ func TestKeyCountersConcurrentReaders(t *testing.T) {
 	close(stop)
 	wg.Wait()
 }
+
+// Profiling 1M overwrites showed the deferred-count resolution (a sort of
+// all deferred keys plus a lookup pass, at flush) costing ~25% of Put CPU,
+// while the flush merges the same keys into the same pages in key order
+// anyway. A flush must apply the corrections from its own merge: no
+// separate lookup pass. Covers every writer that defers: Put, Delete,
+// Merge, small batches, and large-value batches whose dedup lookup found
+// the FlexSpace version.
+func TestFlushAppliesDeferredCountsWithoutLookupPass(t *testing.T) {
+	fs, dir := newTestFS(t)
+	db, err := OpenFlexDB(dir, &Config{FS: fs, OmitMemWalFsync: true, DisableBackgroundFlush: true})
+	panicOn(err)
+	defer db.Close()
+	keys := generateBenchKeysNseed(20_000, 12)
+	large := func(k []byte, gen int) []byte { return []byte(fmt.Sprintf("%s|%0100d", k, gen)) }
+	b := db.NewBatch()
+	for i, k := range keys {
+		if i%2 == 0 {
+			panicOn(b.SetBytes(k, k, 0))
+		} else {
+			panicOn(b.SetBytes(k, large(k, 0), 0))
+		}
+	}
+	_, err = b.Commit(false)
+	panicOn(err)
+	db.AllowReads()
+	panicOn(db.Sync())
+
+	var lookups atomic.Int64
+	testHookPendingLookup = func(n int) { lookups.Add(int64(n)) }
+	defer func() { testHookPendingLookup = nil }()
+
+	for i := 0; i < 600; i++ {
+		k := string(keys[i])
+		var err error
+		switch i % 4 {
+		case 0:
+			_, err = db.Put(k, []byte("s"+k), 0)
+		case 1:
+			_, err = db.Put(k, large(keys[i], 1), 0)
+		case 2:
+			err = db.Delete(k)
+		case 3:
+			err = db.Merge(k, func(old []byte, exists bool, _ uint64) ([]byte, bool, bool, uint64) {
+				return append([]byte("m"), old...), true, false, 0
+			})
+		}
+		panicOn(err)
+	}
+	b = db.NewBatch()
+	for i := 600; i < 1200; i++ {
+		if i%2 == 0 {
+			panicOn(b.SetBytes(keys[i], []byte("b"), 0))
+		} else {
+			panicOn(b.SetBytes(keys[i], large(keys[i], 2), 0)) // large-value batch path
+		}
+	}
+	b.Delete(string(keys[1200]))
+	_, err = b.Commit(false)
+	panicOn(err)
+	panicOn(db.Sync())
+	if n := lookups.Load(); n != 0 {
+		t.Fatalf("flush did a separate lookup pass over %d deferred keys; want corrections from the flush merge", n)
+	}
+	testHookPendingLookup = nil
+	checkCounts(t, db, "after flush")
+	if got, want := db.Len(), int64(len(keys)-150-1); got != want {
+		t.Fatalf("Len() = %d, want %d", got, want)
+	}
+}

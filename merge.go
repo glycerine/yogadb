@@ -171,7 +171,6 @@ type mergeOutputBuilder struct {
 }
 
 func newMergeOutputBuilder(db *FlexDB, tree *FlexTree, appendOffset uint64, stats *MergeStats) *mergeOutputBuilder {
-	db.foldPendingKeyStatesXLocked()
 	return &mergeOutputBuilder{
 		db:           db,
 		tree:         tree,

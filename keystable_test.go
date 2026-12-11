@@ -7,6 +7,7 @@ import (
 	"math/rand"
 	"slices"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/cespare/xxhash/v2"
@@ -1174,3 +1175,66 @@ BenchmarkWormholePut
 BenchmarkWormholePut-48          3456205               351.7 ns/op            96 B/op          0 allocs/op
 
 */
+
+// ensureSorted must give exact string order for keys whose 8-byte prefixes
+// tie, keys that are prefixes of other keys (including trailing 0x00
+// bytes), and keys shorter than 8 bytes; and stay exact when keys are
+// added between sorts (sorted head + newly appended tail).
+func TestKeyStableEnsureSortedPrefixTiesAndIncremental(t *testing.T) {
+	var keys []string
+	for i := 0; i < 300; i++ {
+		keys = append(keys,
+			fmt.Sprintf("user:000%05d", i),                    // shared 8-byte prefix
+			fmt.Sprintf("%c", 'a'+i%26),                       // 1-byte keys
+			fmt.Sprintf("ab%s", strings.Repeat("\x00", i%11)), // prefix / NUL ties
+			fmt.Sprintf("%08d%c", i%7, 'A'+i%5),               // prefix tie, differ at byte 9
+			string([]byte{0xff, byte(i), 0, byte(i >> 4)}),
+		)
+	}
+	rng := rand.New(rand.NewSource(1))
+	rng.Shuffle(len(keys), func(i, j int) { keys[i], keys[j] = keys[j], keys[i] })
+
+	const x = true
+	s := makeKeyStable(16)
+	want := map[string]bool{}
+	for i, k := range keys {
+		s.set(KV{Key: k, Hlc: HLC(i + 1)}, x)
+		want[k] = true
+		if i%97 == 0 || i == len(keys)-1 {
+			s.ensureSorted()
+			sortedWant := make([]string, 0, len(want))
+			for k := range want {
+				sortedWant = append(sortedWant, k)
+			}
+			sort.Strings(sortedWant)
+			if len(s.sorted) != len(sortedWant) {
+				t.Fatalf("after %d sets: %d sorted entries, want %d", i+1, len(s.sorted), len(sortedWant))
+			}
+			for j, slot := range s.sorted {
+				if got := s.at(slot); got != sortedWant[j] {
+					t.Fatalf("after %d sets: sorted[%d] = %q, want %q", i+1, j, got, sortedWant[j])
+				}
+			}
+		}
+	}
+}
+
+func BenchmarkKeyStableEnsureSortedSizes(b *testing.B) {
+	for _, n := range []int{4096, 1 << 20} {
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			keys := benchmarkKeyStableKeys(n)
+			const x = true
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				b.StopTimer()
+				s := makeKeyStable(len(keys))
+				for j, key := range keys {
+					s.set(KV{Key: key, Hlc: HLC(j + 1)}, x)
+				}
+				b.StartTimer()
+				s.ensureSorted()
+				keyStableBenchInt = s.Len()
+			}
+		})
+	}
+}

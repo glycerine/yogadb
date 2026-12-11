@@ -45,13 +45,18 @@ type memtable struct {
 	// first, so a WAL record never references VLOG bytes that were lost.
 	beforeWALWrite func() error
 
-	// Deferred old-version lookups for the live-key counters; see
-	// pending_keystate.go. Appended under the exclusive FlexDB lock;
-	// resolution fields are guarded by pendingMu.
-	pendingKS       []pendingKeyState
+	// Keys counted optimistically for the live-key counters, corrected at
+	// flush; see pending_keystate.go. Appended under the exclusive FlexDB
+	// lock; pendingResolved/pendingDelta are guarded by pendingMu.
+	pendingKS       []string
 	pendingMu       sync.Mutex
 	pendingResolved int
 	pendingDelta    keyCountDelta
+
+	// Flush progress of the deferred corrections (keys <= Through applied),
+	// so a retried flush after a failure does not apply them twice.
+	flushCorrectedThrough string
+	flushCorrectedAny     bool
 }
 
 func newMemtable(memWalFD vfs.File) *memtable {

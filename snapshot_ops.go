@@ -271,6 +271,7 @@ func (db *FlexDB) snapshotClearAll() error {
 	s.root.Traffic += 128
 	db.tree = memSparseIndexTreeCreate()
 	db.mt.empty.Store(true)
+	db.mt.resetPendingKeyStatesLocked()
 	db.liveBigKeys, db.liveSmallKeys, db.liveKeys = 0, 0, 0
 	atomic.StoreInt64(&db.autoVacuumDeletedBytes, 0)
 	atomic.StoreInt64(&db.autoVacuumVLOGDeletedBytes, 0)

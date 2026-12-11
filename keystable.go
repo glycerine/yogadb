@@ -2,7 +2,9 @@ package yogadb
 
 import (
 	"fmt"
+	"slices"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/cespare/xxhash/v2"
@@ -128,6 +130,14 @@ type keyStable struct {
 
 	sorted []int // indexes of kvs in ascending key order.
 
+	// sortedLen: s.sorted[:sortedLen] is in key order; entries after it
+	// were appended since the last sort (see ensureSorted).
+	sortedLen int
+
+	// scratch for ensureSorted, reused across sorts.
+	sortScratch []keyStableSortEnt
+	mergeBuf    []int
+
 	// get() calls can force sorts which are mutation, and
 	// get() can be concurrent from multiple readers at once. so protect
 	// the sorting when the call argument x is false. An x == true means
@@ -182,6 +192,7 @@ func (s *keyStable) clear(x bool) {
 		s.kvs[i] = KV{}
 	}
 	s.sorted = s.sorted[:0]
+	s.sortedLen = 0
 	s.kvs = s.kvs[:0]
 	s.hashes = s.hashes[:0]
 	s.nextSameHash = s.nextSameHash[:0]
@@ -283,8 +294,82 @@ func (s *keyStable) ensureSorted() {
 	if !s.sortedDirty {
 		return
 	}
-	sort.Sort(s)
+	head := min(s.sortedLen, len(s.sorted))
+	tail := s.sorted[head:]
+
+	// Sort the newly appended tail by (8-byte big-endian key prefix,
+	// slot): most comparisons are settled by the prefix integer in a
+	// contiguous array, without dereferencing two keys (the old sort.Sort
+	// through sort.Interface took ~700ns/key at 1M keys). Prefix ties fall
+	// back to the full key. Zero padding keeps prefix order consistent
+	// with string order: a key that ends early pads with 0x00, and a key
+	// that has a real byte there either ties (0x00) or sorts after.
+	if cap(s.sortScratch) < len(tail) {
+		s.sortScratch = make([]keyStableSortEnt, len(tail))
+	}
+	ents := s.sortScratch[:len(tail)]
+	for i, slot := range tail {
+		ents[i] = keyStableSortEnt{pfx: keyStablePrefix(s.kvs[slot].Key), slot: slot}
+	}
+	slices.SortFunc(ents, func(a, b keyStableSortEnt) int {
+		if a.pfx != b.pfx {
+			if a.pfx < b.pfx {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(s.kvs[a.slot].Key, s.kvs[b.slot].Key)
+	})
+	for i := range ents {
+		tail[i] = ents[i].slot
+	}
+	s.sortScratch = ents[:0]
+
+	// Merge the sorted tail into the sorted head (keys are distinct).
+	if head > 0 && len(tail) > 0 && s.kvs[s.sorted[head-1]].Key > s.kvs[tail[0]].Key {
+		if cap(s.mergeBuf) < len(s.sorted) {
+			s.mergeBuf = make([]int, 0, len(s.sorted))
+		}
+		out := s.mergeBuf[:0]
+		h, t := s.sorted[:head], tail
+		i, j := 0, 0
+		for i < len(h) && j < len(t) {
+			if s.kvs[h[i]].Key < s.kvs[t[j]].Key {
+				out = append(out, h[i])
+				i++
+			} else {
+				out = append(out, t[j])
+				j++
+			}
+		}
+		out = append(out, h[i:]...)
+		out = append(out, t[j:]...)
+		copy(s.sorted, out)
+		s.mergeBuf = out[:0]
+	}
+	s.sortedLen = len(s.sorted)
 	s.sortedDirty = false
+}
+
+type keyStableSortEnt struct {
+	pfx  uint64
+	slot int
+}
+
+// keyStablePrefix is the first 8 bytes of key, big-endian, zero padded.
+func keyStablePrefix(key string) uint64 {
+	if len(key) >= 8 {
+		return uint64(key[0])<<56 | uint64(key[1])<<48 | uint64(key[2])<<40 | uint64(key[3])<<32 |
+			uint64(key[4])<<24 | uint64(key[5])<<16 | uint64(key[6])<<8 | uint64(key[7])
+	}
+	var p uint64
+	for i := 0; i < 8; i++ {
+		p <<= 8
+		if i < len(key) {
+			p |= uint64(key[i])
+		}
+	}
+	return p
 }
 
 // internal
@@ -604,6 +689,7 @@ func (s *keyStable) delKey(needle []byte) (found bool) {
 		copy(s.sorted[w:], s.sorted[w+1:])
 	}
 	s.sorted = s.sorted[:last]
+	s.sortedLen = len(s.sorted)
 	return
 }
 

@@ -1,44 +1,47 @@
 package yogadb
 
-import "sort"
+import "slices"
 
-// Deferred old-version lookups for the live-key counters.
+// Deferred old-version accounting for the live-key counters.
 //
 // The counters (liveKeys/liveBigKeys/liveSmallKeys) need each write's
 // old->new key-state transition. When the old version is in the memtable
 // that is free. When it may be in FlexSpace, looking it up costs a page
-// read on every Put (a pread when the page is not cached), which dominated
-// online Put latency. Instead the write counts the key as new (an
-// optimistic ksNotExists -> new transition) and records it here. Later,
-// keys are looked up in sorted order with one page load per page, and the
-// counters are corrected: a live old version is subtracted.
+// read (a pread on cache miss) on every write. Instead, the first write of
+// a key to a memtable generation that may have a FlexSpace version counts
+// the key as new (an optimistic ksNotExists -> new transition) and records
+// the key here. The correction - subtracting the FlexSpace version's state
+// when there is one - is applied when the memtable is flushed, by
+// correctFlushGroupCountsLocked: the flush merges each memtable key into
+// its FlexSpace page in key order anyway, so it sees the old version for
+// free.
 //
-// Validity: FlexSpace content only changes when the memtable is flushed,
-// and flushMemtable folds the list first, so a deferred lookup sees exactly
-// the old version the write replaced. Later writes to the same key find it
-// in the memtable and adjust the counters relative to the memtable version,
-// which the optimistic accounting already reflects.
+// Uniformity: every write that puts a key into the memtable for the first
+// time either knows the key has no FlexSpace version (FlexSpace empty, key
+// bloom says absent, or a lookup found nothing) and counts it exactly, or
+// counts it optimistically via deferKeyState. No write counts relative to
+// a FlexSpace version it looked up. So at flush, every memtable key that
+// has a FlexSpace version was counted optimistically, and the flush
+// subtracts the FlexSpace state for exactly those keys. Later writes to the
+// same key find it in the memtable and adjust relative to the memtable
+// version, which the optimistic accounting already reflects.
 //
-// Concurrency: entries are appended only under the exclusive topMutRW.
-// Readers holding the shared lock may resolve entries (pendingMu
-// serializes them) and read the corrected counts, but never modify the
-// counters; foldPendingKeyStatesXLocked (exclusive lock) applies the
-// corrections, the auto-vacuum dead-byte accounting, and key-bloom
-// additions, then clears the list. The list belongs to one memtable
-// generation: memtable.clearData drops it (after a fold on flush paths; a
-// rollback restores the counters it saved before the transaction).
-
-type pendingKeyState struct {
-	key   string
-	first KV // the first memtable version's value pointer state (Value not kept)
-
-	resolved bool
-	oldFound bool
-	oldKV    KV
-}
+// Readers (Len, LenBigSmall, metrics) need exact counts between flushes:
+// liveCounts resolves the recorded keys against FlexSpace (incrementally,
+// in key order) and adds the correction without modifying the counters.
+//
+// Concurrency: keys are appended only under the exclusive topMutRW.
+// Readers holding the shared lock may resolve (pendingMu serializes them);
+// the counters change only under the exclusive lock. The list belongs to
+// one memtable generation: memtable.clearData drops it (after the flush has
+// applied the corrections; on rollback the saved counters are restored).
 
 type keyCountDelta struct {
 	live, big, small int64
+
+	// Obsolete bytes for the auto-vacuum trigger (only with auto-vacuum
+	// on), against each key's memtable version at resolve time.
+	deletedBytes int64
 }
 
 func (d *keyCountDelta) remove(st keyState) {
@@ -52,34 +55,32 @@ func (d *keyCountDelta) remove(st keyState) {
 	}
 }
 
-// deferKeyState counts kv's key as new and records it for a deferred
-// old-version lookup. Caller holds topMutRW exclusively and has checked
-// that the key was not in the memtable.
+// deferKeyState counts kv's key as new and records it for correction at
+// flush. Caller holds topMutRW exclusively and has checked that the key was
+// not in the memtable.
 func (db *FlexDB) deferKeyState(kv KV) {
 	db.adjustKeyCounters(ksNotExists, kvToState(kv))
-	m := &db.mt
-	m.pendingKS = append(m.pendingKS, pendingKeyState{
-		key:   kv.Key,
-		first: KV{Key: kv.Key, Vptr: kv.Vptr},
-	})
+	db.mt.pendingKS = append(db.mt.pendingKS, kv.Key)
 }
 
-// resolvePendingKeyStatesLocked looks up every unresolved entry's old
-// version in FlexSpace, in key order, loading each page once. Caller holds
-// topMutRW (shared or exclusive) and m.pendingMu.
-func (db *FlexDB) resolvePendingKeyStatesLocked() {
-	m := &db.mt
-	if m.pendingResolved == len(m.pendingKS) {
+// testHookPendingLookup, when set, is called with the number of keys each
+// time deferred keys are looked up in FlexSpace outside the flush merge.
+var testHookPendingLookup func(n int)
+
+// lookupFlexSpaceSorted calls fn with the FlexSpace version of each key,
+// visiting keys in ascending order (keys must be sorted) and loading each
+// page once. Lookup errors count as absent (as the pre-deferral per-Put
+// lookup did). Caller holds topMutRW (shared or exclusive).
+func (db *FlexDB) lookupFlexSpaceSorted(keys []string, fn func(key string, old KV, found bool)) {
+	if testHookPendingLookup != nil {
+		testHookPendingLookup(len(keys))
+	}
+	if db.tree == nil || db.tree.root == nil || db.ff.Size() == 0 {
+		for _, k := range keys {
+			fn(k, KV{}, false)
+		}
 		return
 	}
-	idx := make([]int, 0, len(m.pendingKS)-m.pendingResolved)
-	for i := range m.pendingKS {
-		if !m.pendingKS[i].resolved {
-			idx = append(idx, i)
-		}
-	}
-	sort.Slice(idx, func(a, b int) bool { return m.pendingKS[idx[a]].key < m.pendingKS[idx[b]].key })
-
 	var nh memSparseIndexTreeHandler
 	var curAnchor *dbAnchor
 	var curPart *intervalCachePartition
@@ -90,48 +91,66 @@ func (db *FlexDB) resolvePendingKeyStatesLocked() {
 			curFce = nil
 		}
 	}
-	for _, i := range idx {
-		e := &m.pendingKS[i]
-		e.resolved = true
-		m.pendingResolved++
-		if db.tree == nil || db.tree.root == nil || db.ff.Size() == 0 {
-			continue
-		}
-		db.tree.treeNodeHandlerNextAnchor(&nh, e.key)
+	for _, k := range keys {
+		db.tree.treeNodeHandlerNextAnchor(&nh, k)
 		anchor := nh.node.anchors[nh.idx]
 		if anchor != curAnchor {
 			release()
 			curAnchor = anchor
-			if anchor == nil || anchor.psize == 0 {
+			if anchor != nil && anchor.psize != 0 {
+				curPart = db.cache.getPartition(anchor)
+				fce, err := curPart.getEntry(anchor, uint64(anchor.loff+nh.shift), db)
+				if err != nil {
+					curPart.releaseEntry(fce)
+				} else {
+					curFce = fce
+				}
+			}
+		}
+		if curFce != nil {
+			if j, ok := intervalCacheEntryFindKeyGE(curFce, k); ok {
+				fn(k, curFce.kvs[j], true)
 				continue
 			}
-			curPart = db.cache.getPartition(anchor)
-			fce, err := curPart.getEntry(anchor, uint64(anchor.loff+nh.shift), db)
-			if err != nil {
-				// As before deferral: an unreadable old version counts as absent.
-				curPart.releaseEntry(fce)
-				curAnchor = nil
-				continue
-			}
-			curFce = fce
 		}
-		if curFce == nil {
-			continue
-		}
-		if j, ok := intervalCacheEntryFindKeyGE(curFce, e.key); ok {
-			e.oldFound = true
-			e.oldKV = curFce.kvs[j]
-			m.pendingDelta.remove(kvToState(e.oldKV))
-		}
+		fn(k, KV{}, false)
 	}
 	release()
+}
+
+// resolvePendingKeyStatesLocked folds the not-yet-resolved recorded keys'
+// FlexSpace versions into m.pendingDelta. Caller holds topMutRW (shared or
+// exclusive) and m.pendingMu.
+func (db *FlexDB) resolvePendingKeyStatesLocked() {
+	m := &db.mt
+	if m.pendingResolved == len(m.pendingKS) {
+		return
+	}
+	keys := slices.Clone(m.pendingKS[m.pendingResolved:])
+	slices.Sort(keys)
+	autoVacuum := db.cfg.AutoVacuumPct > 0
+	db.lookupFlexSpaceSorted(keys, func(key string, old KV, found bool) {
+		if !found {
+			return
+		}
+		m.pendingDelta.remove(kvToState(old))
+		if autoVacuum {
+			if cur, ok := m.get(key, false); ok {
+				n, _ := autoVacuumObsoleteBytes(old, true, cur)
+				m.pendingDelta.deletedBytes += n
+			}
+		}
+	})
+	m.pendingResolved = len(m.pendingKS)
 }
 
 // liveCounts returns exact live-key counts. Caller holds topMutRW (shared
 // or exclusive). The stored counters are not modified.
 func (db *FlexDB) liveCounts() (live, big, small int64) {
 	m := &db.mt
-	if len(m.pendingKS) == 0 {
+	if len(m.pendingKS) == 0 || m.flushCorrectedAny {
+		// (flushCorrectedAny: a flush failed part way; its applied
+		// corrections are already in the counters.)
 		return db.liveKeys, db.liveBigKeys, db.liveSmallKeys
 	}
 	m.pendingMu.Lock()
@@ -141,40 +160,89 @@ func (db *FlexDB) liveCounts() (live, big, small int64) {
 	return db.liveKeys + d.live, db.liveBigKeys + d.big, db.liveSmallKeys + d.small
 }
 
-// foldPendingKeyStatesXLocked resolves all deferred lookups and applies
-// them to the counters, auto-vacuum accounting, and key bloom; then clears
-// the list. Caller holds topMutRW exclusively. Must run before FlexSpace
-// changes (flushMemtable calls it first).
+func (db *FlexDB) liveCountsTotal() int64 {
+	live, _, _ := db.liveCounts()
+	return live
+}
+
+// correctFlushGroupCountsLocked applies the deferred corrections for one
+// flush group (memtable KVs in key order, all under one anchor) before the
+// group is written into FlexSpace: each key with a FlexSpace version is
+// un-counted for that version, and the version is noted as obsolete for
+// auto-vacuum. Caller holds topMutRW exclusively.
+func (db *FlexDB) correctFlushGroupCountsLocked(group []KV) {
+	m := &db.mt
+	if len(m.pendingKS) == 0 || len(group) == 0 {
+		return
+	}
+	if m.flushCorrectedAny && group[len(group)-1].Key <= m.flushCorrectedThrough {
+		return // already applied by an earlier, failed attempt of this flush
+	}
+	var nh memSparseIndexTreeHandler
+	db.tree.treeNodeHandlerNextAnchor(&nh, group[0].Key)
+	anchor := nh.node.anchors[nh.idx]
+	if anchor != nil && anchor.psize != 0 {
+		partition := db.cache.getPartition(anchor)
+		fce, err := partition.getEntry(anchor, uint64(anchor.loff+nh.shift), db)
+		if err == nil {
+			existing := fce.kvs[:fce.count]
+			i, j := 0, 0
+			for i < len(existing) && j < len(group) {
+				switch {
+				case existing[i].Key < group[j].Key:
+					i++
+				case existing[i].Key > group[j].Key:
+					j++
+				default:
+					if !m.flushCorrectedAny || group[j].Key > m.flushCorrectedThrough {
+						old := existing[i]
+						db.adjustKeyCounters(kvToState(old), ksNotExists)
+						db.noteAutoVacuumObsoleteKV(old, true, group[j])
+					}
+					i++
+					j++
+				}
+			}
+		}
+		partition.releaseEntry(fce)
+	}
+	m.flushCorrectedThrough = group[len(group)-1].Key
+	m.flushCorrectedAny = true
+}
+
+// foldPendingKeyStatesXLocked applies all deferred corrections now, by
+// looking the recorded keys up in FlexSpace; then clears the list. For the
+// flush paths that do not go through flushMemtableByAnchor (bulk reload
+// merge). Caller holds topMutRW exclusively; FlexSpace must not yet contain
+// this memtable's versions.
 func (db *FlexDB) foldPendingKeyStatesXLocked() {
 	m := &db.mt
 	if len(m.pendingKS) == 0 {
 		return
 	}
 	m.pendingMu.Lock()
-	db.resolvePendingKeyStatesLocked()
-	for i := range m.pendingKS {
-		e := &m.pendingKS[i]
-		if e.oldFound {
-			db.adjustKeyCounters(kvToState(e.oldKV), ksNotExists)
-		} else {
-			db.rememberNewKeyBloomLocked(e.key)
+	defer m.pendingMu.Unlock()
+	keys := slices.Clone(m.pendingKS)
+	slices.Sort(keys)
+	db.lookupFlexSpaceSorted(keys, func(key string, old KV, found bool) {
+		if !found {
+			return
 		}
-		db.noteAutoVacuumObsoleteKV(e.oldKV, e.oldFound, e.first)
-	}
+		db.adjustKeyCounters(kvToState(old), ksNotExists)
+		if cur, ok := m.get(key, true); ok {
+			db.noteAutoVacuumObsoleteKV(old, true, cur)
+		}
+	})
 	m.resetPendingKeyStatesLocked()
-	m.pendingMu.Unlock()
 }
 
 // resetPendingKeyStatesLocked drops the list without applying it. Caller
-// holds topMutRW exclusively (and pendingMu, or no reader can be active).
+// holds topMutRW exclusively.
 func (m *memtable) resetPendingKeyStatesLocked() {
 	clear(m.pendingKS)
 	m.pendingKS = m.pendingKS[:0]
 	m.pendingResolved = 0
 	m.pendingDelta = keyCountDelta{}
-}
-
-func (db *FlexDB) liveCountsTotal() int64 {
-	live, _, _ := db.liveCounts()
-	return live
+	m.flushCorrectedThrough = ""
+	m.flushCorrectedAny = false
 }

@@ -295,22 +295,20 @@ func (b *snapshotBuilder) close() error {
 }
 func (b *snapshotBuilder) apply(kv KV) error {
 	db := b.stage
-	prev, found := db.mt.get(kv.Key, true)
-	if !found {
-		var err error
-		prev, found, err = db.getPassthroughKV(kv.Key, true)
-		if err != nil {
-			return err
-		}
-	}
-	old := ksNotExists
-	if found {
-		old = kvToState(prev)
-	}
-	db.mt.put(kv, true)
+	prev, found := db.mt.put(kv, true)
 	db.mt.empty.Store(false)
+	if !found && db.ff.Size() != 0 && db.keyBloomMayExistLocked(kv.Key, true) {
+		// May have a FlexSpace version: count optimistically, corrected at
+		// flush (pending_keystate.go).
+		db.deferKeyState(kv)
+	} else {
+		old := ksNotExists
+		if found {
+			old = kvToState(prev)
+		}
+		db.adjustKeyCounters(old, kvToState(kv))
+	}
 	db.rememberKeyBloomLocked(kv.Key)
-	db.adjustKeyCounters(old, kvToState(kv))
 	size := int64(len(kv.Key))
 	if !kv.isTombstone() {
 		size += int64(kv.Vptr.Length)
@@ -478,8 +476,8 @@ func (b *snapshotBuilder) checkpoint(c walCut) error {
 		return errors.New("snapshot group count mismatch")
 	}
 	db := b.stage
-	if db.liveBigKeys != c.Big || db.liveSmallKeys != c.Small {
-		return fmt.Errorf("snapshot live count mismatch: have (%d,%d), expected (%d,%d)", db.liveBigKeys, db.liveSmallKeys, c.Big, c.Small)
+	if _, big, small := db.liveCounts(); big != c.Big || small != c.Small {
+		return fmt.Errorf("snapshot live count mismatch: have (%d,%d), expected (%d,%d)", big, small, c.Big, c.Small)
 	}
 	db.hlc.ReceiveMessageWithHLC(c.Clock)
 	if err := db.writeLockHeldSyncCheckpoint(); err != nil {

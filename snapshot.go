@@ -375,6 +375,7 @@ func (db *FlexDB) restoreSnapshotRoot(r snapshotRoot) {
 	} else {
 		db.tree = s.baseTree
 	}
+	db.mt.resetPendingKeyStatesLocked() // the counters below are exact
 	db.liveBigKeys, db.liveSmallKeys, db.liveKeys = r.Big, r.Small, r.Big+r.Small
 	atomic.StoreInt64(&db.LogicalBytesWritten, r.Logical-db.totalLogicalBase)
 	atomic.StoreInt64(&db.autoVacuumDeletedBytes, r.AutoDeleted)
@@ -512,8 +513,8 @@ func (db *FlexDB) BeginSnapshot() (info Snapshot, err error) {
 	if err = db.vfs.MkdirAll(dir, 0700); err != nil {
 		return Snapshot{}, err
 	}
-	db.foldPendingKeyStatesXLocked()
-	r := snapshotRoot{Physical: db.totalPhysicalBytesWrit(), AutoDeleted: atomic.LoadInt64(&db.autoVacuumDeletedBytes), AutoVLOG: atomic.LoadInt64(&db.autoVacuumVLOGDeletedBytes), ID: id, Big: db.liveBigKeys, Small: db.liveSmallKeys, Logical: db.totalLogicalBytesWrit(), Clock: db.hlc.Aload()}
+	_, liveBig, liveSmall := db.liveCounts()
+	r := snapshotRoot{Physical: db.totalPhysicalBytesWrit(), AutoDeleted: atomic.LoadInt64(&db.autoVacuumDeletedBytes), AutoVLOG: atomic.LoadInt64(&db.autoVacuumVLOGDeletedBytes), ID: id, Big: liveBig, Small: liveSmall, Logical: db.totalLogicalBytesWrit(), Clock: db.hlc.Aload()}
 	if _, err = writeSnapshotMeta(db.vfs, filepath.Join(dir, "ROOT"), r); err != nil {
 		return Snapshot{}, err
 	}
