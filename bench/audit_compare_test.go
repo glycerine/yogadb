@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io/fs"
+	mathrand "math/rand/v2"
 	"os"
 	"path/filepath"
 	"strings"
@@ -37,7 +38,6 @@ func TestAuditCompare(t *testing.T) {
 		{"kk2m", 2_000_000, false},
 	}
 	want := os.Getenv("AUDIT_SETS")
-	engines := []string{"YogaDB bulk-then-AllowReads", "YogaDB online RW nofsync", "TreeDB fast", "TreeDB wal_on_fast"}
 
 	var out strings.Builder
 	for _, ds := range sets {
@@ -60,18 +60,60 @@ func TestAuditCompare(t *testing.T) {
 		if ds.json {
 			vdesc = "256B JSON"
 		}
-		fmt.Fprintf(&out, "\n### %d keys x 21B/%s\n\n", ds.n, vdesc)
-		fmt.Fprintf(&out, "| Engine / Mode | Insert | Disk Pre -> Post | Compact | ScanCnt | ScanKV | RandGet | OnlinePut |\n")
-		fmt.Fprintf(&out, "|---|---|---|---|---|---|---|---|\n")
-		for _, eng := range engines {
-			r := auditRun(t, eng, keys, vals, newVals)
-			fmt.Fprintf(&out, "| %s | %s | %.2fM -> %.2fM | %s | %.1f ns | %.1f ns | %s | %s |\n",
-				eng, r.insert.Round(time.Millisecond), r.pre/(1<<20), r.post/(1<<20), r.compact.Round(time.Millisecond),
-				r.scanCnt, r.scanKV, r.randGet.Round(time.Nanosecond), r.onlinePut.Round(time.Nanosecond))
-			t.Logf("%s %s done", ds.name, eng)
-		}
+		auditTable(t, &out, ds.name, vdesc, keys, vals, newVals)
 	}
 	t.Logf("\n%s", out.String())
+}
+
+// TestAuditCompareIncompressibleRandomLargeValues is the 256B-value
+// comparison with values of uniformly random bytes. The JSON set favors
+// TreeDB: its always-on compaction compresses the repetitive JSON, while
+// YogaDB leaves compression to the user. Random values cannot be
+// compressed, so this set shows what TreeDB's always-on compaction costs
+// (time, CPU) when it buys no space. Opt-in:
+//
+//	AUDIT_COMPARE=1 go test -run TestAuditCompareIncompressibleRandomLargeValues -v -timeout 60m
+func TestAuditCompareIncompressibleRandomLargeValues(t *testing.T) {
+	if os.Getenv("AUDIT_COMPARE") == "" {
+		t.Skip("set AUDIT_COMPARE=1 to run")
+	}
+	const n = 1_000_000
+	keys := auditKeys(n, 0)
+	vals := auditRandomValues(n, 256, 1)
+	newVals := auditRandomValues(n, 256, 2) // overwrites: fresh random bytes
+	var out strings.Builder
+	auditTable(t, &out, "rand1m", "256B incompressible random", keys, vals, newVals)
+	t.Logf("\n%s", out.String())
+}
+
+// auditRandomValues returns n values of size bytes each from a seeded
+// ChaCha8 stream (incompressible, reproducible).
+func auditRandomValues(n, size int, seed byte) [][]byte {
+	var s [32]byte
+	s[0] = seed
+	r := mathrand.NewChaCha8(s)
+	backing := make([]byte, n*size)
+	r.Read(backing)
+	vals := make([][]byte, n)
+	for i := range vals {
+		vals[i] = backing[i*size : (i+1)*size : (i+1)*size]
+	}
+	return vals
+}
+
+var auditEngines = []string{"YogaDB bulk-then-AllowReads", "YogaDB online RW nofsync", "TreeDB fast", "TreeDB wal_on_fast"}
+
+func auditTable(t *testing.T, out *strings.Builder, name, vdesc string, keys, vals, newVals [][]byte) {
+	fmt.Fprintf(out, "\n### %d keys x 21B/%s\n\n", len(keys), vdesc)
+	fmt.Fprintf(out, "| Engine / Mode | Insert | Disk Pre -> Post | Compact | ScanCnt | ScanKV | RandGet | OnlinePut |\n")
+	fmt.Fprintf(out, "|---|---|---|---|---|---|---|---|\n")
+	for _, eng := range auditEngines {
+		r := auditRun(t, eng, keys, vals, newVals)
+		fmt.Fprintf(out, "| %s | %s | %.2fM -> %.2fM | %s | %.1f ns | %.1f ns | %s | %s |\n",
+			eng, r.insert.Round(time.Millisecond), r.pre/(1<<20), r.post/(1<<20), r.compact.Round(time.Millisecond),
+			r.scanCnt, r.scanKV, r.randGet.Round(time.Nanosecond), r.onlinePut.Round(time.Nanosecond))
+		t.Logf("%s %s done", name, eng)
+	}
 }
 
 type auditResult struct {
