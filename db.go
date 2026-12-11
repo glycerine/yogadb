@@ -1389,6 +1389,13 @@ type FlexDB struct {
 	// scratch buffers (reused; protected by ffMu write lock)
 	kvbuf1 []byte
 	itvbuf []byte
+	// pageEnc holds a slotted page encoded for FlexSpace to copy at once
+	// (encodePage: flushDirtyPages, treeInsertAnchor), so a flush does
+	// not allocate a page per dirty interval.
+	pageEnc []byte
+	// flushGroupBuf is flushMemtableChunk's group of memtable entries,
+	// kept from chunk to chunk (the flusher holds flushMu).
+	flushGroupBuf []KV
 
 	// Write-byte counters (accessed atomically)
 	MemWALBytesWritten  int64 // WAL (FLEXDB.MEMWAL) bytes written
@@ -5501,7 +5508,7 @@ func (db *FlexDB) putPassthroughInitial(kv KV, nh *memSparseIndexTreeHandler, an
 	// until the first dirty flush that needs to grow the page, at which point
 	// flushDirtyPages uses ff.Update to resize to slottedPageMaxSize.
 	// This avoids ~47% space waste for pages that are never updated after initial flush.
-	buf := slottedPageEncode(kvs)
+	buf := db.encodePage(kvs, false)
 	psize := uint32(len(buf))
 
 	tag := flexdbTagGenerate(true, 0)
@@ -5547,12 +5554,14 @@ func (db *FlexDB) putPassthroughR(kv KV, nh *memSparseIndexTreeHandler, anchor *
 			db.putPassthroughMarkDirty(nh, anchor, fce)
 			return nil
 		}
-		// Inserting a new key - page genuinely full. Split.
-		kvs, size := intervalCacheEntryPreviewUpsert(fce, kv, idx, eq)
-		snap := partition.snapshotEntry(fce)
-		partition.replaceEntryContents(fce, kvs, size)
+		// Inserting a new key - page genuinely full. Insert it in
+		// place and split; if the split fails, take the key out again
+		// (treeInsertAnchor changes fce only once it cannot fail).
+		// Copying the interval to preview the insert, and again to
+		// snapshot it, cost two interval copies per split.
+		partition.cacheEntryInsert(fce, kv, idx)
 		if err := db.treeInsertAnchor(nh, partition, fce); err != nil {
-			partition.restoreEntry(fce, snap)
+			partition.cacheEntryDelete(fce, idx)
 			return err
 		}
 		db.putPassthroughMarkDirty(nh, anchor, fce)
@@ -5579,6 +5588,26 @@ func (db *FlexDB) putPassthroughMarkDirty(nh *memSparseIndexTreeHandler, anchor 
 	anchor.unsorted = 0
 }
 
+// encodePage encodes kvs as a slotted page, padded to
+// slottedPageMaxSize if padded, into db.pageEnc. The result is valid
+// until the next encodePage: write it to FlexSpace before then.
+func (db *FlexDB) encodePage(kvs []KV, padded bool) []byte {
+	target := 0
+	if padded {
+		target = slottedPageMaxSize
+	}
+	return db.encodePageTo(kvs, target)
+}
+
+// encodePageTo is encodePage padded to target bytes (0: tight).
+func (db *FlexDB) encodePageTo(kvs []KV, target int) []byte {
+	buf := slottedPageEncodeIntoBuffer(db.pageEnc, kvs, 0, target)
+	if cap(buf) > cap(db.pageEnc) {
+		db.pageEnc = buf[:0]
+	}
+	return buf
+}
+
 func (db *FlexDB) treeInsertAnchor(nh *memSparseIndexTreeHandler, partition *intervalCachePartition, fce *intervalCacheEntry) error {
 	anchor := nh.node.anchors[nh.idx]
 	anchorLoff := uint64(anchor.loff + nh.shift)
@@ -5589,12 +5618,7 @@ func (db *FlexDB) treeInsertAnchor(nh *memSparseIndexTreeHandler, partition *int
 	oldPSize := anchor.psize
 
 	// Left half: encode and Update if psize changed.
-	var leftBuf []byte
-	if db.cfg.PaddedSplits {
-		leftBuf = slottedPageEncodePadded(fce.kvs[:leftCount], slottedPageMaxSize)
-	} else {
-		leftBuf = slottedPageEncode(fce.kvs[:leftCount])
-	}
+	leftBuf := db.encodePage(fce.kvs[:leftCount], db.cfg.PaddedSplits)
 	leftPSize := uint32(len(leftBuf))
 	anchor.unsorted = 0
 	if leftPSize != oldPSize {
@@ -5607,12 +5631,8 @@ func (db *FlexDB) treeInsertAnchor(nh *memSparseIndexTreeHandler, partition *int
 	// putPassthroughR's split path). Content written on flush.
 
 	// Right half: encode and Insert.
-	var rightBuf []byte
-	if db.cfg.PaddedSplits {
-		rightBuf = slottedPageEncodePadded(fce.kvs[leftCount:fce.count], slottedPageMaxSize)
-	} else {
-		rightBuf = slottedPageEncode(fce.kvs[leftCount:fce.count])
-	}
+	// leftBuf has been written; its scratch is free for the right half.
+	rightBuf := db.encodePage(fce.kvs[leftCount:fce.count], db.cfg.PaddedSplits)
 	rightPSize := uint32(len(rightBuf))
 	newAnchorLoff := anchorLoff + uint64(leftPSize)
 	newAnchorKey := fce.kvs[leftCount].Key
@@ -6428,7 +6448,18 @@ func (db *FlexDB) flushMemtableChunk(m *memtable, x bool, budget time.Duration) 
 		start = m.flushThrough
 	}
 
-	group := make([]KV, 0, memtableFlushBatch)
+	// The group buffer outlives the chunk: the flush worker installs a
+	// memtable in many short chunks, and a group grows to
+	// flexdbSparseIntervalCount entries. Clear it on the way out so it
+	// does not keep the memtable's keys and values alive.
+	group := db.flushGroupBuf[:0]
+	if cap(group) == 0 {
+		group = make([]KV, 0, memtableFlushBatch)
+	}
+	defer func() {
+		clear(group[:cap(group)])
+		db.flushGroupBuf = group[:0]
+	}()
 	var groupEnd string
 	var haveGroupEnd bool
 	stopped := false
@@ -6539,7 +6570,7 @@ func (db *FlexDB) putPassthroughBatch(kvs []KV, nh *memSparseIndexTreeHandler) e
 	if fitTarget < slottedPageMaxSize {
 		fitTarget = slottedPageMaxSize
 	}
-	encodedSize := len(slottedPageEncode(merged))
+	encodedSize := slottedPageEncodedLen(merged)
 
 	if len(merged) <= flexdbSparseIntervalCount && encodedSize <= fitTarget {
 		partition.replaceEntryContents(fce, merged, size)
@@ -6553,8 +6584,8 @@ func (db *FlexDB) putPassthroughBatch(kvs []KV, nh *memSparseIndexTreeHandler) e
 
 	if len(merged) <= flexdbSparseIntervalCount*2 {
 		leftCount := len(merged) - len(merged)/2
-		if len(slottedPageEncode(merged[:leftCount])) <= slottedPageMaxSize &&
-			len(slottedPageEncode(merged[leftCount:])) <= slottedPageMaxSize {
+		if slottedPageEncodedLen(merged[:leftCount]) <= slottedPageMaxSize &&
+			slottedPageEncodedLen(merged[leftCount:]) <= slottedPageMaxSize {
 			partition.replaceEntryContents(fce, merged, size)
 			if err := db.treeInsertAnchor(nh, partition, fce); err != nil {
 				partition.releaseEntry(fce)

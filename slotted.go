@@ -159,6 +159,34 @@ func slottedPageEncodeInto(kvs []KV, unsorted uint8, targetSize int) []byte {
 	return slottedPageEncodeIntoBuffer(nil, kvs, unsorted, targetSize)
 }
 
+// slottedPageSizes returns a non-empty page's base HLC (the least)
+// and the sizes of its entry records and of its values region. Each
+// entry record = 2B keyLen + 2B valInfo + optional Uvarint Vtyp +
+// varint(HLC delta) + keyLen bytes.
+func slottedPageSizes(kvs []KV) (baseHLC HLC, totalEntriesSize, totalValsSize int) {
+	baseHLC = kvs[0].Hlc
+	for i := 1; i < len(kvs); i++ {
+		if kvs[i].Hlc < baseHLC {
+			baseHLC = kvs[i].Hlc
+		}
+	}
+	for i := range kvs {
+		totalEntriesSize += 4 + slottedEntryVtypBytes(kvs[i]) + uvarintLen64(uint64(kvs[i].Hlc-baseHLC)) + len(kvs[i].Key)
+		totalValsSize += slottedValBytes(kvs[i])
+	}
+	return
+}
+
+// slottedPageEncodedLen is len(slottedPageEncode(kvs)), without
+// encoding (or allocating) the page.
+func slottedPageEncodedLen(kvs []KV) int {
+	if len(kvs) == 0 {
+		return 0
+	}
+	_, e, v := slottedPageSizes(kvs)
+	return slottedPageHeaderSize + e + v + slottedPageCRCSize
+}
+
 func slottedPageEncodeIntoBuffer(dst []byte, kvs []KV, unsorted uint8, targetSize int) []byte {
 	count := len(kvs)
 	if count == 0 {
@@ -178,26 +206,7 @@ func slottedPageEncodeIntoBuffer(dst []byte, kvs []KV, unsorted uint8, targetSiz
 		panic(fmt.Sprintf("slottedPageEncode: too many KVs: %d", count))
 	}
 
-	// Find baseHLC (minimum).
-	baseHLC := kvs[0].Hlc
-	for i := 1; i < count; i++ {
-		if kvs[i].Hlc < baseHLC {
-			baseHLC = kvs[i].Hlc
-		}
-	}
-
-	// Compute entry record sizes and total values size.
-	// Each entry record = 2B keyLen + 2B valInfo + optional
-	// Uvarint Vtyp + varint(HLC delta) + keyLen bytes.
-	var hlcBuf [binary.MaxVarintLen64]byte
-	totalEntriesSize := 0
-	totalValsSize := 0
-	for i := 0; i < count; i++ {
-		delta := uint64(kvs[i].Hlc - baseHLC)
-		varintLen := binary.PutUvarint(hlcBuf[:], delta)
-		totalEntriesSize += 4 + slottedEntryVtypBytes(kvs[i]) + varintLen + len(kvs[i].Key)
-		totalValsSize += slottedValBytes(kvs[i])
-	}
+	baseHLC, totalEntriesSize, totalValsSize := slottedPageSizes(kvs)
 
 	contentSize := slottedPageHeaderSize +
 		totalEntriesSize +
@@ -217,11 +226,9 @@ func slottedPageEncodeIntoBuffer(dst []byte, kvs []KV, unsorted uint8, targetSiz
 	}
 
 	var buf []byte
-	if cap(dst) >= totalSize {
+	reused := cap(dst) >= totalSize
+	if reused {
 		buf = dst[:totalSize]
-		if targetSize > contentSize {
-			clear(buf[contentSize:targetSize])
-		}
 	} else {
 		buf = make([]byte, totalSize)
 	}
@@ -253,10 +260,12 @@ func slottedPageEncodeIntoBuffer(dst []byte, kvs []KV, unsorted uint8, targetSiz
 	// Value[0] is closest to CRC end, value[N-1] is farthest.
 	valEnd := totalSize - slottedPageCRCSize // points past last value byte
 	for i := 0; i < count; i++ {
-		vb := slottedValBytesOf(kvs[i])
-		valStart := valEnd - len(vb)
-		copy(buf[valStart:], vb)
-		valEnd = valStart
+		valEnd = slottedPutValBefore(buf, valEnd, kvs[i])
+	}
+	if reused {
+		// A padded page's gap lies between the entry records and the
+		// values; zero what the buffer last held there.
+		clear(buf[entryOff:valEnd])
 	}
 
 	// --- CRC32C ---
@@ -307,10 +316,7 @@ func slottedPageEncodeKnownSize(dst []byte, kvs []KV, baseHLC HLC, totalSize int
 
 	valEnd := totalSize - slottedPageCRCSize
 	for i := 0; i < count; i++ {
-		vb := slottedValBytesOf(kvs[i])
-		valStart := valEnd - len(vb)
-		copy(buf[valStart:], vb)
-		valEnd = valStart
+		valEnd = slottedPutValBefore(buf, valEnd, kvs[i])
 	}
 	if entryOff > valEnd {
 		panic(fmt.Sprintf("slottedPageEncodeKnownSize: entry/value overlap entryOff=%d valEnd=%d total=%d", entryOff, valEnd, totalSize))
@@ -425,10 +431,7 @@ func slottedPageEncodeKnownSizeSmallInlineZeroVtyp(dst []byte, kvs []KV, baseHLC
 
 	valEnd := totalSize - slottedPageCRCSize
 	for i := 0; i < count; i++ {
-		v := slottedValBytesOf(kvs[i])
-		valStart := valEnd - len(v)
-		copy(buf[valStart:], v)
-		valEnd = valStart
+		valEnd = slottedPutValBefore(buf, valEnd, kvs[i])
 	}
 	if entryOff > valEnd {
 		panic(fmt.Sprintf("slottedPageEncodeKnownSizeSmallInlineZeroVtyp: entry/value overlap entryOff=%d valEnd=%d total=%d", entryOff, valEnd, totalSize))
@@ -840,6 +843,22 @@ func slottedValBytes(kv KV) int {
 		return 0
 	}
 	return len(kv.Value)
+}
+
+// slottedPutValBefore writes kv's stored value bytes (as
+// slottedValBytesOf gives them) so that they end at buf[valEnd], and
+// returns where they start. A VPtr is encoded in place, so encoding a
+// page does not allocate per VLOG value.
+func slottedPutValBefore(buf []byte, valEnd int, kv KV) int {
+	if !kv.isTombstone() && kv.HasVPtr() {
+		valStart := valEnd - vptrSize
+		kv.Vptr.encode(buf[valStart:valEnd])
+		return valStart
+	}
+	vb := slottedValBytesOf(kv)
+	valStart := valEnd - len(vb)
+	copy(buf[valStart:], vb)
+	return valStart
 }
 
 // slottedValBytesOf returns the raw value bytes to store for a KV.

@@ -139,6 +139,18 @@ type Iter struct {
 	valBuf []byte
 	kvBuf  KV
 
+	// fetchBuf holds the VLOG value FetchV/GetAnySize return, borrowed
+	// until the iterator moves, so a scan reading every value reuses
+	// one buffer instead of allocating per row.
+	fetchBuf []byte
+
+	// mergedKV and mergedVal hold the entry a memtable+FlexSpace merged
+	// seek returns, reused from row to row: the callers save the
+	// current key before seeking again, and values are borrowed until
+	// the iterator moves.
+	mergedKV  KV
+	mergedVal []byte
+
 	// Lazy value resolution. When pKV points into interval-cache memory,
 	// valueNeedsCopy is true and the first value accessor copies into valBuf.
 	// When pKV is an owned merged result, accessors can return pKV.Value
@@ -877,8 +889,25 @@ func (it *Iter) mergedSeekGE(target string, strict bool, x bool) (kv *KV, found 
 		}
 
 		// iter should not pull in big values. let the user do that in code if they want them.
-		return &KV{Key: minKey, Value: dupBytes(bestKV.Value), Vptr: bestKV.Vptr, Hlc: bestKV.Hlc}, true
+		return it.mergedResult(minKey, &bestKV), true
 	}
+}
+
+// mergedResult copies a merged seek's winning entry into the
+// iterator's reused KV: its inline value into mergedVal (a nil value
+// stays nil, an empty one non-nil), so a scan over a non-empty memtable
+// does not allocate per row.
+func (it *Iter) mergedResult(key string, best *KV) *KV {
+	v := best.Value
+	if v != nil {
+		it.mergedVal = reuseAppend(it.mergedVal, v)
+		if it.mergedVal == nil {
+			it.mergedVal = make([]byte, 0, 64)
+		}
+		v = it.mergedVal
+	}
+	it.mergedKV = KV{Key: key, Value: v, Vptr: best.Vptr, Hlc: best.Hlc}
+	return &it.mergedKV
 }
 
 // flexSpaceOnlySeekGE is the ultra-fast path when the memtable is empty.
@@ -1087,7 +1116,7 @@ func (it *Iter) mergedSeekLE(target string, strict bool, x bool) (kv *KV, found 
 		}
 
 		// return a copy of the maxKey KV
-		return &KV{Key: maxKey, Value: dupBytes(bestKV.Value), Vptr: bestKV.Vptr, Hlc: bestKV.Hlc}, true
+		return it.mergedResult(maxKey, &bestKV), true
 	}
 }
 
@@ -1519,8 +1548,9 @@ func (it *Iter) KV() *KV {
 	return &it.kvBuf
 }
 
-// GetAnySize returns values large or small, if available. The returned key has
-// the same borrowed lifetime as Key().
+// GetAnySize returns values large or small, if available. The returned key
+// and value have the same borrowed lifetime as Key(): valid until the
+// iterator moves (see FetchV). Use GetAnySizeAppend to own the value.
 func (it *Iter) GetAnySize() (key string, val []byte, vtyp uint64, hlc HLC, found bool, err error) {
 	if !it.valid || it.pKV == nil {
 		return
@@ -1623,6 +1653,9 @@ func (it *Iter) Large() bool {
 
 // FetchV fetches the current iterator value
 // from the VLOG if the iterator points to a large value.
+// Like Key() and inline values, the returned bytes are borrowed: they
+// are valid until the iterator next moves or FetchV/GetAnySize is
+// called again. Copy them, or use FetchVAppend(nil), to keep them.
 // For inline values, this is equivalent to Vin(). Returns the value
 // bytes and any error from the VLOG read. If the value is
 // inline and not large, it will still be returned
@@ -1641,9 +1674,13 @@ func (it *Iter) FetchV() (val []byte, vtyp uint64, hlc HLC, err error) {
 	if !it.pKV.HasVPtr() {
 		return it.Vin(), it.pKV.Vtyp(), it.pKV.Hlc, nil
 	}
-	// A fresh copy, read like FetchVAppend: through the scan's readahead
-	// window, with CRC (not blake3) verification.
-	return it.FetchVAppend(nil)
+	// Read like FetchVAppend, through the scan's readahead window with
+	// CRC (not blake3) verification, into the iterator's reused buffer.
+	val, vtyp, hlc, err = it.FetchVAppend(it.fetchBuf[:0])
+	if cap(val) > cap(it.fetchBuf) {
+		it.fetchBuf = val[:0]
+	}
+	return val, vtyp, hlc, err
 }
 
 // FetchVAppend is FetchV that appends the current value to dst and

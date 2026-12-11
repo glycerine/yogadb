@@ -153,7 +153,7 @@ func (c *intervalCache) flushDirtyPages() error {
 				continue
 			}
 			absLoff := uint64(anchor.loff + shift)
-			buf := slottedPageEncodePadded(fce.kvs[:fce.count], int(anchor.psize))
+			buf := c.db.encodePageTo(fce.kvs[:fce.count], int(anchor.psize))
 			if len(buf) == int(anchor.psize) {
 				// Normal case: padded page fits exactly.
 				err := c.db.ff.Overwrite(buf, absLoff, uint64(anchor.psize))
@@ -176,7 +176,7 @@ func (c *intervalCache) flushDirtyPages() error {
 				if len(buf) > slottedPageMaxSize {
 					growTarget = len(buf)
 				}
-				padBuf := slottedPageEncodePadded(fce.kvs[:fce.count], growTarget)
+				padBuf := c.db.encodePageTo(fce.kvs[:fce.count], growTarget)
 				oldPsize := anchor.psize
 				anchor.unsorted = 0
 				_, err := c.db.updateAnchorPage(anchor, absLoff, padBuf, oldPsize)
@@ -611,43 +611,6 @@ func (p *intervalCachePartition) cacheEntryReplace(fce *intervalCacheEntry, kv K
 	fce.slotValid = false
 	p.mu.Lock()
 	p.size += int64(diff)
-	p.mu.Unlock()
-}
-
-type intervalCacheEntrySnapshot struct {
-	kvs           []KV
-	count         int
-	size          int
-	baseHLC       HLC
-	slotSize      int
-	slotValid     bool
-	partitionSize int64
-}
-
-func (p *intervalCachePartition) snapshotEntry(fce *intervalCacheEntry) intervalCacheEntrySnapshot {
-	p.mu.Lock()
-	partitionSize := p.size
-	p.mu.Unlock()
-	return intervalCacheEntrySnapshot{
-		kvs:           append([]KV(nil), fce.kvs[:fce.count]...),
-		count:         fce.count,
-		size:          fce.size,
-		baseHLC:       fce.baseHLC,
-		slotSize:      fce.slotSize,
-		slotValid:     fce.slotValid,
-		partitionSize: partitionSize,
-	}
-}
-
-func (p *intervalCachePartition) restoreEntry(fce *intervalCacheEntry, snap intervalCacheEntrySnapshot) {
-	fce.kvs = snap.kvs
-	fce.count = snap.count
-	fce.size = snap.size
-	fce.baseHLC = snap.baseHLC
-	fce.slotSize = snap.slotSize
-	fce.slotValid = snap.slotValid
-	p.mu.Lock()
-	p.size = snap.partitionSize
 	p.mu.Unlock()
 }
 
