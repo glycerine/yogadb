@@ -58,6 +58,7 @@ type memtable struct {
 	// flush; see pending_keystate.go. Appended under the exclusive FlexDB
 	// lock; pendingResolved/pendingDelta are guarded by pendingMu.
 	pendingKS       []string
+	pendingW        []keyState // state of the version below each resolved key
 	pendingMu       sync.Mutex
 	pendingResolved int
 	pendingDelta    keyCountDelta

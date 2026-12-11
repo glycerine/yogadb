@@ -665,7 +665,7 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 				// correct at flush, like every write (pending_keystate.go).
 				db.deferKeyState(putKV)
 				continue
-			} else if !largeOldLookupDone && db.ff.Size() != 0 && db.keyBloomMayExistLocked(putKV.Key, x) {
+			} else if !largeOldLookupDone && db.belowMayExist() && db.keyBloomMayExistLocked(putKV.Key, x) {
 				db.deferKeyState(putKV)
 				continue
 			}
@@ -1279,8 +1279,14 @@ type FlexDB struct {
 	keyBloom         *keyBloom
 	keyBloomComplete bool
 
-	mt            *memtable // the active memtable
-	flushSeq      uint64    // incremented on each memtable flush (inline or background)
+	mt *memtable // the active memtable
+
+	// frozen is the memtable being flushed in the background, or nil. It
+	// is immutable. Readers search the active memtable, then this, then
+	// FlexSpace. See NEW_LOCKING.md and memtable_frozen.go.
+	frozen *memtable
+
+	flushSeq      uint64 // incremented on each memtable flush (inline or background)
 	dirSyncNeeded bool
 
 	// flush worker
@@ -1429,8 +1435,8 @@ func (db *FlexDB) lookupOldKVAndVPtr(key string, x bool) (KV, bool, VPtr) {
 }
 
 func (db *FlexDB) lookupOldKVAndVPtrNoBloom(key string, x bool) (KV, bool, VPtr) {
-	// Check memtable first (most likely hit for repeated overwrites).
-	if kv, ok := db.mt.get(key, x); ok {
+	// Check the memtables first (most likely hit for repeated overwrites).
+	if kv, ok := db.memGet(key, x); ok {
 		if kv.HasVPtr() {
 			return kv, true, kv.Vptr
 		}
@@ -1450,8 +1456,8 @@ func (db *FlexDB) lookupOldKVAndVPtrNoBloom(key string, x bool) (KV, bool, VPtr)
 // lookupOldKVAndVPtrWithHintNoBloom returns the key's current version from
 // the memtable or else FlexSpace; fromMem reports which.
 func (db *FlexDB) lookupOldKVAndVPtrWithHintNoBloom(key string, nh *memSparseIndexTreeHandler, x bool) (kv KV, found bool, vp VPtr, fromMem bool) {
-	// Check memtable first (most likely hit for repeated overwrites).
-	if kv, ok := db.mt.get(key, x); ok {
+	// Check the memtables first (most likely hit for repeated overwrites).
+	if kv, ok := db.memGet(key, x); ok {
 		if kv.HasVPtr() {
 			return kv, true, kv.Vptr, true
 		}
@@ -2408,14 +2414,11 @@ func (db *FlexDB) lookupLargeVtypLocked(kv KV, x bool) (uint64, bool) {
 	sameKV := func(cur KV) bool {
 		return cur.HasVPtr() && cur.Vptr == kv.Vptr && cur.Hlc == kv.Hlc
 	}
-	if !db.mt.empty.Load() {
-		cur, ok := db.mt.get(kv.Key, x)
-		if ok {
-			if sameKV(cur) {
-				return cur.Vtyp(), true
-			}
-			return 0, false
+	if cur, ok := db.memGet(kv.Key, x); ok {
+		if sameKV(cur) {
+			return cur.Vtyp(), true
 		}
+		return 0, false
 	}
 	if db.ff.Size() == 0 || !db.keyBloomMayExistLocked(kv.Key, x) {
 		return 0, false
@@ -3516,7 +3519,7 @@ func (db *FlexDB) autoVacuumShouldRunLocked() bool {
 		// accounted at flush (pending_keystate.go). With auto-vacuum on,
 		// this resolves each deferred key once, as the trigger needs it.
 		db.mt.pendingMu.Lock()
-		db.resolvePendingKeyStatesLocked()
+		db.resolvePendingKeyStatesLocked(db.mt)
 		deleted += db.mt.pendingDelta.deletedBytes
 		db.mt.pendingMu.Unlock()
 	}
@@ -3835,8 +3838,8 @@ func (db *FlexDB) writeLockHeldPutWithHook(beforeWrite func() error, key string,
 
 	old, replaced := db.mt.put(kv, x)
 	db.mt.empty.Store(false)
-	if !replaced && db.ff.Size() != 0 && db.keyBloomMayExistLocked(key, x) {
-		// The old version, if any, is in FlexSpace: count optimistically
+	if !replaced && db.belowMayExist() && db.keyBloomMayExistLocked(key, x) {
+		// The old version, if any, is below the active memtable: count optimistically
 		// and correct at flush instead of reading its page on every Put
 		// (pending_keystate.go).
 		db.deferKeyState(kv)
@@ -4246,22 +4249,19 @@ func (db *FlexDB) Get(key string) (value []byte, found bool, vtyp uint64, hlc HL
 		return nil, false, 0, 0, db.snapshotFault
 	}
 
-	// Check memtable
-	if !db.mt.empty.Load() {
-		kv, ok := db.mt.get(key, x)
-		if ok {
-			if kv.isTombstone() {
-				return nil, false, 0, 0, nil // tombstone
-			}
-			val, vtype, _, err := db.resolveVPtr(kv, x)
-			if err != nil {
-				return nil, false, 0, 0, err
-			}
-			if len(val) == 0 {
-				return nil, true, vtype, kv.Hlc, nil
-			}
-			return ownValue(kv, val), true, vtype, kv.Hlc, nil
+	// Check the memtables
+	if kv, ok := db.memGet(key, x); ok {
+		if kv.isTombstone() {
+			return nil, false, 0, 0, nil // tombstone
 		}
+		val, vtype, _, err := db.resolveVPtr(kv, x)
+		if err != nil {
+			return nil, false, 0, 0, err
+		}
+		if len(val) == 0 {
+			return nil, true, vtype, kv.Hlc, nil
+		}
+		return ownValue(kv, val), true, vtype, kv.Hlc, nil
 	}
 
 	// Check FlexSpace via sparse index
@@ -4271,25 +4271,22 @@ func (db *FlexDB) Get(key string) (value []byte, found bool, vtyp uint64, hlc HL
 // someLockHeldGet retrieves the value for key without acquiring topMutRW.
 // Caller must already hold topMutRW.Lock() or topMutRW.RLock().
 func (db *FlexDB) someLockHeldGet(key string, x bool) (val []byte, found bool, vtyp uint64, hlc HLC, err error) {
-	// Check memtable
-	if !db.mt.empty.Load() {
-		kv, ok := db.mt.get(key, x)
-		if ok {
-			if kv.isTombstone() {
-				return nil, false, 0, 0, nil
-			}
-			val, vtyp, _, err = db.resolveVPtr(kv, x)
-			if err != nil {
-				return
-			}
-			if len(val) == 0 {
-				val = nil
-				found = true
-				hlc = kv.Hlc
-				return
-			}
-			return ownValue(kv, val), true, vtyp, kv.Hlc, nil
+	// Check the memtables
+	if kv, ok := db.memGet(key, x); ok {
+		if kv.isTombstone() {
+			return nil, false, 0, 0, nil
 		}
+		val, vtyp, _, err = db.resolveVPtr(kv, x)
+		if err != nil {
+			return
+		}
+		if len(val) == 0 {
+			val = nil
+			found = true
+			hlc = kv.Hlc
+			return
+		}
+		return ownValue(kv, val), true, vtyp, kv.Hlc, nil
 	}
 
 	// Check FlexSpace via sparse index
@@ -5070,20 +5067,17 @@ func (db *FlexDB) writeLockHeldMergeWithHook(beforeWrite func() error, key strin
 	var shadowedByMemtable bool
 	const x = true
 
-	if !db.mt.empty.Load() {
-		kv, ok := db.mt.get(key, x)
-		if ok {
-			shadowedByMemtable = true
-			if !kv.isTombstone() {
-				oldVtyp = kv.Vptr.Offset
-				val, vtyp, _, err := db.resolveVPtr(kv, x)
-				if err != nil {
-					return err
-				}
-				oldVal = val
-				exists = true
-				oldVtyp = vtyp
+	if kv, ok := db.memGet(key, x); ok {
+		shadowedByMemtable = true
+		if !kv.isTombstone() {
+			oldVtyp = kv.Vptr.Offset
+			val, vtyp, _, err := db.resolveVPtr(kv, x)
+			if err != nil {
+				return err
 			}
+			oldVal = val
+			exists = true
+			oldVtyp = vtyp
 		}
 	}
 
@@ -6090,7 +6084,7 @@ func (db *FlexDB) flushMemtableByAnchor(m *memtable, x bool) error {
 		}
 		// Deferred key-count corrections for this group, read from the
 		// page before the group is merged into it (pending_keystate.go).
-		db.correctFlushGroupCountsLocked(group)
+		db.correctFlushGroupCountsLocked(m, group)
 		var nh memSparseIndexTreeHandler
 		if err = db.putPassthroughBatch(group, &nh); err != nil {
 			return false

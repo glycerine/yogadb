@@ -302,20 +302,6 @@ func (it *Iter) currentValueBytes(src []byte) []byte {
 	return it.valBuf
 }
 
-// ====================== memtable one-shot seek helpers ======================
-
-// memtableSeekGE does a one-shot seek in the active memtable: finds the first item >= target.
-// If strict is true, skips exact matches (finds first item > target).
-func memtableSeekGE(mt *memtable, target string, strict bool, x bool) (KV, bool) {
-	return mt.seekGE(target, strict, x)
-}
-
-// memtableSeekLE does a one-shot seek in the active memtable: finds the last item <= target.
-// If strict is true, skips exact matches (finds last item < target).
-func memtableSeekLE(mt *memtable, target string, strict bool, x bool) (KV, bool) {
-	return mt.seekLE(target, strict, x)
-}
-
 // ====================== stateful FlexSpace cursor ======================
 
 // flexCursorSeekGE positions the flexCursor at the first KV >= target in FlexSpace.
@@ -824,7 +810,7 @@ func (it *Iter) mergedSeekGE(target string, strict bool, x bool) (kv *KV, found 
 
 	// Fast path: memtable empty -> pure FlexSpace iteration.
 	// Skip memtable seek and 2-way merging.
-	if db.mt.empty.Load() {
+	if db.memEmpty() {
 		kv, found = it.flexSpaceOnlySeekGE(target, strict)
 		it.valueNeedsCopy = found
 		it.valueResolved = false // value is lazy cache reference
@@ -839,7 +825,7 @@ func (it *Iter) mergedSeekGE(target string, strict bool, x bool) (kv *KV, found 
 		var have [2]bool
 
 		// Memtable: one-shot seek
-		candidates[0], have[0] = memtableSeekGE(db.mt, target, strict, x)
+		candidates[0], have[0] = db.memSeekGE(target, strict, x)
 
 		// FlexSpace: use stateful cursor
 		it.positionFlexCursorForSeek(target, strict)
@@ -1035,7 +1021,7 @@ func (it *Iter) mergedSeekLE(target string, strict bool, x bool) (kv *KV, found 
 
 	// Fast path: memtable empty -> pure FlexSpace iteration.
 	// Skip memtable seek and 2-way merging.
-	if db.mt.empty.Load() {
+	if db.memEmpty() {
 		kv, found = it.flexSpaceOnlySeekLE(target, strict)
 		it.valueNeedsCopy = found
 		it.valueResolved = false // value is lazy cache reference
@@ -1049,7 +1035,7 @@ func (it *Iter) mergedSeekLE(target string, strict bool, x bool) (kv *KV, found 
 		var candidates [2]KV
 		var have [2]bool
 
-		candidates[0], have[0] = memtableSeekLE(db.mt, target, strict, x)
+		candidates[0], have[0] = db.memSeekLE(target, strict, x)
 
 		// FlexSpace: use stateful cursor
 		it.positionFlexCursorForSeekLE(target, strict)
@@ -1117,7 +1103,7 @@ func (it *Iter) Seek(target string) {
 	it.initFlexCursorSeekGE(target)
 
 	// Prefetch fast path: memtable empty -> fill buffer from FlexSpace.
-	if db.mt.empty.Load() {
+	if db.memEmpty() {
 		it.prefetchFillFlexSpaceOnly()
 		if it.pfSpanCount == 0 || !it.servePrefetch() {
 			it.valid = false
@@ -1141,7 +1127,7 @@ func (it *Iter) seekLE(target string, strict bool) {
 	it.initFlexCursorSeekLE(target)
 
 	// Prefetch fast path: memtable empty -> fill buffer backward from FlexSpace.
-	if db.mt.empty.Load() {
+	if db.memEmpty() {
 		if strict && target != "" {
 			it.retreatFlexCursorBefore(target, true)
 		}
@@ -1173,7 +1159,7 @@ func (it *Iter) SeekLast() {
 	it.initFlexCursorSeekLE("")
 
 	// Prefetch fast path: memtable empty -> fill buffer backward from FlexSpace.
-	if db.mt.empty.Load() {
+	if db.memEmpty() {
 		it.prefetchFillFlexSpaceReverse()
 		if it.pfSpanCount == 0 || !it.servePrefetchReverse() {
 			it.valid = false
@@ -1270,7 +1256,7 @@ func (it *Iter) Next() {
 	db := it.db
 	if it.dir == 1 && it.snapshotHLC == currentHLC && it.snapshotHLC != 0 {
 		// Cursor still valid. Try prefetch refill on the FlexSpace-only fast path.
-		if db.mt.empty.Load() {
+		if db.memEmpty() {
 			// Inline single-interval refill: if the cursor still has entries
 			// in its current interval, create a span directly without calling
 			// prefetchFillFlexSpaceOnly (avoids function call + loop overhead).
@@ -1336,7 +1322,7 @@ func (it *Iter) Next() {
 	it.initFlexCursorSeekGE(curKey)
 
 	// Try prefetch on fresh cursor if memtable is empty.
-	if db.mt.empty.Load() {
+	if db.memEmpty() {
 		// Position cursor past curKey (strict > curKey).
 		it.positionFlexCursorForSeek(curKey, true)
 		it.prefetchFillFlexSpaceOnly()
@@ -1425,7 +1411,7 @@ func (it *Iter) Prev() {
 
 	if it.dir == -1 && it.snapshotHLC == currentHLC && it.snapshotHLC != 0 {
 		// Cursor still valid. Try prefetch refill on the FlexSpace-only fast path.
-		if db.mt.empty.Load() {
+		if db.memEmpty() {
 			// Inline single-interval refill, mirroring the Next() fast path.
 			if it.fc.fce != nil && it.fc.kvIdx >= 0 && it.fc.kvIdx < it.fc.fce.count {
 				count := it.fc.fce.count
@@ -1487,7 +1473,7 @@ func (it *Iter) Prev() {
 	}
 
 	// Try prefetch on fresh cursor if memtable is empty.
-	if db.mt.empty.Load() {
+	if db.memEmpty() {
 		it.prefetchFillFlexSpaceReverse()
 		if it.pfSpanCount == 0 || !it.servePrefetchReverse() {
 			it.valid = false
