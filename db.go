@@ -2386,8 +2386,8 @@ func (db *FlexDB) FetchLarge(kv *KV) (val []byte, vtyp uint64, hlc HLC, err erro
 		return nil, 0, 0, fmt.Errorf("flexdb: FetchLarge called with nil KV")
 	}
 	db.requireReadsAllowed()
-	db.topMutRW.RLock()
-	defer db.topMutRW.RUnlock()
+	stripe := db.topMutRW.lockRead()
+	defer db.topMutRW.unlockRead(stripe)
 	if db.snapshotFault != nil {
 		return nil, 0, 0, db.snapshotFault
 	}
@@ -4025,6 +4025,16 @@ func findBuildKV(it *Iter) *KV {
 // kvc.Close() is a no-op if kvc is nil.
 func (db *FlexDB) Find(smod SearchModifier, key string) (kvc *KVcloser, exact bool, err error) {
 	db.requireReadsAllowed()
+	if smod&^(LAZY|SKIP_VALUES) == Exact {
+		// A point read: one read stripe, like Get.
+		stripe := db.topMutRW.lockRead()
+		defer db.topMutRW.unlockRead(stripe)
+		defer recoverIterIOErr(&err)
+		if db.snapshotFault != nil {
+			return nil, false, db.snapshotFault
+		}
+		return db.findExact(smod, key)
+	}
 	db.topMutRW.RLock()
 	const x = false
 	defer db.topMutRW.RUnlock()
@@ -4100,6 +4110,64 @@ func (db *FlexDB) Find(smod SearchModifier, key string) (kvc *KVcloser, exact bo
 	}
 	it.releaseIterState()
 	return
+}
+
+// findExact is Find for an exact match, done with point lookups: the
+// memtables by hash, then FlexSpace. An ordered seek of the active memtable
+// would need the writers stopped; this does not. Caller holds a read
+// stripe.
+func (db *FlexDB) findExact(smod SearchModifier, key string) (kvc *KVcloser, exact bool, err error) {
+	const x = false
+	lazyLarge := smod&LAZY_LARGE != 0
+	lazySmall := smod&LAZY_SMALL != 0
+	skipValues := smod&SKIP_VALUES != 0
+
+	zc, found := db.memGet(key, x)
+	fromMem := found
+	if !found {
+		zc, found, err = db.getPassthroughKV(key, x)
+		if err != nil {
+			return nil, false, err
+		}
+	}
+	if !found || zc.isTombstone() {
+		return nil, false, nil
+	}
+	resultKey := strings.Clone(key)
+	vtyp := zc.Vtyp()
+	if skipValues {
+		return &KVcloser{KV: KV{Key: resultKey, Hlc: zc.Hlc}, db: db, Vtyp: vtyp}, true, nil
+	}
+
+	// LAZY_SMALL path: try zero-copy via cache pinning.
+	// Only works for inline values from FlexSpace (not memtable).
+	if lazySmall && !fromMem && !zc.HasVPtr() && len(zc.Value) > 0 {
+		kvc, err = db.findBuildKVZeroCopy(resultKey)
+		if err != nil {
+			return nil, false, err
+		}
+		if kvc != nil {
+			kvc.Key = resultKey
+			kvc.Vtyp = vtyp
+			return kvc, true, nil
+		}
+	}
+
+	// Standard path: copy inline value, auto-fetch large value.
+	owned := KV{Vptr: zc.Vptr, Hlc: zc.Hlc}
+	owned.Key = resultKey
+	if !zc.HasVPtr() && zc.Value != nil {
+		owned.Value = append([]byte{}, zc.Value...)
+	}
+	kvc = &KVcloser{KV: owned, db: db, Vtyp: vtyp}
+	if !lazyLarge && kvc.HasVPtr() {
+		val, _, _, fetchErr := db.resolveVPtr(kvc.KV, x)
+		if fetchErr != nil {
+			return nil, false, fetchErr
+		}
+		kvc.Value = val
+	}
+	return kvc, true, nil
 }
 
 // KVcloser is the result of a Find or GetKV call.
@@ -4249,9 +4317,9 @@ func (db *FlexDB) GetKV(key string) (kv *KVcloser, err error) {
 // Test_GC1K_write_1k_keys_with_large_values.
 func (db *FlexDB) Get(key string) (value []byte, found bool, vtyp uint64, hlc HLC, err error) {
 	db.requireReadsAllowed()
-	db.topMutRW.RLock()
+	stripe := db.topMutRW.lockRead()
 	const x = false
-	defer db.topMutRW.RUnlock()
+	defer db.topMutRW.unlockRead(stripe)
 	defer recoverIterIOErr(&err)
 	if db.snapshotFault != nil {
 		return nil, false, 0, 0, db.snapshotFault
