@@ -1282,6 +1282,9 @@ type FlexDB struct {
 	// writers read it; see refreshBelowMaybe.
 	belowMaybe atomic.Bool
 
+	// wscratch[w] belongs to the holder of write stripe w.
+	wscratch []writeScratch
+
 	allowReads atomic.Bool
 
 	keyBloom         *keyBloom
@@ -1789,9 +1792,16 @@ func openFlexEngine(path string, cfg Config, fs vfs.FS, passive bool) (*FlexDB, 
 		flushHalt:    idem.NewHalterNamed("flushWorker-orig"),
 	}
 	db.topMutRW.init()
+	db.wscratch = make([]writeScratch, len(db.topMutRW.wstripes))
 	db.topMutRW.onWritersStopped = func() {
 		if m := db.mt; m != nil {
 			m.gatherWriteSlots()
+			m.walSync()
+		}
+	}
+	db.topMutRW.beforeWritersResume = func() {
+		if m := db.mt; m != nil {
+			m.walResume()
 		}
 	}
 	db.topMutRW.beforeUnlock = db.refreshBelowMaybe
@@ -3742,8 +3752,12 @@ func (db *FlexDB) Put(key string, value []byte, vtyp uint64) (hlc HLC, err error
 	if w, ok, err := db.beginWrite(); err != nil {
 		return 0, err
 	} else if ok {
-		hlc, err = db.sharedPut(key, value, vtyp, false)
+		var spilled bool
+		hlc, spilled, err = db.sharedPut(w, key, value, vtyp, false)
 		db.endWrite(w)
+		if spilled && err == nil {
+			err = db.makeWalRoom()
+		}
 		return hlc, err
 	}
 	db.lockSnapshotWriter()
@@ -4417,8 +4431,12 @@ func (db *FlexDB) Delete(key string) error {
 	if w, ok, err := db.beginWrite(); err != nil {
 		return err
 	} else if ok {
-		_, err = db.sharedPut(key, nil, 0, true)
+		var spilled bool
+		_, spilled, err = db.sharedPut(w, key, nil, 0, true)
 		db.endWrite(w)
+		if spilled && err == nil {
+			err = db.makeWalRoom()
+		}
 		return err
 	}
 	db.lockSnapshotWriter()
@@ -5163,8 +5181,12 @@ func (db *FlexDB) Merge(key string, fn func(oldVal []byte, exists bool, oldVtyp 
 	if w, ok, err := db.beginWrite(); err != nil {
 		return err
 	} else if ok {
-		defer db.endWrite(w)
-		return db.sharedMerge(key, fn)
+		spilled, err := db.sharedMerge(w, key, fn)
+		db.endWrite(w)
+		if spilled && err == nil {
+			err = db.makeWalRoom()
+		}
+		return err
 	}
 	db.lockSnapshotWriter()
 	autoVacuumHandoff := false

@@ -105,7 +105,7 @@ func TestVLOGBufferFlushedBeforeWALAndSync(t *testing.T) {
 	if vlogFileSize() == db.vlog.size() {
 		t.Fatalf("expected buffered VLOG entries before WAL write-out")
 	}
-	panicOn(db.mt.logFlush())
+	panicOn(db.flushMemWal())
 	if got, want := vlogFileSize(), db.vlog.size(); got != want {
 		t.Fatalf("after WAL write-out VLOG file is %d bytes, want %d (buffer not flushed first)", got, want)
 	}

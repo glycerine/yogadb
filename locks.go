@@ -60,6 +60,9 @@ type dbLocks struct {
 	// onWritersStopped, if set, runs each time the writers have been
 	// stopped (at the end of sweepW), before anyone relies on it.
 	onWritersStopped func()
+	// beforeWritersResume, if set, runs each time the writers are about
+	// to be let go again (at the start of unsweepW).
+	beforeWritersResume func()
 	// beforeUnlock, if set, runs at the start of Unlock.
 	beforeUnlock func()
 }
@@ -98,6 +101,9 @@ func (l *dbLocks) sweepW() {
 }
 
 func (l *dbLocks) unsweepW() {
+	if l.beforeWritersResume != nil {
+		l.beforeWritersResume()
+	}
 	for i := range l.wstripes {
 		l.wstripes[i].mu.Unlock()
 	}
@@ -238,15 +244,25 @@ func (l *dbLocks) unlockView() {
 // it returns for unlockStopWriters. The holder may read every layer and
 // write the active memtable. A flush can run between its chunks.
 func (l *dbLocks) lockStopWriters() uint32 {
-	l.viewTurn.Lock()
-	l.writeMu.Lock()
-	l.viewTurn.Unlock()
-	l.sweepW()
+	l.stopWriters()
 	return l.lockRead()
 }
 
 func (l *dbLocks) unlockStopWriters(i uint32) {
 	l.unlockRead(i)
+	l.resumeWriters()
+}
+
+// stopWriters stops the writers and nothing else. The holder may write the
+// active memtable's MEMWAL buffer to its file.
+func (l *dbLocks) stopWriters() {
+	l.viewTurn.Lock()
+	l.writeMu.Lock()
+	l.viewTurn.Unlock()
+	l.sweepW()
+}
+
+func (l *dbLocks) resumeWriters() {
 	l.unsweepW()
 	l.writeMu.Unlock()
 }
@@ -313,3 +329,23 @@ func (l *dbLocks) flusherResumeWriters() {
 // locking: a View.
 func (l *dbLocks) RLock()   { l.lockView() }
 func (l *dbLocks) RUnlock() { l.unlockView() }
+
+// spinLock locks mu, which is held for a few tens of nanoseconds at a
+// time. A goroutine that queued on such a mutex would sleep for far longer
+// than the wait, and enough sleepers put a sync.Mutex into its hand-off
+// mode, which makes every acquisition a wake-up. So try for a while first.
+func spinLock(mu *sync.Mutex) {
+	for i := 0; i < spinLockTries; i++ {
+		if mu.TryLock() {
+			return
+		}
+		for j := 0; j < spinLockPause; j++ {
+		}
+	}
+	mu.Lock()
+}
+
+const (
+	spinLockTries = 100
+	spinLockPause = 30
+)

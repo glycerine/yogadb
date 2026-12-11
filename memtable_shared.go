@@ -1,7 +1,9 @@
 package yogadb
 
 import (
+	"encoding/binary"
 	"fmt"
+	"hash/crc32"
 	"sync"
 	"sync/atomic"
 
@@ -11,21 +13,24 @@ import (
 // Writes by concurrent writers (NEW_LOCKING.md, section 6, "Put").
 //
 // A writer that holds one write stripe is one of many. It locks the key's
-// partition (its "key lock") from the MEMWAL append through the memtable
-// insert, and the HLC is assigned under the MEMWAL mutex, so for any one
-// key the MEMWAL order, the HLC order and the memtable's final value agree
-// (rule O1; formal/lean/NewLocking/Order.lean).
+// partition (its "key lock") while it assigns the HLC, appends the MEMWAL
+// record and inserts into the memtable, so for any one key the HLC order,
+// the MEMWAL order and the memtable's final value agree (rule O1;
+// formal/lean/NewLocking/Order.lean). Across keys the MEMWAL need not be
+// in HLC order: the record is encoded outside the MEMWAL mutex, which is
+// held only to copy it into the buffer.
 //
 // For the keyStable kind the key lock is the sub-table's mutex. The
-// wormhole kind does its own locking, so it gets a mutex per partition
-// here only to order the writers of a key.
+// wormhole kind locks itself against its readers, but its insert is not
+// safe for more than one writer at a time, so it has one key lock for all
+// keys: its writers take turns, beside its readers.
 
 // memWriteSlot is what the concurrent writers of one key partition keep.
 // Its fields other than mu are guarded by the partition's key lock, and
 // are folded into the memtable by gatherWriteSlots whenever the writers are
 // stopped.
 type memWriteSlot struct {
-	mu        sync.Mutex // the key lock, for the wormhole kind
+	mu        sync.Mutex // slot 0's is the key lock of the wormhole kind
 	pending   []string   // keys to add to memtable.pendingKS
 	sizeDelta int64      // bytes to add to memtable.size
 	_         [24]byte
@@ -36,12 +41,12 @@ const memSizePublish = 32 << 10
 
 func memHash(key string) uint64 { return xxhash.Sum64String(key) }
 
-// keyLock returns the lock of key hash h's partition.
+// keyLock returns the lock that orders the writes of the key with hash h.
 func (m *memtable) keyLock(h uint64) *sync.Mutex {
 	if m.kind == MemtableKeyStable {
 		return &m.shards[memShardOf(h)].ks.mu
 	}
-	return &m.wslots[memShardOf(h)].mu
+	return &m.wslots[0].mu
 }
 
 // getKeyLocked is get for a caller that holds the key lock.
@@ -138,14 +143,143 @@ func (m *memtable) vtypBytesShared(vtyp uint64) []byte {
 	return b
 }
 
-// logAppendTick gives kv the next HLC and appends it to the MEMWAL, as one
-// step, so that the MEMWAL holds the writes in HLC order.
-func (m *memtable) logAppendTick(kv *KV, clock *HLC) error {
+// walRecordMaxFrame is the largest msgpack bin header (bin32).
+const walRecordMaxFrame = 5
+
+// appendWalRecord encodes kv as one MEMWAL record, exactly the bytes
+// logAppendKVLocked adds to the buffer, into scratch (reused; returned for
+// the next call) and returns the record, which aliases it.
+func appendWalRecord(scratch []byte, kv *KV) (rec, newScratch []byte) {
+	g := GreenMEMWAL_KV{
+		WalRecordType: MEMWAL_KV,
+		VptrLength:    kv.Vptr.Length,
+		VptrOffset:    kv.Vptr.Offset,
+		Hlc:           int64(kv.Hlc),
+		Key:           kv.Key,
+		InlineVal:     kv.Value,
+	}
+	// Leave room for the payload's frame header, whose size depends on
+	// the payload's length.
+	b := append(scratch[:0], 0, 0, 0, 0, 0)
+	b = g.appendCompactPayload(b)
+	payload := b[walRecordMaxFrame:]
+	n := len(payload)
+	var start int
+	switch {
+	case n <= 0xff:
+		start = walRecordMaxFrame - 2
+		b[start], b[start+1] = bin8, byte(n)
+	case n <= 0xffff:
+		start = walRecordMaxFrame - 3
+		b[start], b[start+1], b[start+2] = bin16, byte(n>>8), byte(n)
+	default:
+		start = 0
+		b[0], b[1], b[2], b[3], b[4] = bin32, byte(n>>24), byte(n>>16), byte(n>>8), byte(n)
+	}
+	var crcBuf [8]byte = [8]byte{'1', '2', '3', '4', '=', '=', '=', '\n'}
+	binary.LittleEndian.PutUint32(crcBuf[:4], crc32.Checksum(payload, crc32cTable))
+	b = appendMsgpackByteSlice(b, crcBuf[:])
+	return b[start:], b
+}
+
+// The MEMWAL buffer under concurrent writers.
+//
+// While writers may run, memWalBuf's length field is not used: walTail is
+// the length, and a writer appends by moving walTail with a compare-and-
+// swap and copying its record into the bytes it got. No mutex: a writer
+// holds its key lock here, and a mutex that writers queue on would keep
+// those key locks held, and the Gets of those partitions waiting.
+//
+// A record that does not fit closes the buffer (walClosed), and it and
+// every later record go to walSpill under memWalMut, so the order of the
+// records is still the order they were appended in. The writer that
+// spilled then has the buffer written out (FlexDB.makeWalRoom).
+//
+// Whoever stops the writers gets an ordinary buffer back: walSync folds
+// walTail and walSpill into memWalBuf (dbLocks.onWritersStopped), and
+// walResume sets walTail from it again (dbLocks.beforeWritersResume).
+// Everything else that touches the buffer runs with the writers stopped.
+
+const walClosed = int64(1) << 62
+
+// logAppendRecord adds an encoded record to the MEMWAL buffer. Caller
+// holds a write stripe. spilled means the buffer is full: the caller
+// should call FlexDB.makeWalRoom once it holds no lock.
+func (m *memtable) logAppendRecord(rec []byte) (spilled bool, err error) {
+	n := int64(len(rec))
+	if n >= memtableWalBufCap {
+		return false, fmt.Errorf("memtable WAL record too large: size %d, max %d", n, memtableWalBufCap-1)
+	}
+	for {
+		t := m.walTail.Load()
+		if t+n >= memtableWalBufCap { // also when t has walClosed
+			break
+		}
+		if m.walTail.CompareAndSwap(t, t+n) {
+			copy(m.memWalBuf[t:t+n:memtableWalBufCap], rec)
+			return false, nil
+		}
+	}
 	m.memWalMut.Lock()
-	kv.Hlc = clock.CreateSendOrLocalEvent()
-	err := m.logAppendKVLocked(*kv)
+	for {
+		t := m.walTail.Load()
+		if t >= walClosed || m.walTail.CompareAndSwap(t, t|walClosed) {
+			break
+		}
+	}
+	m.walSpill = append(m.walSpill, rec...)
 	m.memWalMut.Unlock()
-	return err
+	return true, nil
+}
+
+// walSync makes memWalBuf hold everything the concurrent writers appended.
+// The caller has stopped the writers.
+func (m *memtable) walSync() {
+	if !m.walShared {
+		return
+	}
+	m.walShared = false
+	m.memWalBuf = m.memWalBuf[:m.walTail.Load()&^walClosed]
+	if len(m.walSpill) != 0 {
+		m.memWalBuf = append(m.memWalBuf, m.walSpill...)
+		m.walSpill = m.walSpill[:0]
+	}
+}
+
+// walResume hands the buffer back to the concurrent writers.
+func (m *memtable) walResume() {
+	m.walShared = true
+	m.walTail.Store(int64(len(m.memWalBuf)))
+}
+
+// flushMemWal writes the active memtable's MEMWAL buffer to its file.
+// Caller holds no lock.
+func (db *FlexDB) flushMemWal() error {
+	db.topMutRW.stopWriters()
+	defer db.topMutRW.resumeWriters()
+	return db.mt.logFlush()
+}
+
+// makeWalRoom writes out the active memtable's full MEMWAL buffer. Caller
+// holds no lock.
+func (db *FlexDB) makeWalRoom() error {
+	db.topMutRW.stopWriters()
+	defer db.topMutRW.resumeWriters()
+	m := db.mt
+	if len(m.memWalBuf) < memtableWalBufCap/2 {
+		return nil // someone else did
+	}
+	if err := m.logFlush(); err != nil {
+		return fmt.Errorf("flexdb: flush memwal: %w", err)
+	}
+	return nil
+}
+
+// writeScratch is a buffer owned by whoever holds the write stripe of the
+// same index.
+type writeScratch struct {
+	buf []byte
+	_   [40]byte
 }
 
 // ---- the FlexDB side ----
@@ -208,21 +342,22 @@ func (db *FlexDB) makeRoom() error {
 }
 
 // sharedPut is Put and Delete for a caller that holds one write stripe.
-func (db *FlexDB) sharedPut(key string, value []byte, vtyp uint64, doDelete bool) (HLC, error) {
+// spilled is as for logAppendRecord.
+func (db *FlexDB) sharedPut(w uint32, key string, value []byte, vtyp uint64, doDelete bool) (hlc HLC, spilled bool, err error) {
 	if err := validateUserKey(key); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	m := db.mt
 	h := memHash(key)
 	kv, err := db.sharedBuildKV(m, key, h, value, vtyp, doDelete, false)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	mu := m.keyLock(h)
-	mu.Lock()
-	err = db.sharedCommitKeyLocked(m, &kv, h)
+	spinLock(mu)
+	spilled, err = db.sharedCommitKeyLocked(w, m, &kv, h)
 	mu.Unlock()
-	return kv.Hlc, err
+	return kv.Hlc, spilled, err
 }
 
 // sharedBuildKV makes the memtable entry for a write, without its HLC. A
@@ -276,16 +411,21 @@ func (db *FlexDB) sharedBuildKV(m *memtable, key string, h uint64, value []byte,
 	return kv, nil
 }
 
-// sharedCommitKeyLocked appends kv to the MEMWAL, which assigns its HLC,
-// inserts it in the active memtable and counts it. Caller holds a write
-// stripe and the key lock.
-func (db *FlexDB) sharedCommitKeyLocked(m *memtable, kv *KV, h uint64) error {
+// sharedCommitKeyLocked assigns kv its HLC, appends it to the MEMWAL,
+// inserts it in the active memtable and counts it. Caller holds write
+// stripe w and the key lock. spilled is as for logAppendRecord.
+func (db *FlexDB) sharedCommitKeyLocked(w uint32, m *memtable, kv *KV, h uint64) (spilled bool, err error) {
 	newState := kvToState(*kv)
+	kv.Hlc = db.hlc.CreateSendOrLocalEvent()
 
 	// WAL stores VPtr metadata for large values. The VLOG entry reaches
 	// the OS before the WAL record does (beforeWALWrite).
-	if err := m.logAppendTick(kv, &db.hlc); err != nil {
-		return fmt.Errorf("flexdb: append memwal key=%q: %w", kv.Key, err)
+	sc := &db.wscratch[w]
+	var rec []byte
+	rec, sc.buf = appendWalRecord(sc.buf, kv)
+	spilled, err = m.logAppendRecord(rec)
+	if err != nil {
+		return false, fmt.Errorf("flexdb: append memwal key=%q: %w", kv.Key, err)
 	}
 	old, replaced := m.putKeyLocked(*kv, h)
 	if !replaced && db.belowMaybe.Load() && db.keyBloomMayExistLocked(kv.Key, false) {
@@ -293,7 +433,7 @@ func (db *FlexDB) sharedCommitKeyLocked(m *memtable, kv *KV, h uint64) error {
 		// optimistically and correct at flush (pending_keystate.go).
 		db.adjustKeyCounters(ksNotExists, newState)
 		m.deferKeyLocked(kv.Key, h)
-		return nil
+		return spilled, nil
 	}
 	oldState := ksNotExists
 	if replaced {
@@ -303,17 +443,17 @@ func (db *FlexDB) sharedCommitKeyLocked(m *memtable, kv *KV, h uint64) error {
 	if oldState == ksNotExists {
 		db.rememberNewKeyBloomLocked(kv.Key)
 	}
-	return nil
+	return spilled, nil
 }
 
 // sharedMerge is Merge for a caller that holds one write stripe. It holds
 // a read stripe and the key lock from the read of the old value to the
 // insert of the new one, so no other write to the key and no flush install
 // comes between them.
-func (db *FlexDB) sharedMerge(key string, fn func(oldVal []byte, exists bool, oldVtyp uint64) (newVal []byte, write bool, doDelete bool, newVtyp uint64)) error {
+func (db *FlexDB) sharedMerge(w uint32, key string, fn func(oldVal []byte, exists bool, oldVtyp uint64) (newVal []byte, write bool, doDelete bool, newVtyp uint64)) (spilled bool, err error) {
 	const x = false
 	if err := validateUserKey(key); err != nil {
-		return err
+		return false, err
 	}
 	r := db.topMutRW.lockRead()
 	defer db.topMutRW.unlockRead(r)
@@ -341,14 +481,14 @@ func (db *FlexDB) sharedMerge(key string, fn func(oldVal []byte, exists bool, ol
 		if !kv.isTombstone() {
 			val, vtyp, _, err := db.resolveVPtr(kv, x)
 			if err != nil {
-				return err
+				return false, err
 			}
 			oldVal, exists, oldVtyp = val, true, vtyp
 		}
 	} else {
 		val, found, vtyp, _, err := db.getPassthrough(key, x)
 		if err != nil {
-			return fmt.Errorf("flexdb: merge getPassthrough: %w", err)
+			return false, fmt.Errorf("flexdb: merge getPassthrough: %w", err)
 		}
 		if found {
 			oldVal, exists, oldVtyp = val, true, vtyp
@@ -357,17 +497,17 @@ func (db *FlexDB) sharedMerge(key string, fn func(oldVal []byte, exists bool, ol
 
 	newVal, write, doDelete, newVtyp := fn(oldVal, exists, oldVtyp)
 	if write && doDelete {
-		return fmt.Errorf("flexdb: Merge callback returned both doWrite=true and doDelete=true; these are mutually exclusive")
+		return false, fmt.Errorf("flexdb: Merge callback returned both doWrite=true and doDelete=true; these are mutually exclusive")
 	}
 	if !write && !doDelete {
-		return nil
+		return false, nil
 	}
 	if doDelete {
 		newVal, newVtyp = nil, 0
 	}
 	nkv, err := db.sharedBuildKV(m, key, h, newVal, newVtyp, doDelete, true)
 	if err != nil {
-		return err
+		return false, err
 	}
-	return db.sharedCommitKeyLocked(m, &nkv, h)
+	return db.sharedCommitKeyLocked(w, m, &nkv, h)
 }

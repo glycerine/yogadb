@@ -45,6 +45,13 @@ type memtable struct {
 	size      atomic.Int64 // approximate bytes in this memtable
 	vtypMu    sync.Mutex   // guards vtypArena among concurrent writers
 
+	// The MEMWAL buffer while concurrent writers may run
+	// (memtable_shared.go): walTail is its length, and walSpill, guarded
+	// by memWalMut, holds what did not fit.
+	walTail   atomic.Int64
+	walSpill  []byte
+	walShared bool // walTail, not len(memWalBuf), is the length
+
 	// What concurrent writers keep per key partition (memtable_shared.go).
 	wslots      [memShardCount]memWriteSlot
 	wslotsDirty atomic.Bool

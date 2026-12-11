@@ -66,8 +66,10 @@ func TestTxPutReturnsMemWALBeginErrorBeforeApplyingWrite(t *testing.T) {
 	db.AllowReads()
 
 	failFD := &failWriteAtFileForTest{File: db.mt.memWalFD, failWriteAt: true}
+	db.topMutRW.stopWriters() // the MEMWAL buffer is only touched with the writers stopped
 	db.mt.memWalFD = failFD
 	db.mt.memWalBuf = db.mt.memWalBuf[:memtableWalBufCap-1]
+	db.topMutRW.resumeWriters()
 
 	err = db.Update(func(rwDB *WriteTx) error {
 		_, err := rwDB.Put("wal-fail", []byte("value"), 0)
@@ -86,7 +88,9 @@ func TestTxPutReturnsMemWALBeginErrorBeforeApplyingWrite(t *testing.T) {
 	}
 
 	failFD.failWriteAt = false
+	db.topMutRW.stopWriters()
 	db.mt.memWalBuf = db.mt.memWalBuf[:0]
+	db.topMutRW.resumeWriters()
 	db.Close()
 }
 

@@ -524,7 +524,7 @@ func (s *keyStable) set(kv KV, x bool) (old KV, replaced bool) {
 // setH is set with the key's hash already computed.
 func (s *keyStable) setH(kv KV, h uint64, x bool) (old KV, replaced bool) {
 	if !x {
-		s.mu.Lock()
+		spinLock(&s.mu)
 		defer s.mu.Unlock()
 	}
 
@@ -551,7 +551,7 @@ func (s *keyStable) getH(key string, h uint64, x bool) (kv KV, found bool) {
 	var slotIdx int
 
 	if !x {
-		s.mu.Lock()
+		spinLock(&s.mu)
 		defer s.mu.Unlock()
 	}
 

@@ -382,7 +382,7 @@ func TestFlexDB_PersistenceWAL(t *testing.T) {
 	mustPut(t, db, "b", "2")
 	// Flush WAL but don't Sync() (don't flush to FlexSpace).
 	// WAL is written on every Put, so data is in WAL.
-	if err := db.mt.logFlush(); err != nil {
+	if err := db.flushMemWal(); err != nil {
 		t.Fatalf("flush memwal: %v", err)
 	}
 	// Close without Sync - but Close() itself flushes active memtable
