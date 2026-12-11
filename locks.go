@@ -56,6 +56,12 @@ type dbLocks struct {
 	// View opens or joins a group and no maintenance operation takes
 	// flushMu, so the flush runs next.
 	flushWaiting atomic.Bool
+
+	// onWritersStopped, if set, runs each time the writers have been
+	// stopped (at the end of sweepW), before anyone relies on it.
+	onWritersStopped func()
+	// beforeUnlock, if set, runs at the start of Unlock.
+	beforeUnlock func()
 }
 
 // stripeMutex is a mutex alone on its cache line.
@@ -85,6 +91,9 @@ func (l *dbLocks) sweepW() {
 	l.wsweepPending.Store(true)
 	for i := range l.wstripes {
 		l.wstripes[i].mu.Lock()
+	}
+	if l.onWritersStopped != nil {
+		l.onWritersStopped()
 	}
 }
 
@@ -263,6 +272,9 @@ func (l *dbLocks) Lock() {
 
 // Unlock may be called by a goroutine other than the one that called Lock.
 func (l *dbLocks) Unlock() {
+	if l.beforeUnlock != nil {
+		l.beforeUnlock()
+	}
 	l.unsweepR()
 	l.unsweepW()
 	l.writeMu.Unlock()

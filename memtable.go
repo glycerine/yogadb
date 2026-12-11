@@ -42,8 +42,13 @@ type memtable struct {
 	vtypArena         []byte
 
 	memWalMut sync.Mutex
-	size      int64       // approximate bytes in this memtable
-	empty     atomic.Bool // true when memtable has no data (freshly created or flushed+cleared)
+	size      atomic.Int64 // approximate bytes in this memtable
+	vtypMu    sync.Mutex   // guards vtypArena among concurrent writers
+
+	// What concurrent writers keep per key partition (memtable_shared.go).
+	wslots      [memShardCount]memWriteSlot
+	wslotsDirty atomic.Bool
+	empty       atomic.Bool // true when memtable has no data (freshly created or flushed+cleared)
 
 	// metric to update for observability
 	memWalBytesWritten *int64 // points to FlexDB.WALBytesWritten (nil if standalone)
@@ -133,7 +138,8 @@ func (m *memtable) clearData(x bool) {
 	m.resetBacking(x)
 	m.vtypArena = nil
 	m.empty.Store(true)
-	m.size = 0
+	m.size.Store(0)
+	m.resetWriteSlots()
 	m.bulk.reset()
 	m.resetPendingKeyStatesLocked()
 	m.flushThrough = ""
@@ -167,12 +173,12 @@ func (m *memtable) vtypBytes(vtyp uint64) []byte {
 // Returns the previous KV for the same key and whether it was replaced.
 func (m *memtable) put(kv KV, x bool) (KV, bool) {
 	old, replaced := m.putBacking(kv, x)
+	d := int64(kvSizeApprox(&kv))
 	if replaced {
-		m.size -= int64(kvSizeApprox(&old))
+		d -= int64(kvSizeApprox(&old))
 	}
-	m.size += int64(kvSizeApprox(&kv))
-	if m.size <= 0 {
-		panicf("bad: memtable with some content should have size(%v) > 0: %#v", m.size, m)
+	if m.size.Add(d) <= 0 {
+		panicf("bad: memtable with some content should have size(%v) > 0", m.size.Load())
 	}
 	return old, replaced
 }
@@ -191,26 +197,26 @@ func (m *memtable) putBacking(kv KV, x bool) (KV, bool) {
 
 func (m *memtable) putBulk(kv KV) (KV, bool) {
 	m.bulk.appendBatch([]KV{kv}, slottedInlineValueAliasesKey(kv))
-	m.size = m.bulk.size
-	if m.size <= 0 {
-		panicf("bad: memtable with some content should have size(%v) > 0: %#v", m.size, m)
+	m.size.Store(m.bulk.size)
+	if m.bulk.size <= 0 {
+		panicf("bad: memtable with some content should have size(%v) > 0", m.bulk.size)
 	}
 	return KV{}, false
 }
 
 func (m *memtable) appendBulkBatch(kvs []KV, valuesAliasKeys bool) {
 	m.bulk.appendBatch(kvs, valuesAliasKeys)
-	m.size = m.bulk.size
-	if m.size <= 0 {
-		panicf("bad: memtable with some content should have size(%v) > 0: %#v", m.size, m)
+	m.size.Store(m.bulk.size)
+	if m.bulk.size <= 0 {
+		panicf("bad: memtable with some content should have size(%v) > 0", m.bulk.size)
 	}
 }
 
 func (m *memtable) appendBulkValueIsKeyBatch(keys []string, hlc HLC) {
 	m.bulk.appendValueIsKeyBatch(keys, hlc)
-	m.size = m.bulk.size
-	if m.size <= 0 {
-		panicf("bad: memtable with some content should have size(%v) > 0: %#v", m.size, m)
+	m.size.Store(m.bulk.size)
+	if m.bulk.size <= 0 {
+		panicf("bad: memtable with some content should have size(%v) > 0", m.bulk.size)
 	}
 }
 

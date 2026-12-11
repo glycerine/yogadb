@@ -591,7 +591,7 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 		for i := range s.puts {
 			batchMemSize += int64(kvSizeApprox(&s.puts[i]))
 		}
-		if mt.size+batchMemSize < memtableCap {
+		if mt.size.Load()+batchMemSize < memtableCap {
 			var ok bool
 			ok, err = mt.logAppendBatchLocked(s.puts, s.allValuesAliasKeys)
 			if err != nil {
@@ -604,7 +604,7 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 	largeLookupIdx := 0
 	for idx := 0; idx < len(s.puts); idx++ {
 
-		if mt.size >= memtableCap {
+		if mt.size.Load() >= memtableCap {
 			// Memtable full - flush inline.
 			if err := mt.logFlushLocked(); err != nil {
 				return HLCInterval{}, nil, fmt.Errorf("flexdb: batch flush memwal: %w", err)
@@ -1277,6 +1277,11 @@ type FlexDB struct {
 	// from the sync.RWMutex it replaced.
 	topMutRW dbLocks
 
+	// belowMaybe is false only when there is nothing below the active
+	// memtable: no frozen memtable and an empty FlexSpace. Concurrent
+	// writers read it; see refreshBelowMaybe.
+	belowMaybe atomic.Bool
+
 	allowReads atomic.Bool
 
 	keyBloom         *keyBloom
@@ -1353,21 +1358,25 @@ func kvToState(kv KV) keyState {
 
 // adjustKeyCounters updates the live key counters for an old->new state transition.
 func (db *FlexDB) adjustKeyCounters(oldState, newState keyState) {
+	if oldState == newState {
+		return
+	}
+	// Atomic: concurrent writers and the flush's installs both count.
 	switch oldState {
 	case ksLiveSmall:
-		db.liveSmallKeys--
-		db.liveKeys--
+		atomic.AddInt64(&db.liveSmallKeys, -1)
+		atomic.AddInt64(&db.liveKeys, -1)
 	case ksLiveBig:
-		db.liveBigKeys--
-		db.liveKeys--
+		atomic.AddInt64(&db.liveBigKeys, -1)
+		atomic.AddInt64(&db.liveKeys, -1)
 	}
 	switch newState {
 	case ksLiveSmall:
-		db.liveSmallKeys++
-		db.liveKeys++
+		atomic.AddInt64(&db.liveSmallKeys, 1)
+		atomic.AddInt64(&db.liveKeys, 1)
 	case ksLiveBig:
-		db.liveBigKeys++
-		db.liveKeys++
+		atomic.AddInt64(&db.liveBigKeys, 1)
+		atomic.AddInt64(&db.liveKeys, 1)
 	}
 }
 
@@ -1780,6 +1789,12 @@ func openFlexEngine(path string, cfg Config, fs vfs.FS, passive bool) (*FlexDB, 
 		flushHalt:    idem.NewHalterNamed("flushWorker-orig"),
 	}
 	db.topMutRW.init()
+	db.topMutRW.onWritersStopped = func() {
+		if m := db.mt; m != nil {
+			m.gatherWriteSlots()
+		}
+	}
+	db.topMutRW.beforeUnlock = db.refreshBelowMaybe
 	db.cache.db = db
 	for i := range db.cache.partitions {
 		db.cache.partitions[i].db = db
@@ -2201,9 +2216,12 @@ func (db *FlexDB) persistCounters() {
 	db.ff.tree.totalLogicalBytesWrit = db.totalLogicalBytesWrit()
 	db.ff.tree.totalPhysicalBytesWrit = db.totalPhysicalBytesWrit()
 	db.ff.tree.MaxHLC = int64(db.hlc.CreateSendOrLocalEvent())
-	db.ff.tree.liveKeys = db.liveKeys
-	db.ff.tree.liveBigKeys = db.liveBigKeys
-	db.ff.tree.liveSmallKeys = db.liveSmallKeys
+	// Atomic loads: the flusher calls this beside running writers. What it
+	// stores is exact only when the caller has everyone held out (Close,
+	// Sync); a recovery recounts.
+	db.ff.tree.liveKeys = atomic.LoadInt64(&db.liveKeys)
+	db.ff.tree.liveBigKeys = atomic.LoadInt64(&db.liveBigKeys)
+	db.ff.tree.liveSmallKeys = atomic.LoadInt64(&db.liveSmallKeys)
 }
 
 // finalMetrics builds a Metrics snapshot after the final sync in Close().
@@ -3724,7 +3742,7 @@ func (db *FlexDB) Put(key string, value []byte, vtyp uint64) (hlc HLC, err error
 	if w, ok, err := db.beginWrite(); err != nil {
 		return 0, err
 	} else if ok {
-		hlc, err = db.putWithHook(false, nil, key, value, vtyp, false)
+		hlc, err = db.sharedPut(key, value, vtyp, false)
 		db.endWrite(w)
 		return hlc, err
 	}
@@ -3739,53 +3757,6 @@ func (db *FlexDB) Put(key string, value []byte, vtyp uint64) (hlc HLC, err error
 		}
 	}()
 	return db.writeLockHeldPutWithHook(nil, key, value, vtyp, false)
-}
-
-// beginWrite takes the locks of a Put, Delete or Merge: the writers are
-// stopped and one read stripe is held, so the caller may read every layer
-// and write the active memtable, while point reads go on. endWrite releases
-// them.
-//
-// ok is false, and nothing is held, when the write has to be done under the
-// exclusive lock instead: a snapshot or a restore is in progress, the
-// database is closed, or auto-vacuum is configured (its trigger is
-// evaluated, and the lock handed to the vacuum, by an exclusive holder).
-func (db *FlexDB) beginWrite() (w uint32, ok bool, err error) {
-	if db.cfg.AutoVacuumPct > 0 {
-		return 0, false, nil
-	}
-	for {
-		w = db.topMutRW.lockStopWriters()
-		if db.snap != nil || db.restoreID != "" || db.snapshotFault != nil || db.closed {
-			db.topMutRW.unlockStopWriters(w)
-			return 0, false, nil
-		}
-		if db.mt.size < memtableCap {
-			return w, true, nil
-		}
-		db.topMutRW.unlockStopWriters(w)
-		if err := db.makeRoom(); err != nil {
-			return 0, false, err
-		}
-	}
-}
-
-func (db *FlexDB) endWrite(w uint32) {
-	db.topMutRW.unlockStopWriters(w)
-}
-
-// makeRoom flushes a full active memtable into FlexSpace. It waits for a
-// flush that is under way. Caller holds no lock.
-func (db *FlexDB) makeRoom() error {
-	db.lockMaint()
-	defer db.topMutRW.Unlock()
-	if db.snap != nil || db.restoreID != "" || db.snapshotFault != nil || db.closed {
-		return nil // the exclusive write path deals with these
-	}
-	if db.mt.size < memtableCap {
-		return nil
-	}
-	return db.inlineFlushXLocked()
 }
 
 // inlineFlushXLocked flushes the full active memtable into FlexSpace and
@@ -3815,15 +3786,11 @@ func (db *FlexDB) inlineFlushXLocked() error {
 	return nil
 }
 
-// writeLockHeldPutWithHook is putWithHook for a caller that holds the
-// exclusive lock.
+// writeLockHeldPutWithHook writes one key to the active memtable and its
+// MEMWAL. Caller holds the exclusive lock. sharedPut (memtable_shared.go)
+// is the same write for one of many concurrent writers.
 func (db *FlexDB) writeLockHeldPutWithHook(beforeWrite func() error, key string, value []byte, vtyp uint64, doDelete bool) (HLC, error) {
-	return db.putWithHook(true, beforeWrite, key, value, vtyp, doDelete)
-}
-
-// putWithHook writes one key to the active memtable and its MEMWAL. With x
-// the caller holds the exclusive lock; without it, the locks of beginWrite.
-func (db *FlexDB) putWithHook(x bool, beforeWrite func() error, key string, value []byte, vtyp uint64, doDelete bool) (HLC, error) {
+	const x = true
 	if doDelete && len(value) > 0 {
 		return 0, fmt.Errorf("flexdb API use error: cannot supply a value and also delete it's key, this is a contradiction. Do not set a value on delete of a key: '%v'.", key)
 	}
@@ -3891,8 +3858,7 @@ func (db *FlexDB) putWithHook(x bool, beforeWrite func() error, key string, valu
 	// and giving the user a clear error is a better user experience
 	// than crashing on them in a random place because we have
 	// run out of memory.
-	// Without the exclusive lock, beginWrite made the room.
-	if x && db.mt.size >= memtableCap {
+	if db.mt.size.Load() >= memtableCap {
 		if beforeWrite != nil {
 			return 0, fmt.Errorf("flexdb error: write transaction exceeds memtable capacity; split it into smaller transactions. limit is memtableCap=%v", memtableCap)
 		}
@@ -4451,7 +4417,7 @@ func (db *FlexDB) Delete(key string) error {
 	if w, ok, err := db.beginWrite(); err != nil {
 		return err
 	} else if ok {
-		_, err = db.putWithHook(false, nil, key, nil, 0, true)
+		_, err = db.sharedPut(key, nil, 0, true)
 		db.endWrite(w)
 		return err
 	}
@@ -5197,10 +5163,8 @@ func (db *FlexDB) Merge(key string, fn func(oldVal []byte, exists bool, oldVtyp 
 	if w, ok, err := db.beginWrite(); err != nil {
 		return err
 	} else if ok {
-		// fn runs with the writers stopped, so the read and the write
-		// are one step.
 		defer db.endWrite(w)
-		return db.mergeWithHook(false, nil, key, fn)
+		return db.sharedMerge(key, fn)
 	}
 	db.lockSnapshotWriter()
 	autoVacuumHandoff := false
@@ -5222,12 +5186,7 @@ func (db *FlexDB) writeLockHeldMerge(key string, fn func(oldVal []byte, exists b
 }
 
 func (db *FlexDB) writeLockHeldMergeWithHook(beforeWrite func() error, key string, fn func(oldVal []byte, exists bool, oldVtyp uint64) (newVal []byte, write bool, doDelete bool, newVtyp uint64)) error {
-	return db.mergeWithHook(true, beforeWrite, key, fn)
-}
-
-// mergeWithHook is Merge. With x the caller holds the exclusive lock;
-// without it, the locks of beginWrite.
-func (db *FlexDB) mergeWithHook(x bool, beforeWrite func() error, key string, fn func(oldVal []byte, exists bool, oldVtyp uint64) (newVal []byte, write bool, doDelete bool, newVtyp uint64)) error {
+	const x = true
 	if db.snapshotFault != nil {
 		return db.snapshotFault
 	}
@@ -5278,11 +5237,11 @@ func (db *FlexDB) mergeWithHook(x bool, beforeWrite func() error, key string, fn
 	}
 
 	if doDelete {
-		_, err := db.putWithHook(x, beforeWrite, key, nil, 0, true)
+		_, err := db.writeLockHeldPutWithHook(beforeWrite, key, nil, 0, true)
 		return err
 	}
 
-	_, err := db.putWithHook(x, beforeWrite, key, newVal, newVtyp, false)
+	_, err := db.writeLockHeldPutWithHook(beforeWrite, key, newVal, newVtyp, false)
 	return err
 }
 

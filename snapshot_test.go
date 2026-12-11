@@ -763,7 +763,7 @@ func TestSnapshotNormalWALRecoveryBeforeBegin(t *testing.T) {
 			db.AllowReads()
 			snapPutTest(t, db, "prior", []byte("one"), 1)
 			if inline {
-				db.mt.size = memtableCap
+				db.mt.size.Store(memtableCap)
 			}
 			b := db.NewBatch()
 			snapRequire(t, b.Set("suffix", []byte("durable"), 2))

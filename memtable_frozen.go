@@ -35,6 +35,13 @@ func (db *FlexDB) memEmpty() bool {
 
 // belowMayExist reports whether anything may exist below the active
 // memtable, in the frozen memtable or in FlexSpace.
+// refreshBelowMaybe sets belowMaybe from the layers. It runs whenever the
+// exclusive lock is released (dbLocks.beforeUnlock) and at a rotation; a
+// flush that ends leaves it true, since FlexSpace then has data.
+func (db *FlexDB) refreshBelowMaybe() {
+	db.belowMaybe.Store(db.frozen != nil || (db.ff != nil && db.ff.Size() != 0))
+}
+
 func (db *FlexDB) belowMayExist() bool {
 	return db.frozen != nil || db.ff.Size() != 0
 }
@@ -199,6 +206,7 @@ func (db *FlexDB) rotateSwap(nm *memtable) {
 	old.immutable = true
 	db.frozen = old
 	db.mt = nm
+	db.belowMaybe.Store(true)
 }
 
 // drainFrozenXLocked installs what is left of the frozen memtable, syncs

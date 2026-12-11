@@ -314,7 +314,7 @@ func (b *snapshotBuilder) apply(kv KV) error {
 		size += int64(kv.Vptr.Length)
 	}
 	atomic.AddInt64(&db.LogicalBytesWritten, size)
-	if db.mt.size >= 8<<20 {
+	if db.mt.size.Load() >= 8<<20 {
 		return db.writeLockHeldSyncCheckpoint()
 	}
 	return nil
