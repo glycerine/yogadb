@@ -1348,10 +1348,16 @@ type FlexDB struct {
 
 	piggyGCStats PiggybackGCStats
 
-	ff    *FlexSpace          // underlying FlexSpace
-	vlog  *valueLog           // append-only value log for large values (nil if disabled)
-	tree  *memSparseIndexTree // in-memory sparse index (rebuilt on open)
-	cache *intervalCache
+	ff   *FlexSpace // underlying FlexSpace
+	vlog *valueLog  // append-only value log for large values (nil if disabled)
+
+	// The long-lived readers of scattered VLOG values for scans
+	// (vlog_scatter.go), started when first needed and stopped by Close.
+	vlogReadersMu      sync.Mutex
+	vlogReaderPool     *vlogReaderPool
+	vlogReadersStopped bool
+	tree               *memSparseIndexTree // in-memory sparse index (rebuilt on open)
+	cache              *intervalCache
 
 	// topMutRW is the locking of NEW_LOCKING.md (locks.go). The name is
 	// from the sync.RWMutex it replaced.
@@ -2046,6 +2052,8 @@ func (db *FlexDB) Close() *Metrics {
 		db.flushHalt.RequestStop()
 		<-db.flushHalt.Done.Chan
 	}
+	// After the chunks they were given, so none reads a closed VLOG.
+	db.stopVLOGReaders()
 
 	db.lockMaint()
 	const x = true

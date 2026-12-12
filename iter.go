@@ -1529,6 +1529,9 @@ func (it *Iter) Close() {
 		return
 	}
 	it.releaseIterState()
+	if it.sc != nil {
+		it.sc.reset() // no reader may still be filling in its batch
+	}
 	it.valid = false
 	it.closed = true
 }
@@ -1798,7 +1801,7 @@ func (it *Iter) scatterAhead(gen int64) bool {
 	if len(vps) < vlogScatterMin || vps[0] != it.pKV.Vptr {
 		return false
 	}
-	it.sc.read(it.db.vlog, vps, gen, limit)
+	it.sc.read(it.db.vlog, it.db.vlogReaders(), vps, gen, limit)
 	return true
 }
 
