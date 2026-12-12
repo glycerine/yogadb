@@ -1,5 +1,5 @@
 
-.PHONY: all fuzz
+.PHONY: all fuzz bench
 
 YOGADB_API_FUZZ_RUNS ?= 100000
 YOGADB_API_FUZZ_SEED ?= 0x9e3779b97f4a7c15
