@@ -2,7 +2,9 @@
 
 ## idea: full scan poisons the next test.
 
-cd /home/jaten/go/src/github.com/snissn/gomap/cmd/unified_bench && go install && unified_bench -dbs "treedb,pebble,yogadb" -profile durable -keys 1000000 -valsize 256 -val-pattern repeat_tail64 -test batch_random,batch_write,random_read,prefix_scan,full_scan -isolate-db-processes -compact-after-run -checkpoint-between-tests
+##cd /home/jaten/go/src/github.com/snissn/gomap/cmd/unified_bench && go install && unified_bench -dbs "treedb,pebble,yogadb" -profile durable -keys 1000000 -valsize 256 -val-pattern repeat_tail64 -test batch_random,batch_write,random_read,prefix_scan,full_scan -isolate-db-processes -compact-after-run -checkpoint-between-tests
+
+cd /home/jaten/go/src/github.com/snissn/gomap/cmd/unified_bench && go install && unified_bench -dbs "pebble,yogadb" -profile durable -keys 1000000 -valsize 256 -val-pattern repeat_tail64 -test prefix_scan -isolate-db-processes -compact-after-run -checkpoint-between-tests
 # -compact-after-run -checkpoint-between-tests
 
 ## originally: before commenting out replace github.com/minio/minlz => github.com/snissn/minlz v0.1.0-snissn.1 in ~/go/src/github.com/snissn/gomap/go.mod

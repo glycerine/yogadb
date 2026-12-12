@@ -65,6 +65,46 @@ func (b *keyBloom) addHashesKnownAbsent(h1, h2 uint64) {
 	levels[len(levels)-1].addHashes(h1, h2)
 }
 
+// keyBloomAdderRun is how many keys a keyBloomAdder adds before it counts
+// them.
+const keyBloomAdderRun = 256
+
+// keyBloomAdder adds keys known to be absent, like addHashesKnownAbsent,
+// but counts them in its level once for a run of keyBloomAdderRun (or at
+// done), not once per key: workers adding a batch's keys at once all
+// updated the one counter, and spent most of their time waiting for its
+// cache line. A level may then take up to a run per adder more keys than
+// its capacity before the next level starts. One per goroutine.
+type keyBloomAdder struct {
+	b     *keyBloom
+	level *keyBloomLevel
+	n     uint64 // added to level, not yet counted
+}
+
+func (a *keyBloomAdder) add(h1, h2 uint64) {
+	levels := a.b.loadLevels()
+	if n := len(levels); n == 0 || levels[n-1].count.Load() >= levels[n-1].capacity {
+		levels = a.b.grow()
+	}
+	l := levels[len(levels)-1]
+	if l != a.level {
+		a.done()
+		a.level = l
+	}
+	l.setHashes(h1, h2)
+	if a.n++; a.n == keyBloomAdderRun {
+		a.done()
+	}
+}
+
+// done counts the keys added.
+func (a *keyBloomAdder) done() {
+	if a.level != nil && a.n > 0 {
+		a.level.count.Add(a.n)
+	}
+	a.n = 0
+}
+
 // grow adds a level if the last one is full, and returns the levels.
 func (b *keyBloom) grow() []*keyBloomLevel {
 	b.growMu.Lock()
@@ -134,6 +174,12 @@ func keyBloomHashes(key string) (uint64, uint64) {
 }
 
 func (l *keyBloomLevel) addHashes(h1, h2 uint64) {
+	l.setHashes(h1, h2)
+	l.count.Add(1)
+}
+
+// setHashes sets the key's bits, without counting it.
+func (l *keyBloomLevel) setHashes(h1, h2 uint64) {
 	for i := uint64(0); i < keyBloomProbes; i++ {
 		bit := (h1 + i*h2) & l.mask
 		w, m := &l.bits[bit>>6], uint64(1)<<(bit&63)
@@ -141,7 +187,6 @@ func (l *keyBloomLevel) addHashes(h1, h2 uint64) {
 			atomic.OrUint64(w, m)
 		}
 	}
-	l.count.Add(1)
 }
 
 func (l *keyBloomLevel) mayContainHashes(h1, h2 uint64) bool {

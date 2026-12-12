@@ -71,13 +71,20 @@ var testHookVacuumVLOGAfterFlexSpaceSyncBeforeRename func(*FlexDB) error
 // It writes standalone MEMWAL_KV records; use Update for BEGIN/COMMIT grouped
 // crash recovery of multiple key writes.
 type Batch struct {
-	db                    *FlexDB
-	puts                  []KV
-	aliasKeys             []string
-	aliasSorted           bool
-	aliasLastKey          string
-	keyArena              []byte
-	valueArena            []byte
+	db           *FlexDB
+	puts         []KV
+	aliasKeys    []string
+	aliasSorted  bool
+	aliasLastKey string
+	keyArena     []byte
+	valueArena   []byte
+	// valueBlocks are the blocks valueArena has used, and valuesKept is
+	// set when a value in them may still be referenced after the commit
+	// (an inline value, which the memtable holds). Otherwise a commit
+	// whose values all went to the VLOG gives the blocks back to the
+	// database for the next batch (reuseValueBlocks).
+	valueBlocks           [][]byte
+	valuesKept            bool
 	keyBytes, valueBytes  int // copied into the arenas
 	logicalBytes          int64
 	recordsNeedValidation bool
@@ -115,6 +122,82 @@ func batchArenaCopy(arena *[]byte, b []byte, initCap int) []byte {
 	a = append(a, b...)
 	*arena = a
 	return a[start:len(a):len(a)]
+}
+
+// copyValue copies value into the batch's value arena and returns the
+// copy. A block it starts comes from the database's free blocks when one
+// is large enough: values that went to the VLOG are referenced by nothing
+// once their batch has committed, and refilling a block that is already
+// mapped costs much less than a new one (no page faults, no zeroing).
+func (s *Batch) copyValue(value []byte) []byte {
+	if len(value) <= vlogInlineThreshold {
+		s.valuesKept = true
+	}
+	a := s.valueArena
+	if cap(a)-len(a) < len(value) {
+		c := max(batchHintCap(s.db.batchHintValueBytes.Load(), batchInitialValueArenaCap, batchMaxHintBytes),
+			min(2*cap(a), batchMaxArenaBlock), len(value))
+		a = s.db.takeValueBlock(c)
+		s.valueBlocks = append(s.valueBlocks, a)
+	}
+	start := len(a)
+	a = append(a, value...)
+	s.valueArena = a
+	return a[start:len(a):len(a)]
+}
+
+// batchKeepValueBlocks is how many value blocks a database keeps for its
+// next batches.
+const batchKeepValueBlocks = 4
+
+// takeValueBlock returns an empty block of at least c bytes: a free one,
+// or a new one.
+func (db *FlexDB) takeValueBlock(c int) []byte {
+	db.valueBlocksMu.Lock()
+	for i, b := range db.freeValueBlocks {
+		if cap(b) >= c {
+			last := len(db.freeValueBlocks) - 1
+			db.freeValueBlocks[i] = db.freeValueBlocks[last]
+			db.freeValueBlocks[last] = nil
+			db.freeValueBlocks = db.freeValueBlocks[:last]
+			db.valueBlocksMu.Unlock()
+			return b[:0]
+		}
+	}
+	db.valueBlocksMu.Unlock()
+	return make([]byte, 0, c)
+}
+
+// reuseValueBlocks gives a committed batch's value blocks back to the
+// database, when nothing can reference them any more: every value went
+// to the VLOG, which has written it, and the memtable holds only
+// pointers to it.
+func (s *Batch) reuseValueBlocks() {
+	if s.db.vlog != nil && !s.valuesKept {
+		db := s.db
+		db.valueBlocksMu.Lock()
+		for _, b := range s.valueBlocks {
+			// Keep the largest: a batch's first blocks are small, and a
+			// small block is no use to the large batches after it.
+			if len(db.freeValueBlocks) < batchKeepValueBlocks {
+				db.freeValueBlocks = append(db.freeValueBlocks, b)
+				continue
+			}
+			least := 0
+			for i, f := range db.freeValueBlocks {
+				if cap(f) < cap(db.freeValueBlocks[least]) {
+					least = i
+				}
+			}
+			if cap(b) > cap(db.freeValueBlocks[least]) {
+				db.freeValueBlocks[least] = b
+			}
+		}
+		db.valueBlocksMu.Unlock()
+	}
+	clear(s.valueBlocks)
+	s.valueBlocks = s.valueBlocks[:0]
+	s.valuesKept = false
 }
 
 // batchHintCap is a size remembered from the last batch, bounded.
@@ -230,12 +313,7 @@ func (s *Batch) set(key string, value []byte, vtyp uint64, owned bool) (err erro
 		case len(value) > batchArenaMaxValue:
 			valueCopy = bytes.Clone(value)
 		default:
-			if s.valueArena == nil {
-				s.valueArena = make([]byte, 0, batchInitialValueArenaCap)
-			}
-			start := len(s.valueArena)
-			s.valueArena = append(s.valueArena, value...)
-			valueCopy = s.valueArena[start:]
+			valueCopy = s.copyValue(value)
 		}
 	}
 	kv := KV{
@@ -297,8 +375,7 @@ func (s *Batch) SetBytes(key []byte, value []byte, vtyp uint64) (err error) {
 		} else {
 			s.materializeAliasKeys()
 			s.allValuesAliasKeys = false
-			valueCopy = batchArenaCopy(&s.valueArena, value,
-				batchHintCap(s.db.batchHintValueBytes.Load(), batchInitialValueArenaCap, batchMaxHintBytes))
+			valueCopy = s.copyValue(value)
 			s.valueBytes += len(value)
 		}
 	} else {
@@ -392,6 +469,7 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 		s.aliasLastKey = ""
 		s.keyArena = nil
 		s.valueArena = nil
+		s.valueBlocks, s.valuesKept = nil, false
 		s.keyBytes, s.valueBytes = 0, 0
 		s.logicalBytes = 0
 		s.recordsNeedValidation = false
@@ -477,13 +555,15 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 						// would find nothing, and the memtable insert of the
 						// second copy reports the first as replaced.
 						forValueChunks(largeValues, batchWorkers(largeValues), func(_, lo, hi int) {
+							add := keyBloomAdder{b: db.keyBloom}
 							for j := lo; j < hi; j++ {
 								h1, h2 := keyBloomHashes(s.puts[largeIndices[j]].Key)
 								if !db.keyBloom.mayContainHashes(h1, h2) {
-									db.keyBloom.addHashesKnownAbsent(h1, h2)
+									add.add(h1, h2)
 									largeOldStates[j] = ksNotExistsKeyBloomAdded
 								}
 							}
+							add.done()
 						})
 						for j := range largeIndices {
 							if largeOldStates[j] != ksNotExistsKeyBloomAdded {
@@ -562,6 +642,7 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 				s.aliasLastKey = ""
 				s.keyArena = nil
 				s.valueArena = nil
+				s.valueBlocks, s.valuesKept = nil, false
 				s.keyBytes, s.valueBytes = 0, 0
 				s.recordsNeedValidation = false
 				s.allValuesAliasKeys = true
@@ -603,6 +684,7 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 				s.aliasLastKey = ""
 				s.keyArena = nil
 				s.valueArena = nil
+				s.valueBlocks, s.valuesKept = nil, false
 				s.keyBytes, s.valueBytes = 0, 0
 				s.logicalBytes = 0
 				s.recordsNeedValidation = false
@@ -638,12 +720,14 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 				}
 				metrics = db.writeLockHeldSessionMetrics()
 			}
+			s.reuseValueBlocks()
 			s.puts = nil
 			s.aliasKeys = nil
 			s.aliasSorted = true
 			s.aliasLastKey = ""
 			s.keyArena = nil
 			s.valueArena = nil
+			s.valueBlocks, s.valuesKept = nil, false
 			s.keyBytes, s.valueBytes = 0, 0
 			s.logicalBytes = 0
 			s.recordsNeedValidation = false
@@ -782,12 +866,14 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 	}
 
 	// make ready for immediate reuse after a Commit.
+	s.reuseValueBlocks()
 	s.puts = nil
 	s.aliasKeys = nil
 	s.aliasSorted = true
 	s.aliasLastKey = ""
 	s.keyArena = nil
 	s.valueArena = nil
+	s.valueBlocks, s.valuesKept = nil, false
 	s.keyBytes, s.valueBytes = 0, 0
 	s.logicalBytes = 0
 	s.recordsNeedValidation = false
@@ -811,6 +897,7 @@ func (s *Batch) Reset() {
 	s.aliasLastKey = ""
 	s.keyArena = nil
 	s.valueArena = nil
+	s.valueBlocks, s.valuesKept = nil, false
 	s.keyBytes, s.valueBytes = 0, 0
 	s.logicalBytes = 0
 	s.recordsNeedValidation = false
@@ -827,6 +914,7 @@ func (s *Batch) Close() {
 	s.aliasLastKey = ""
 	s.keyArena = nil
 	s.valueArena = nil
+	s.valueBlocks, s.valuesKept = nil, false
 	s.keyBytes, s.valueBytes = 0, 0
 	s.logicalBytes = 0
 	s.recordsNeedValidation = false
@@ -1363,6 +1451,10 @@ type FlexDB struct {
 
 	ff   *FlexSpace // underlying FlexSpace
 	vlog *valueLog  // append-only value log for large values (nil if disabled)
+
+	// Value blocks of committed batches, for the next ones (Batch.copyValue).
+	valueBlocksMu   sync.Mutex
+	freeValueBlocks [][]byte
 
 	// The long-lived readers of scattered VLOG values for scans
 	// (vlog_scatter.go), started when first needed and stopped by Close.
