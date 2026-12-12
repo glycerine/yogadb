@@ -270,8 +270,11 @@ The Extent Map (FlexSpace/FlexTree): The FlexTree maps those logical blocks to p
 
 # comment on the API / goroutine safety
 
-* API notes: all Go API calls are goroutine safe. At most one writer at
-a time is enforced with a top-level sync.RWMutex.
+* API notes: all Go API calls are goroutine safe. Multiple
+concurrent reads/writers are supproted, but readers and writers will
+contend for various locks as we do not do MVCC or Copy-on-Write.
+We eliminated the lock-convoy prone sync.RWMutex and improved
+performance as a result.
 
 db, err := OpenFlexDB(...) opens or creates a FlexDB at the given directory path.
 
