@@ -521,10 +521,23 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 		}
 		if len(largeValues) > 0 {
 			s.allValuesAliasKeys = false
-			// Batch write + single fsync with blake3 dedup.
-			ptrs, _, err := db.vlog.appendBatchDedupAndSync(largeValues, curHLC, oldVPs, db.cfg.OmitMemWalFsync, x)
+			// Batch write with blake3 dedup. Its fsync runs while the
+			// commit goes on with the memtable and the MEMWAL record, which
+			// need no I/O: the MEMWAL write waits for it (flushVLOGBuf),
+			// and so does the commit before it returns.
+			ptrs, dedupHits, err := db.vlog.appendBatchDedupAndSync(largeValues, curHLC, oldVPs, true, x)
 			if err != nil {
 				return HLCInterval{}, nil, fmt.Errorf("flexdb: vlog batch append: %w", err)
+			}
+			if !db.cfg.OmitMemWalFsync && dedupHits < len(largeValues) {
+				if err := db.vlog.startSync(); err != nil {
+					return HLCInterval{}, nil, err
+				}
+				defer func() {
+					if werr := db.vlog.waitSync(); werr != nil && err == nil {
+						err = werr
+					}
+				}()
 			}
 			for j, idx := range largeIndices {
 				e := &s.puts[idx]
@@ -7207,6 +7220,12 @@ func (db *FlexDB) AllowReads() {
 func (db *FlexDB) flushVLOGBuf() error {
 	if db.vlog == nil {
 		return nil
+	}
+	// A batch commit's VLOG fsync may still be running (startSync): the
+	// values it covers must be durable before anything pointing at them
+	// is written.
+	if err := db.vlog.waitSync(); err != nil {
+		return err
 	}
 	return db.vlog.flushBuf()
 }

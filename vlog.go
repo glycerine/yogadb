@@ -118,6 +118,14 @@ type valueLog struct {
 	batchArenas     [][]byte // per compressing worker
 	compBuf         []byte   // compressed bytes of a single append
 
+	// A batch commit's fsync, run in the background while the commit goes
+	// on (startSync), and its result (waitSync). An error stays: a failed
+	// fsync leaves the file's durability unknown.
+	syncWaitMu  sync.Mutex
+	syncPending bool
+	syncResult  chan error
+	syncErr     error
+
 	// Blake3 dedup header reads of batch commits, and the most of them
 	// that ran at once (markBatchDedupHits; for tests).
 	dedupReads            atomic.Int64
@@ -871,6 +879,46 @@ func (vl *valueLog) syncFile() error {
 	}
 	atomic.AddInt64(&vl.VLOGFsyncs, 1)
 	return nil
+}
+
+// startSync starts an fsync of everything written to the file so far, on
+// another goroutine, and returns. A batch commit uses it to do its other
+// work, which needs no I/O, while its values are made durable; anything
+// that could persist a reference to them (a MEMWAL write, a FlexSpace sync)
+// first calls waitSync, and so does the commit before it returns. The
+// fsync is counted now, so a commit's metrics include it. The caller has
+// exclusive access to the VLOG (nothing appends until waitSync).
+func (vl *valueLog) startSync() error {
+	if err := vl.waitSync(); err != nil {
+		return err
+	}
+	if err := vl.flushBufLocked(); err != nil {
+		return err
+	}
+	vl.syncWaitMu.Lock()
+	defer vl.syncWaitMu.Unlock()
+	if vl.syncResult == nil {
+		vl.syncResult = make(chan error, 1)
+	}
+	vl.syncPending = true
+	atomic.AddInt64(&vl.VLOGFsyncs, 1)
+	fd, res := vl.fd, vl.syncResult
+	go func() { res <- fd.Sync() }()
+	return nil
+}
+
+// waitSync returns once no fsync started by startSync is running, with its
+// error (or an earlier one).
+func (vl *valueLog) waitSync() error {
+	vl.syncWaitMu.Lock()
+	defer vl.syncWaitMu.Unlock()
+	if vl.syncPending {
+		if err := <-vl.syncResult; err != nil && vl.syncErr == nil {
+			vl.syncErr = fmt.Errorf("vlog: batch sync: %w", err)
+		}
+		vl.syncPending = false
+	}
+	return vl.syncErr
 }
 
 // close closes the VLOG file.
