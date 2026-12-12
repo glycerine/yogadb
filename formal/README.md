@@ -69,6 +69,7 @@ shard. The locks of an open view group are held by one model value,
 | `NoOvertake` | nobody is admitted to `flushMu` while the flusher waits for it |
 | `NoViewMidFlush` | with no flush failures and `ViewsBetweenChunks` off, a View never finds a partly installed frozen memtable |
 | `ViewWaitsOneChunk` | a View waiting to open its group waits for at most one chunk of a flush to be installed |
+| `ViewFromPauseWaitsNoChunk` | a View that starts waiting while the flusher pauses between chunks waits for no more chunks of that flush |
 | `ReaderNotPassed`, `GateWaitOK` | no read-stripe sweep is announced while a thread is registered at the read gate (R1); only a thread about to take a read stripe is registered |
 | `BetweenChunks` | between two chunks the flusher holds `flushMu` and nothing else, and no sweep is announced; yielding to a View it holds nothing. This is what makes its waits there safe: see below. |
 | `FlusherGetsIn` (liveness) | the flusher gets `flushMu`, with only weak fairness on its own lock step |
@@ -85,13 +86,13 @@ may fail between chunks and retry (except `Safety_noabort`). Liveness runs:
 | Config | Threads | Distinct states | Result |
 |---|---|---|---|
 | `StripedLock.cfg` | 3 readers, 2 sweepers, 3 stripes | 1,476,150 | pass, including refinement of `RWLock`, sweep liveness and reader progress |
-| `Safety_core.cfg` | 2 writers, 1 getter | 2,932,852 | pass |
-| `Safety_merge.cfg` | 2 writers (one merging), 1 getter | 5,943,384 | pass |
-| `Safety_views.cfg` | 2 writers, 2 viewers | 4,383,578 | pass |
-| `Safety_readers.cfg` | 1 writer, 1 getter, 1 viewer, 1 finder | 60,090,844 | pass |
-| `Safety_maint.cfg` | 1 writer, 1 getter, 1 viewer, 1 maintenance | 43,159,236 | pass |
+| `Safety_core.cfg` | 2 writers, 1 getter | 2,982,804 | pass |
+| `Safety_merge.cfg` | 2 writers (one merging), 1 getter | 6,041,944 | pass |
+| `Safety_views.cfg` | 2 writers, 2 viewers | 5,063,546 | pass |
+| `Safety_readers.cfg` | 1 writer, 1 getter, 1 viewer, 1 finder | 65,092,060 | pass |
+| `Safety_maint.cfg` | 1 writer, 1 getter, 1 viewer, 1 maintenance | 47,790,564 | pass |
 | `Safety_noabort.cfg` | as `Safety_readers`, with no flush failures | 48,281,804 | pass |
-| `Safety_all.cfg` | 2 writers (one merging), 1 getter, 2 viewers, 1 finder, 1 maintenance | 1,118,713,192 | pass (depth 97; 4,318,238,104 states generated in 2h23m on 48 cores; TLC's estimate that a fingerprint collision hid some states: 0.19-0.33) |
+| `Safety_all.cfg` | 2 writers (one merging), 1 getter, 2 viewers, 1 finder, 1 maintenance | 1,306,982,216 | pass (depth 98; 5,076,956,216 states generated in 21h11m with 24 workers on 24 cores, paused part of that time; TLC's estimate that a fingerprint collision hid some states: 0.25-0.27) |
 | `Live_views.cfg` | 1 writer, 2 viewers | 90,464 | pass |
 | `Live_finder.cfg` | 1 writer, 1 viewer, 1 finder | 95,604 | pass |
 | `Live_maint.cfg` | 1 writer, 1 getter, 1 viewer, 1 maintenance | 616,652 | pass |
@@ -118,6 +119,7 @@ caught, which is the evidence that the properties above are not vacuous.
 | `Bug_priority.cfg`, `Bug_priority_live.cfg` | the `flushWaiting` flag | `NoOvertake` violated; `FlusherGetsIn` violated |
 | `Bug_midflush.cfg` | none: asserts a View never sees a partly installed frozen memtable even when a flush fails | `ViewSeesWholeFlush` violated, which is why readers search the frozen layer |
 | `Bug_viewwaits.cfg` | `ViewsBetweenChunks`: the flusher does not let a waiting View in | `ViewWaitsOneChunk` violated: the View waits for the whole flush |
+| `Bug_pausewait.cfg` | `PauseYields`: the flusher does not let in a View that arrived during its pause | `ViewFromPauseWaitsNoChunk` violated: the View waits through the next chunk |
 | `Reach_viewmidflush.cfg` | none: with no flush failures, asserts a View never sees a partly installed frozen memtable | `ViewSeesWholeFlush` violated: with `ViewsBetweenChunks` a View does run part-way through a flush |
 | `Bug_waitroom.cfg` | L3: a writer waits for room while holding its write stripe | `AllFinish` violated: the flusher can never rotate |
 | `Bug_turnstile.cfg` | T1: the turnstile | `AllFinish` violated: two Views keep the group open and a writer never runs |
@@ -151,6 +153,14 @@ View that reads a partly installed frozen memtable all along; what is new
 is the hand-off itself. It is checked for deadlock and starvation by the
 liveness runs: the flusher installs a chunk before it can yield again, so
 Views arriving one after another cannot stop a flush (`FlushCompletes`).
+
+**Yield after the readers' turn** (constant `PauseYields`). A View or a
+maintenance operation that starts waiting for `flushMu` while the flusher
+pauses between chunks, including one that cuts the pause short, is let in
+when the pause ends (`FPause`), in the same way as at `FInstall`, rather
+than after the next chunk. `ViewFromPauseWaitsNoChunk` checks it, and
+`Bug_pausewait` shows that without it such a View waits through one more
+chunk.
 
 ## Lean theorems
 
