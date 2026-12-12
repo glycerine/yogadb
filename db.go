@@ -744,10 +744,42 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 		}
 	}
 
+	// flushFull writes the full memtable to FlexSpace and empties it.
+	flushFull := func() error {
+		if err := mt.logFlushLocked(); err != nil {
+			return fmt.Errorf("flexdb: batch flush memwal: %w", err)
+		}
+		if db.ff.omitRedoLog {
+			if err := mt.markInlineReplay(); err != nil {
+				return err
+			}
+		}
+		if err := db.flushMemtable(x); err != nil {
+			return fmt.Errorf("flexdb: batch flush memtable: %w", err)
+		}
+		if err := db.cache.flushDirtyPages(); err != nil {
+			return fmt.Errorf("flexdb: batch flush dirty pages: %w", err)
+		}
+		db.persistCounters()
+		db.ff.Sync()
+
+		mt.clearData(x)
+		db.flushSeq++
+		return nil
+	}
+
 	if !batchWalAppended && len(s.puts) > 0 {
 		batchMemSize := int64(0)
 		for i := range s.puts {
 			batchMemSize += int64(kvSizeApprox(&s.puts[i]))
+		}
+		if mt.size.Load()+batchMemSize >= memtableCap && batchMemSize < memtableCap && !mt.empty.Load() {
+			// The batch fits an empty memtable: empty this one first,
+			// rather than flush it partway through the batch, which
+			// would make the batch's first part durable on its own.
+			if err := flushFull(); err != nil {
+				return HLCInterval{}, nil, err
+			}
 		}
 		if mt.size.Load()+batchMemSize < memtableCap {
 			var ok bool
@@ -769,31 +801,45 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 		defer mt.releaseBatchResults(batchRes)
 	}
 
+	// A batch whose records do not fit one MEMWAL record is written one
+	// record a key, and the buffer goes to the file each time it fills:
+	// the records are bracketed as a transaction, which recovery replays
+	// whole or not at all. Only a batch larger than a whole memtable is
+	// flushed partway through, and so made durable in parts.
+	walTxn := false
+	if !batchWalAppended && len(s.puts) > 1 {
+		if err := mt.logAppendWalRecordTypeLocked(MEMWAL_BEGIN_TXN); err != nil {
+			return HLCInterval{}, nil, fmt.Errorf("flexdb: batch begin memwal txn: %w", err)
+		}
+		walTxn = true
+		defer func() {
+			// on an error partway, close the bracket over what the
+			// memtable has, so the MEMWAL stays well formed
+			if walTxn {
+				mt.logAppendWalRecordTypeLocked(MEMWAL_COMMIT_TXN)
+			}
+		}()
+	}
+
 	largeLookupIdx := 0
 	for idx := 0; idx < len(s.puts); idx++ {
 
 		if mt.size.Load() >= memtableCap {
-			// Memtable full - flush inline.
-			if err := mt.logFlushLocked(); err != nil {
-				return HLCInterval{}, nil, fmt.Errorf("flexdb: batch flush memwal: %w", err)
-			}
-
-			if db.ff.omitRedoLog {
-				if err := mt.markInlineReplay(); err != nil {
-					return HLCInterval{}, nil, err
+			// Memtable full - flush inline: the batch is larger than a
+			// memtable, and its transaction ends with this part.
+			if walTxn {
+				if err := mt.logAppendWalRecordTypeLocked(MEMWAL_COMMIT_TXN); err != nil {
+					return HLCInterval{}, nil, fmt.Errorf("flexdb: batch commit memwal txn: %w", err)
 				}
+				walTxn = false
 			}
-			if err := db.flushMemtable(x); err != nil {
-				return HLCInterval{}, nil, fmt.Errorf("flexdb: batch flush memtable: %w", err)
+			if err := flushFull(); err != nil {
+				return HLCInterval{}, nil, err
 			}
-			if err := db.cache.flushDirtyPages(); err != nil {
-				return HLCInterval{}, nil, fmt.Errorf("flexdb: batch flush dirty pages: %w", err)
+			if err := mt.logAppendWalRecordTypeLocked(MEMWAL_BEGIN_TXN); err != nil {
+				return HLCInterval{}, nil, fmt.Errorf("flexdb: batch begin memwal txn: %w", err)
 			}
-			db.persistCounters()
-			db.ff.Sync()
-
-			mt.clearData(x)
-			db.flushSeq++
+			walTxn = true
 		}
 		putKV := s.puts[idx]
 		newState := kvToState(putKV)
@@ -854,6 +900,13 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 	}
 
 	mt.empty.Store(false)
+
+	if walTxn {
+		walTxn = false
+		if err := mt.logAppendWalRecordTypeLocked(MEMWAL_COMMIT_TXN); err != nil {
+			return HLCInterval{}, nil, fmt.Errorf("flexdb: batch commit memwal txn: %w", err)
+		}
+	}
 
 	// Batch WAL writes for this chunk under a single logMu hold.
 
