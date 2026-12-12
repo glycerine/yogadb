@@ -179,6 +179,11 @@ type Iter struct {
 
 	// Sequential VLOG readahead for value scans (see vlogReadahead).
 	ra vlogReadahead
+
+	// Parallel reads of scattered VLOG values ahead of a forward scan
+	// (see vlogScatter); made when a scan first needs it, so an iterator
+	// that reads no VLOG values (a key-only scan) stays small.
+	sc *vlogScatter
 }
 
 // PathCounts returns diagnostic counters showing which Next() code paths were taken.
@@ -1704,10 +1709,97 @@ func (it *Iter) FetchVAppend(dst []byte) (val []byte, vtyp uint64, hlc HLC, err 
 	if it.db.vlog == nil {
 		return dst, 0, 0, fmt.Errorf("flexdb: VPtr but VLOG is nil")
 	}
-	// Through the iterator's readahead window: values that sit close
-	// together in the VLOG, in scan order, come from one large read.
-	val, err = it.db.vlog.readAheadAppend(dst, kv.Vptr, &it.ra, it.dir < 0)
+	val, err = it.vlogValueAppend(dst, kv.Vptr)
 	return val, kv.Vtyp(), kv.Hlc, err
+}
+
+// vlogValueAppend appends the VLOG value vp points to to dst, for the
+// current row. Values that sit close together in the VLOG, in scan order,
+// come from the readahead window's large reads. A forward scan whose
+// values are out of place, one after another, reads the values of the
+// rows ahead of it on several goroutines at once (vlogScatter).
+func (it *Iter) vlogValueAppend(dst []byte, vp VPtr) ([]byte, error) {
+	vl := it.db.vlog
+	if it.dir > 0 {
+		if it.sc == nil {
+			it.sc = &vlogScatter{}
+		}
+		gen := vl.gen.Load()
+		v, elen, err, ok := it.sc.take(vp, gen)
+		if !ok {
+			if it.ra.inOrder(vp) {
+				it.sc.misses = 0
+			} else if it.sc.misses++; it.sc.misses >= vlogScatterMisses && it.scatterAhead(gen) {
+				v, elen, err, ok = it.sc.take(vp, gen)
+			}
+		}
+		if ok {
+			if err != nil {
+				return dst, err
+			}
+			// As if the readahead had read it, so that it sees when the
+			// scan's values come in order again.
+			it.ra.lastStart, it.ra.lastEnd, it.ra.have = int64(vp.Offset), int64(vp.Offset)+elen, true
+			return append(dst, v...), nil
+		}
+	}
+	return vl.readAheadAppend(dst, vp, &it.ra, it.dir < 0)
+}
+
+// scatterAhead reads, in parallel, the VLOG values of the current row and
+// of the rows after it in the prefetch spans: up to iterPreFetchKeyCount
+// of them, stopping where they run in order in the VLOG (the readahead's
+// large reads do better there). It reports whether it read a batch that
+// starts with the current row's value.
+func (it *Iter) scatterAhead(gen int64) bool {
+	if it.pfSpanIdx >= it.pfSpanCount {
+		return false // not serving from the spans (a merged scan)
+	}
+	span := &it.pfSpans[it.pfSpanIdx]
+	if span.pos == 0 || span.pos > len(span.kvs) || &span.kvs[span.pos-1] != it.pKV {
+		return false
+	}
+	limit := it.db.vlog.wbufOff.Load()
+	vps := it.sc.vpsAhead[:0]
+	run := 0 // values in a row that each follow the one before in the VLOG
+	add := func(kv *KV) bool {
+		if kv.isTombstone() || !kv.HasVPtr() {
+			return true
+		}
+		p := kv.Vptr
+		if p.Length > vlogScatterMaxValue || int64(p.Offset)+vlogEntryHeaderSize > limit {
+			return len(vps) > 0 // left out, unless it is the current row's
+		}
+		if n := len(vps); n > 0 {
+			q := vps[n-1]
+			if p.Offset > q.Offset && p.Offset <= q.Offset+uint64(vlogEntryHeaderSize)+q.Length+vlogReadaheadGap {
+				run++
+			} else {
+				run = 0
+			}
+		}
+		vps = append(vps, p)
+		const inOrderRun = 8
+		if run >= inOrderRun {
+			vps = vps[:len(vps)-inOrderRun]
+			return false
+		}
+		return len(vps) < iterPreFetchKeyCount
+	}
+	more := add(it.pKV) && len(vps) == 1
+	// The rows after the current one: each span's unread rows.
+	for i := it.pfSpanIdx; more && i < it.pfSpanCount; i++ {
+		sp := &it.pfSpans[i]
+		for j := sp.pos; more && j < sp.end; j++ {
+			more = add(&sp.kvs[j])
+		}
+	}
+	it.sc.vpsAhead = vps
+	if len(vps) < vlogScatterMin || vps[0] != it.pKV.Vptr {
+		return false
+	}
+	it.sc.read(it.db.vlog, vps, gen, limit)
+	return true
 }
 
 // GetAnySizeAppend is GetAnySize that appends the value to dst, with
@@ -1740,7 +1832,7 @@ func (it *Iter) iterResolvedValue() []byte {
 		}
 		return val
 	}
-	val, err := it.db.vlog.readAhead(it.pKV.Vptr, &it.ra, it.dir < 0)
+	val, err := it.vlogValueAppend(nil, it.pKV.Vptr)
 	if err != nil {
 		iterIOPanic(err)
 	}

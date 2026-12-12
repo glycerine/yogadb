@@ -957,6 +957,17 @@ const (
 	vlogReadaheadGap = 4 << 10
 )
 
+// inOrder reports whether a forward scan's read of vp is served by the
+// readahead: vp's header is in the window, or vp's entry starts at, or
+// just after, where the last one read ended.
+func (ra *vlogReadahead) inOrder(vp VPtr) bool {
+	start := int64(vp.Offset)
+	if ra.n > 0 && start >= ra.off && start+vlogEntryHeaderSize <= ra.off+ra.n {
+		return true
+	}
+	return ra.have && start >= ra.lastEnd && start-ra.lastEnd <= vlogReadaheadGap
+}
+
 // readAhead returns vp's value (a fresh copy the caller may keep), reading
 // through ra. backward is the scan direction (descending keys).
 func (vl *valueLog) readAhead(vp VPtr, ra *vlogReadahead, backward bool) ([]byte, error) {
