@@ -462,15 +462,34 @@ func (s *Batch) CommitGetMetrics(doFsync bool) (HLCInterval, *Metrics, error) {
 	return s.commitMaybeMetrics(doFsync, true)
 }
 
+// testHookBatchApplied, if set, is called by a Batch commit once its
+// keys are in the memtable, before it lets the writers and readers go on.
+var testHookBatchApplied func()
+
 func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCInterval, metrics *Metrics, err error) {
 	db := s.db
 	s.rememberSize()
 
-	db.lockSnapshotWriter()
-	x := true
+	// A batch that needs no one but the writers held out commits with the
+	// writers stopped and readers running (MVCC.md, section 4.2): its
+	// versions carry one HLC above the watermark, which goes up to it only
+	// when the batch is all in. Anything else takes the database to itself.
+	shared, rstripe := s.lockShared(wantMetrics)
+	x := !shared
+	if !shared {
+		db.lockSnapshotWriter()
+	}
 
 	autoVacuumHandoff := false
 	defer func() {
+		if shared {
+			db.mvcc.clear(0)
+			// unsweepW raises the watermark to the clock
+			// (beforeWritersResume): the batch is visible before
+			// Commit returns.
+			db.topMutRW.unlockStopWriters(rstripe)
+			return
+		}
 		if err == nil {
 			autoVacuumHandoff = db.maybeStartAutoVacuumXLocked()
 		}
@@ -518,6 +537,11 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 
 	// One HLC identifies the whole batch. Duplicate keys within the same batch
 	// are resolved by normal last-write-wins replacement in the memtable.
+	// With readers running, reserve first (rule V1), on stripe 0's slot:
+	// the batch holds every write stripe.
+	if shared {
+		db.mvcc.reserve(0, db.hlc.Aload())
+	}
 	curHLC := db.hlc.CreateSendOrLocalEvent()
 	for i := range s.puts {
 		s.puts[i].Hlc = curHLC
@@ -785,8 +809,8 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 	// loop below then does the rest for each entry with what its put
 	// returned.
 	var batchRes []memPutResult
-	if batchWalAppended && !useBulkInitial && x {
-		batchRes = mt.putBatchX(s.puts)
+	if batchWalAppended && !useBulkInitial {
+		batchRes = mt.putBatchX(s.puts, x)
 		defer mt.releaseBatchResults(batchRes)
 	}
 
@@ -897,6 +921,10 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 		}
 	}
 
+	if testHookBatchApplied != nil {
+		testHookBatchApplied()
+	}
+
 	// Batch WAL writes for this chunk under a single logMu hold.
 
 	// WAL stores VPtrs for large values (VLOG was fsynced above).
@@ -929,6 +957,37 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 	}
 	interv = HLCInterval{Begin: curHLC, Endx: curHLC + 1}
 	return
+}
+
+// lockShared stops the writers and takes a read stripe, if the batch can
+// commit that way: it reports whether it did. It cannot when the commit
+// needs the database to itself: an inline flush (the batch does not fit
+// the memtable), the bulk initial load, a snapshot, auto-vacuum, a
+// database closed or faulted, metrics, or a memtable that keeps one
+// version of a key (wormhole).
+func (s *Batch) lockShared(wantMetrics bool) (bool, uint32) {
+	db := s.db
+	l := &db.topMutRW
+	if wantMetrics || l.viewStopsWriters || db.cfg.AutoVacuumPct > 0 || !db.allowReads.Load() ||
+		s.err != nil {
+		return false, 0
+	}
+	size := int64(0)
+	for i := range s.puts {
+		size += int64(kvSizeApprox(&s.puts[i]))
+	}
+	for _, k := range s.aliasKeys {
+		size += int64(kvSizeApprox(&KV{Key: k, Value: []byte(k)}))
+	}
+	r := l.lockStopWriters()
+	mt := db.mt
+	if db.closed || db.snapshotFault != nil || db.restoreID != "" || db.snap != nil ||
+		mt == nil || db.bulkInitialFastPathEligibleLocked(mt) ||
+		mt.size.Load()+size >= memtableCap {
+		l.unlockStopWriters(r)
+		return false, 0
+	}
+	return true, r
 }
 
 // Reset forgets any existing queued up puts.

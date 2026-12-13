@@ -137,16 +137,16 @@ const memBatchParallelPuts = 1024
 // shardsPut) depends on the order of all the keys, so that is done after,
 // in batch order, with the slots the keys got. The caller hands the
 // results back with releaseBatchResults when it is done with them.
-func (m *memtable) putBatchX(puts []KV) []memPutResult {
+func (m *memtable) putBatchX(puts []KV, x bool) []memPutResult {
 	n := len(puts)
 	res := m.batchRes[:0]
 	if cap(res) < n {
 		res = make([]memPutResult, n)
 	}
 	res = res[:n]
-	if m.kind != MemtableKeyStable || n < memBatchParallelPuts {
+	if m.kind != MemtableKeyStable || (x && n < memBatchParallelPuts) {
 		for i, kv := range puts {
-			res[i].old, res[i].replaced = m.put(kv, true)
+			res[i].old, res[i].replaced = m.put(kv, x)
 		}
 		return res
 	}
@@ -166,6 +166,11 @@ func (m *memtable) putBatchX(puts []KV) []memPutResult {
 
 	floor := m.floorHLC()
 	workers := min(runtime.GOMAXPROCS(0), 8, memShardCount)
+	if n < memBatchParallelPuts {
+		// A small batch with readers running: in one goroutine, then
+		// the ordered index as below (put would leave it to a rebuild).
+		workers = 1
+	}
 	var size atomic.Int64
 	var wg sync.WaitGroup
 	for w := 0; w < workers; w++ {
@@ -179,10 +184,10 @@ func (m *memtable) putBatchX(puts []KV) []memPutResult {
 					continue
 				}
 				ks := &m.shards[shi].ks
-				old, replaced, freed := ks.setHV(puts[i], hs[i], true, floor)
+				old, replaced, freed := ks.setHV(puts[i], hs[i], x, floor)
 				res[i] = memPutResult{old: old, replaced: replaced}
 				m.keptAbove(replaced, old, floor)
-				slots[i] = uint32(len(ks.kvs) - 1)
+				slots[i] = uint32(len(ks.kvs) - 1) // only this worker writes ks
 				// The replaced version is kept (keyStable.olds).
 				d += int64(kvSizeApprox(&puts[i]) - freed)
 			}
@@ -195,6 +200,13 @@ func (m *memtable) putBatchX(puts []KV) []memPutResult {
 	}
 
 	// The ordered index, as shardsPut would have kept it, key by key.
+	// With readers running (a batch that stopped the writers only), under
+	// ordMu, which ordered readers take: entries go past the end of the
+	// published array, which readers never look at (MVCC.md, step 3b).
+	if !x {
+		m.ordMu.Lock()
+		defer m.ordMu.Unlock()
+	}
 	for i := range puts {
 		if res[i].replaced {
 			continue

@@ -35,7 +35,7 @@ func TestMemtableBatch_ParallelSameAsOneAtATime(t *testing.T) {
 				for i, kv := range puts {
 					want[i].old, want[i].replaced = seq.put(kv, true)
 				}
-				got := par.putBatchX(puts)
+				got := par.putBatchX(puts, true)
 				for i := range puts {
 					if got[i].replaced != want[i].replaced || got[i].old.Key != want[i].old.Key ||
 						string(got[i].old.Value) != string(want[i].old.Value) {
