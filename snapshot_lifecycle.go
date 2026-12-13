@@ -188,6 +188,7 @@ func (db *FlexDB) bindSnapshotFiles(readOnly, closeOld bool) error {
 			err = errors.Join(err, old.Close())
 		}
 	}
+	db.vlog.startMapping(db.vlog.fd)
 	if err != nil {
 		db.snapshotFault = err
 	}
@@ -198,6 +199,7 @@ func (db *FlexDB) closeEngineFiles() error {
 	if db.snap != nil {
 		err = db.snap.close()
 	}
+	db.vlog.dropMapping()
 	return errors.Join(err, db.mt.memWalFD.Close(), db.vlog.fd.Close(), db.ff.fdKV128blocks.Close(), db.ff.redoLogFD.Close(), db.ff.tree.nodeFD.Close(), db.ff.tree.metaFD.Close())
 }
 

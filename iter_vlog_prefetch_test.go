@@ -133,3 +133,57 @@ func TestScanScatteredVLOGReadsStartNoGoroutines(t *testing.T) {
 		t.Fatalf("second scan of %d scattered values started %d goroutines; want the long-lived readers to do the reads", n, started)
 	}
 }
+
+// A scan of scattered VLOG values reads each batch of them ahead, while
+// the scan is still on the batch before: only the first batch is started
+// when the scan already wants its first value. Values are right however
+// the scan goes: fetching only some rows' values, or seeking.
+func TestScanReadsNextScatteredBatchAhead(t *testing.T) {
+	const n = 20_000
+	db, keys := loadScanTestDB(t, n)
+	defer db.Close()
+	if c := vlogKeyOrderContiguity(db); c > 0.1 {
+		t.Fatalf("precondition: random-order load is %.2f contiguous in key order; want scattered", c)
+	}
+	check := func(it *Iter) {
+		t.Helper()
+		v, _, _, err := it.FetchV()
+		if err != nil {
+			t.Fatalf("FetchV %q: %v", it.Key(), err)
+		}
+		if want := scanTestValue(it.Key(), 0); string(v) != string(want) {
+			t.Fatalf("FetchV %q = %q, want %q", it.Key(), v, want)
+		}
+	}
+	db.View(func(ro *ReadOnlyTx) error {
+		it := ro.NewIter()
+		defer it.Close()
+		cnt := 0
+		for it.SeekFirst(); it.Valid(); it.Next() {
+			check(it)
+			cnt++
+		}
+		if cnt != n {
+			t.Fatalf("scanned %d, want %d", cnt, n)
+		}
+		if blocks := n / iterPreFetchKeyCount; it.scatterStarts > 2 {
+			t.Fatalf("%d of the scan's ~%d batches were started only when the scan got to them; want the batches after the first read ahead", it.scatterStarts, blocks)
+		}
+
+		// Every third value, with a seek back and one forward.
+		cnt = 0
+		for it.SeekFirst(); it.Valid(); it.Next() {
+			if cnt%3 == 0 {
+				check(it)
+			}
+			cnt++
+			switch cnt {
+			case n / 2:
+				it.Seek(string(keys[0]))
+			case n/2 + 1000:
+				it.Seek(it.Key() + "\x00")
+			}
+		}
+		return nil
+	})
+}

@@ -182,8 +182,13 @@ type Iter struct {
 
 	// Parallel reads of scattered VLOG values ahead of a forward scan
 	// (see vlogScatter); made when a scan first needs it, so an iterator
-	// that reads no VLOG values (a key-only scan) stays small.
-	sc *vlogScatter
+	// that reads no VLOG values (a key-only scan) stays small. sc2 is the
+	// batch read ahead of sc's (scatterExtend), served once sc is done.
+	sc  *vlogScatter
+	sc2 *vlogScatter
+	// scatterStarts counts the batches started for a value the scan
+	// already wanted: those not read ahead.
+	scatterStarts int
 }
 
 // PathCounts returns diagnostic counters showing which Next() code paths were taken.
@@ -215,7 +220,25 @@ func (it *Iter) releaseIterState() {
 func (it *Iter) prefetchFillFlexSpaceOnly() {
 	it.pfSpanCount = 0
 	it.pfSpanIdx = 0
-	nSpans := 0
+	it.prefetchFillFrom(0)
+}
+
+// prefetchExtend appends the spans of up to iterPreFetchKeyCount more
+// entries after the ones not yet served, which it first moves to the
+// front, and returns the index of the first new span. Caller must hold
+// topMutRW.RLock().
+func (it *Iter) prefetchExtend() int {
+	n := copy(it.pfSpans[:], it.pfSpans[it.pfSpanIdx:it.pfSpanCount])
+	for i := n; i < it.pfSpanCount; i++ {
+		it.pfSpans[i].kvs = nil
+	}
+	it.pfSpanIdx, it.pfSpanCount = 0, n
+	it.prefetchFillFrom(n)
+	return n
+}
+
+// prefetchFillFrom records spans from index nSpans on.
+func (it *Iter) prefetchFillFrom(nSpans int) {
 	total := 0
 
 	for total < iterPreFetchKeyCount && nSpans < maxPrefetchSpans {
@@ -1532,6 +1555,9 @@ func (it *Iter) Close() {
 	if it.sc != nil {
 		it.sc.reset() // no reader may still be filling in its batch
 	}
+	if it.sc2 != nil {
+		it.sc2.reset()
+	}
 	it.valid = false
 	it.closed = true
 }
@@ -1724,10 +1750,18 @@ func (it *Iter) vlogValueAppend(dst []byte, vp VPtr) ([]byte, error) {
 	vl := it.db.vlog
 	if it.dir > 0 {
 		if it.sc == nil {
-			it.sc = &vlogScatter{}
+			it.sc, it.sc2 = &vlogScatter{}, &vlogScatter{}
 		}
 		gen := vl.gen.Load()
 		v, elen, err, ok := it.sc.take(vp, gen)
+		if !ok && it.sc2.n > 0 {
+			// Past sc's batch: on to the one read ahead of it.
+			if v, elen, err, ok = it.sc2.take(vp, gen); ok {
+				it.sc2.misses = it.sc.misses
+				it.sc, it.sc2 = it.sc2, it.sc
+				it.sc2.reset()
+			}
+		}
 		if !ok {
 			if it.ra.inOrder(vp) {
 				it.sc.misses = 0
@@ -1736,6 +1770,9 @@ func (it *Iter) vlogValueAppend(dst []byte, vp VPtr) ([]byte, error) {
 			}
 		}
 		if ok {
+			if it.sc.toEnd {
+				it.scatterExtend(gen)
+			}
 			if err != nil {
 				return dst, err
 			}
@@ -1762,7 +1799,47 @@ func (it *Iter) scatterAhead(gen int64) bool {
 		return false
 	}
 	limit := it.db.vlog.wbufOff.Load()
-	vps := it.sc.vpsAhead[:0]
+	vps, toEnd := it.gatherVPtrs(it.sc.vpsAhead[:0], limit, it.pKV, it.pfSpanIdx)
+	it.sc.vpsAhead = vps
+	if len(vps) < vlogScatterMin || vps[0] != it.pKV.Vptr {
+		return false
+	}
+	it.scatterStarts++
+	it.sc2.reset()
+	it.sc.read(it.db.vlog, it.db.vlogReaders(), vps, gen, limit)
+	it.sc.toEnd = toEnd
+	return true
+}
+
+// scatterExtend, as the scan starts on sc's batch, which runs to the end
+// of the prefetch spans, adds the next entries to the spans and starts
+// reading their values into sc2: the readers then have them read by the
+// time the scan gets there, rather than starting only when it does (a
+// reader takes longer to wake than the scan takes over a batch whose
+// values are read).
+func (it *Iter) scatterExtend(gen int64) {
+	it.sc.toEnd = false // once per batch
+	db := it.db
+	if it.snapshotHLC == 0 || it.snapshotHLC != db.hlc.Aload() || !db.memEmpty() ||
+		!it.fc.positioned || it.fc.fce == nil {
+		return // the spans are not to be extended (see Next)
+	}
+	from := it.prefetchExtend()
+	limit := db.vlog.wbufOff.Load()
+	vps, toEnd := it.gatherVPtrs(it.sc2.vpsAhead[:0], limit, nil, from)
+	it.sc2.vpsAhead = vps
+	if len(vps) < vlogScatterMin {
+		return
+	}
+	it.sc2.read(db.vlog, db.vlogReaders(), vps, gen, limit)
+	it.sc2.toEnd = toEnd
+}
+
+// gatherVPtrs appends to vps the VLOG pointers of first (if not nil) and
+// of the unserved rows of the spans from index fromSpan on: up to
+// iterPreFetchKeyCount, stopping where they run in order in the VLOG.
+// toEnd reports that it got to the end of the spans.
+func (it *Iter) gatherVPtrs(vps []VPtr, limit int64, first *KV, fromSpan int) (_ []VPtr, toEnd bool) {
 	run := 0 // values in a row that each follow the one before in the VLOG
 	add := func(kv *KV) bool {
 		if kv.isTombstone() || !kv.HasVPtr() {
@@ -1788,20 +1865,21 @@ func (it *Iter) scatterAhead(gen int64) bool {
 		}
 		return len(vps) < iterPreFetchKeyCount
 	}
-	more := add(it.pKV) && len(vps) == 1
-	// The rows after the current one: each span's unread rows.
-	for i := it.pfSpanIdx; more && i < it.pfSpanCount; i++ {
+	more := true
+	if first != nil {
+		more = add(first) && len(vps) == 1
+	}
+	i, j := fromSpan, 0
+	for ; more && i < it.pfSpanCount; i++ {
 		sp := &it.pfSpans[i]
-		for j := sp.pos; more && j < sp.end; j++ {
+		for j = sp.pos; more && j < sp.end; j++ {
 			more = add(&sp.kvs[j])
 		}
+		if !more && j == sp.end {
+			i++ // stopped at the span's last row
+		}
 	}
-	it.sc.vpsAhead = vps
-	if len(vps) < vlogScatterMin || vps[0] != it.pKV.Vptr {
-		return false
-	}
-	it.sc.read(it.db.vlog, it.db.vlogReaders(), vps, gen, limit)
-	return true
+	return vps, i >= it.pfSpanCount && (more || j == it.pfSpans[it.pfSpanCount-1].end || it.pfSpanCount == fromSpan)
 }
 
 // GetAnySizeAppend is GetAnySize that appends the value to dst, with

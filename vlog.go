@@ -115,6 +115,13 @@ type valueLog struct {
 	syncResult  chan error
 	syncErr     error
 
+	// The file's memory mapping for reads (vlog_mmap.go): mapIdent is
+	// the vl.fd it may map (zero: none), mapping the current one, mapMu
+	// held to replace it.
+	mapIdent fileIdent
+	mapping  atomic.Pointer[vlogMap]
+	mapMu    sync.Mutex
+
 	// Write-byte counter (accessed atomically)
 	VLOGBytesWritten int64
 	VLOGFsyncs       int64
@@ -139,6 +146,7 @@ func openValueLog(path string, fs vfs.FS) (*valueLog, error) {
 		fd:    fd,
 		tail:  fi.Size(),
 	}
+	vl.startMapping(fd)
 	vl.wbufOff.Store(vl.tail)
 	vl.gen.Store(vlogGenCounter.Add(1))
 	return vl, nil
@@ -177,7 +185,7 @@ func (vl *valueLog) flushBufLocked() error {
 // in the append buffer. Safe for concurrent readers.
 func (vl *valueLog) readAt(buf []byte, off int64, what string) error {
 	if off+int64(len(buf)) <= vl.wbufOff.Load() {
-		return readAtFull(vl.fd, buf, off, what)
+		return vl.readFile(buf, off, what)
 	}
 	vl.mu.Lock()
 	if ok := vl.copyFromBufLocked(buf, off); ok {
@@ -185,7 +193,7 @@ func (vl *valueLog) readAt(buf []byte, off int64, what string) error {
 		return nil
 	}
 	vl.mu.Unlock()
-	return readAtFull(vl.fd, buf, off, what)
+	return vl.readFile(buf, off, what)
 }
 
 // readAtLocked is readAt for callers that already hold mu (or the exclusive
@@ -194,7 +202,7 @@ func (vl *valueLog) readAtLocked(buf []byte, off int64, what string) error {
 	if vl.copyFromBufLocked(buf, off) {
 		return nil
 	}
-	return readAtFull(vl.fd, buf, off, what)
+	return vl.readFile(buf, off, what)
 }
 
 // readUpTo is readAt for a read that may run past the end of the log: it
@@ -203,7 +211,7 @@ func (vl *valueLog) readAtLocked(buf []byte, off int64, what string) error {
 // only an upper bound of an entry's length reads that much.
 func (vl *valueLog) readUpTo(buf []byte, off int64, what string) (int, error) {
 	if off+int64(len(buf)) <= vl.wbufOff.Load() {
-		return len(buf), readAtFull(vl.fd, buf, off, what)
+		return len(buf), vl.readFile(buf, off, what)
 	}
 	vl.mu.Lock()
 	defer vl.mu.Unlock()
@@ -220,7 +228,7 @@ func (vl *valueLog) readUpToLocked(buf []byte, off int64, what string) (int, err
 		copy(buf[from-off:], vl.wbuf[from-ws:])
 	}
 	if fileEnd > off {
-		if err := readAtFull(vl.fd, buf[:fileEnd-off], off, what); err != nil {
+		if err := vl.readFile(buf[:fileEnd-off], off, what); err != nil {
 			return 0, err
 		}
 	}
@@ -728,6 +736,7 @@ func (vl *valueLog) close() (onDiskFootprintBytes int64, err error) {
 }
 
 func (vl *valueLog) closeLocked() (onDiskFootprintBytes int64, err error) {
+	vl.dropMapping()
 	if vl.fd == nil || isNil(vl.fd) {
 		return vl.tail, nil
 	}
@@ -767,6 +776,7 @@ func (vl *valueLog) reopen(path string) error {
 		return err
 	}
 	vl.fd = fd
+	vl.startMapping(fd)
 	vl.tail = fi.Size()
 	vl.syncedTo.Store(0)
 	vl.gen.Store(vlogGenCounter.Add(1))
@@ -894,7 +904,7 @@ func (vl *valueLog) readAheadAppend(dst []byte, vp VPtr, ra *vlogReadahead, back
 		ra.buf = make([]byte, need, max(need, int(vlogReadaheadMax)))
 	}
 	ra.buf = ra.buf[:need]
-	if err := readAtFull(vl.fd, ra.buf, cs, "vlog readahead"); err != nil {
+	if err := vl.readFile(ra.buf, cs, "vlog readahead"); err != nil {
 		ra.n = 0
 		return dst, err
 	}

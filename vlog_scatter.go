@@ -3,18 +3,21 @@ package yogadb
 import (
 	"runtime"
 	"sync"
+	"sync/atomic"
 )
 
 // A scan reads values in key order. When they were written in the same
 // order (a sequential load, or after VacuumVLOG) they sit together in the
 // VLOG, and vlogReadahead serves them from large reads. When they were
-// written in random key order they are scattered, and each is a pread of
+// written in random key order they are scattered, and each is a read of
 // its own: a scan of a million such values spends most of its time in a
-// million preads, one after another. vlogScatter reads the values of the
+// million reads, one after another. vlogScatter reads the values of the
 // keys ahead of the scan instead, in chunks, on the database's long-lived
 // VLOG readers (vlogReaderPool), which also check and decode them; the
 // scan waits only for the chunk that has the value it wants, while the
-// readers go on with the chunks after it.
+// readers go on with the chunks after it. A chunk no reader has started
+// when the scan needs it, the scan reads itself: waking a reader takes
+// longer than reading a chunk.
 
 const (
 	// vlogScatterMin is the fewest values worth reading ahead; a scan
@@ -64,7 +67,9 @@ func newVLOGReaderPool(n int) *vlogReaderPool {
 		go func() {
 			defer p.wg.Done()
 			for j := range p.jobs {
-				j.s.readChunk(j.c)
+				if j.s.claim(j.c) {
+					j.s.readChunk(j.c)
+				}
 			}
 		}()
 	}
@@ -108,6 +113,9 @@ func (db *FlexDB) stopVLOGReaders() {
 type vlogScatterChunkBufs struct {
 	arena   []byte // decoded values
 	scratch []byte // one raw entry
+	// claimed is set by whoever reads the chunk (a reader or the scan),
+	// or cancels it; that one then marks it done.
+	claimed atomic.Bool
 	done    sync.WaitGroup
 }
 
@@ -135,22 +143,46 @@ type vlogScatter struct {
 	// place.
 	misses int
 
+	// toEnd: the batch runs to the end of the iterator's prefetch spans,
+	// so the batch after it may be read ahead (Iter.scatterExtend).
+	toEnd bool
+
 	// vpsAhead is scratch for the iterator to gather the pointers in.
 	vpsAhead []VPtr
 }
 
+// claim reports whether the caller is the one to read chunk c.
+func (s *vlogScatter) claim(c int) bool {
+	return s.chunks[c].claimed.CompareAndSwap(false, true)
+}
+
+// waitChunk returns once chunk c has been read, reading it here if no
+// reader has started it.
+func (s *vlogScatter) waitChunk(c int) {
+	if s.claim(c) {
+		s.readChunk(c)
+		return
+	}
+	s.chunks[c].done.Wait()
+}
+
 // wait returns once no reader is working on the batch, which may then be
-// dropped or replaced.
+// dropped or replaced. Chunks no reader has started are not read.
 func (s *vlogScatter) wait() {
 	for ; s.waited < s.nchunk; s.waited++ {
-		s.chunks[s.waited].done.Wait()
+		ch := &s.chunks[s.waited]
+		if s.claim(s.waited) {
+			ch.done.Done()
+			continue
+		}
+		ch.done.Wait()
 	}
 }
 
 // reset drops the batch, keeping its buffers.
 func (s *vlogScatter) reset() {
 	s.wait()
-	s.n, s.next, s.nchunk, s.waited = 0, 0, 0, 0
+	s.n, s.next, s.nchunk, s.waited, s.toEnd = 0, 0, 0, 0, false
 	clear(s.errs)
 }
 
@@ -172,7 +204,7 @@ func (s *vlogScatter) take(vp VPtr, gen int64) (val []byte, entryLen int64, err 
 			continue
 		}
 		for s.waited < s.nchunk && int(s.lo[s.waited]) <= i {
-			s.chunks[s.waited].done.Wait()
+			s.waitChunk(s.waited)
 			s.waited++
 		}
 		s.next = i + 1
@@ -211,24 +243,34 @@ func (s *vlogScatter) read(vl *valueLog, pool *vlogReaderPool, vps []VPtr, gen, 
 		s.nchunk++
 	}
 	s.lo[s.nchunk] = int32(n)
+	// A reader may still hold a job of an earlier batch for one of these
+	// chunks: it claims the chunk of this batch and reads it, and the job
+	// sent here then finds it claimed. So done is set before claimed is
+	// cleared, and the batch's fields before either.
 	for c := 0; c < s.nchunk; c++ {
 		s.chunks[c].done.Add(1)
+		s.chunks[c].claimed.Store(false)
 	}
 	for c := 0; c < s.nchunk; c++ {
 		if pool != nil {
 			pool.jobs <- vlogScatterJob{s: s, c: c}
-		} else {
+		} else if s.claim(c) {
 			s.readChunk(c)
 		}
 	}
 }
 
 // readChunk reads, checks and decodes the values of chunk c, then marks
-// it read.
+// it read. The caller has claimed it.
 func (s *vlogScatter) readChunk(c int) {
 	ch := &s.chunks[c]
 	defer ch.done.Done()
 	arena, scratch := ch.arena[:0], ch.scratch
+	// Every entry of the batch lies below limit.
+	m := s.vl.mapFor(s.limit)
+	if m != nil {
+		defer m.release()
+	}
 	for i := int(s.lo[c]); i < int(s.lo[c+1]); i++ {
 		vp := s.vps[i]
 		s.chunk[i] = uint8(c)
@@ -238,7 +280,7 @@ func (s *vlogScatter) readChunk(c int) {
 		}
 		e := scratch[:need]
 		from := len(arena)
-		if err := readAtFull(s.vl.fd, e, int64(vp.Offset), "vlog scatter"); err != nil {
+		if err := s.vl.readFileFrom(m, e, int64(vp.Offset), "vlog scatter"); err != nil {
 			s.errs[i] = err
 		} else if out, elen, err := vlogAppendEntryValue(arena, e, vp); err != nil {
 			s.errs[i] = err
