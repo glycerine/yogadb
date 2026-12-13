@@ -134,6 +134,14 @@ type Iter struct {
 	// and the FlexSpace cursor remains valid - use the fast path.
 	snapshotHLC HLC
 
+	// memMerge: a forward scan over non-empty memtables (mergedNext).
+	// FlexSpace's rows come from the prefetch spans, as when the
+	// memtables are empty, and memNext is the memtables' smallest entry
+	// not yet served (memHave false: none).
+	memMerge bool
+	memHave  bool
+	memNext  KV
+
 	// Reusable buffers for key/value copies to avoid allocation per Next().
 	keyBuf []byte
 	valBuf []byte
@@ -203,6 +211,7 @@ type Iter struct {
 func (it *Iter) releaseIterState() {
 	it.fc.reset()
 	it.snapshotHLC = 0
+	it.memMerge, it.memHave, it.memNext = false, false, KV{}
 	// Nil out span kvs slices so the GC can collect evicted cache entries
 	// that these spans may be the sole remaining reference to.
 	for i := it.pfSpanIdx; i < it.pfSpanCount; i++ {
@@ -1168,10 +1177,79 @@ func (it *Iter) Seek(target string) {
 		return
 	}
 
-	it.pKV, it.valid = it.mergedSeekGE(target, false, it.x)
+	it.startMergedForward(target, false)
+}
+
+// startMergedForward starts a forward scan over non-empty memtables from
+// the first key >= target (> target if strict); the FlexSpace cursor is
+// already at the first key >= target. Caller must hold topMutRW.RLock().
+func (it *Iter) startMergedForward(target string, strict bool) {
+	if strict {
+		it.positionFlexCursorForSeek(target, true)
+	}
+	it.prefetchFillFlexSpaceOnly()
+	it.memNext, it.memHave = it.db.memSeekGE(target, strict, it.x)
+	it.memMerge = true
 	it.dir = 1
-	it.valueNeedsCopy = false
-	it.valueResolved = true
+	it.mergedNext()
+}
+
+// mergedNext serves the next row of a memMerge scan: the smaller of
+// the next FlexSpace row and memNext, the memtables' entry when both
+// have the key, skipping tombstones. A FlexSpace row is served in place
+// from its span, so its value is read as on the memtables-empty path
+// (and read ahead with the values after it: scatterAhead).
+func (it *Iter) mergedNext() {
+	for {
+		s := it.spanPeek()
+		if s == nil && !it.memHave {
+			it.valid, it.pKV = false, nil
+			return
+		}
+		if it.memHave && (s == nil || it.memNext.Key <= s.Key) {
+			if s != nil && s.Key == it.memNext.Key {
+				it.pfSpans[it.pfSpanIdx].pos++ // shadowed
+			}
+			m := it.memNext
+			it.memNext, it.memHave = it.db.memSeekGE(m.Key, true, it.x)
+			if m.isTombstone() {
+				continue
+			}
+			it.pKV = it.mergedResult(m.Key, &m)
+			it.valueNeedsCopy, it.valueResolved, it.valid = false, true, true
+			return
+		}
+		it.pfSpans[it.pfSpanIdx].pos++
+		if s.isTombstone() {
+			continue
+		}
+		it.pKV = s
+		it.valueNeedsCopy, it.valueResolved, it.valid = true, false, true
+		return
+	}
+}
+
+// spanPeek returns the next FlexSpace row of the prefetch spans, which
+// it refills when they run out, or nil after the last. The row's span is
+// pfSpans[pfSpanIdx], and its index there the span's pos.
+func (it *Iter) spanPeek() *KV {
+	for {
+		for it.pfSpanIdx < it.pfSpanCount {
+			sp := &it.pfSpans[it.pfSpanIdx]
+			if sp.pos < sp.end {
+				return &sp.kvs[sp.pos]
+			}
+			sp.kvs = nil
+			it.pfSpanIdx++
+		}
+		if !it.fc.positioned || it.fc.fce == nil {
+			return nil
+		}
+		it.prefetchFillFlexSpaceOnly()
+		if it.pfSpanCount == 0 {
+			return nil
+		}
+	}
 }
 
 // seekLE positions the iterator at the last key <= target, with backward prefetch.
@@ -1238,9 +1316,14 @@ func (it *Iter) Next() {
 
 	currentHLC := it.db.hlc.Aload()
 
+	if it.memMerge && it.dir == 1 && it.snapshotHLC == currentHLC && it.snapshotHLC != 0 {
+		it.mergedNext()
+		return
+	}
+
 	// Fast path: serve from prefetch spans.
 	// HLC check detects mutations made via it.Put/it.Delete since last fill.
-	if it.pfSpanIdx < it.pfSpanCount && it.dir == 1 {
+	if it.pfSpanIdx < it.pfSpanCount && it.dir == 1 && !it.memMerge {
 		if it.snapshotHLC == currentHLC {
 			// Inline the common case: next entry in current span, not a tombstone.
 			// This avoids a function call to servePrefetch (which Go can't inline
@@ -1390,10 +1473,7 @@ func (it *Iter) Next() {
 		return
 	}
 
-	it.pKV, it.valid = it.mergedSeekGE(curKey, true, it.x)
-	it.dir = 1
-	it.valueNeedsCopy = false
-	it.valueResolved = true
+	it.startMergedForward(curKey, true)
 }
 
 // Prev moves to the previous key in descending order.
@@ -1820,7 +1900,7 @@ func (it *Iter) scatterAhead(gen int64) bool {
 func (it *Iter) scatterExtend(gen int64) {
 	it.sc.toEnd = false // once per batch
 	db := it.db
-	if it.snapshotHLC == 0 || it.snapshotHLC != db.hlc.Aload() || !db.memEmpty() ||
+	if it.snapshotHLC == 0 || it.snapshotHLC != db.hlc.Aload() || (!it.memMerge && !db.memEmpty()) ||
 		!it.fc.positioned || it.fc.fce == nil {
 		return // the spans are not to be extended (see Next)
 	}
