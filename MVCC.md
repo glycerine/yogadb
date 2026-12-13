@@ -616,6 +616,8 @@ the watermark and the snapshot of every reader registered since).
 | `newest_kept` | ...and the newest version at or below it in each memtable is never dropped; with `vis_stable`, a chain walk may take many steps and still find the same version |
 | `fast_newest` | the fast path's result (the newest version, at or below a cached watermark `c <= visible`, or the lower layer's entry for a key in no memtable) is what the key held at `visible` |
 | `visible_mono` | the watermark never goes down, so a cached watermark is at or below it |
+| `scan_complete`, `scan_sound` | a key has a value at a reader's snapshot exactly when it is a candidate for a scan: it has a version at or below the snapshot in a loaded memtable, or the lower layer has it |
+| `cand_stable` | a candidate stays one through every step while the reader holds its snapshot, installs included, so a scan finds it whenever it gets there |
 | `readers_never_wait` | from every state, each reader has a step that changes only its own state |
 | `lookup_exists` | every lookup has an answer |
 
@@ -695,19 +697,87 @@ latency while a flush installs.
 2. **Multi-version memtable** (done). Version chains (`olds`, `prevOf`),
    versions dropped below the floor, the key lock split from `ks.mu`.
    Gets still take `ks.mu` and read the newest version.
-3. **Reader registration and the floor.** `cur`, `rcnt`, the epoch, the
-   gate (X1). Every reader (Get, View, iterator) registers, takes `S`,
-   then `V` (4.4), and reads at `S`; Gets still take `ks.mu`. Grace
-   periods record the floor candidate before the flip and raise the floor
-   at the end (3.2); the flusher's grace period does this, and a reclaim
-   grace period runs when writers find versions they cannot drop.
-   Rotation publishes the watermark, then the version (G1). Views and
-   iterators stop taking `flushMu` and `writeMu`. The flusher still sweeps
-   a read-stripe stand-in for installs. Tests, written red first: a reader
-   holding an old snapshot while one key is overwritten many times reads
-   the version at its snapshot (it fails with the watermark as the floor);
-   whole batches under N writers. Measure the cost of registering on Gets.
-   Acceptance: YCSB E, and a scan that no longer holds up Puts.
+3. **Reader registration and the floor**, in three parts.
+
+   **3a (done).** Gets: the fast path, else register and read at `S`
+   (4.4). The floor from reclaim grace periods (3.2). Tests:
+   `mvcc_snapshot_test.go`.
+
+   **3b (done). Views stop stopping the writers.** A View registers (on a read
+   stripe's counter, picked at random, without its mutex), takes `S`, and
+   reads every memtable at `S` while writers go on. It still holds
+   `flushMu`, shared by the view group, so no rotation, install or drop
+   runs under it: the memtable set and the lower layer are fixed for its
+   lifetime. Ordered Find does the same for one search, under a read
+   stripe instead of `flushMu`. What changes:
+
+   - *Keys readable while writers run.* A key lives only in
+     `kvs[slot].Key`, which an overwrite rewrites. Each entry of the
+     ordered index (`memOrdEnt`) carries its key, copied under the
+     sub-table's `ks.mu` when the entry is made.
+   - *An immutable ordered index.* An array of entries, once published in
+     `ord`, is never written inside the published length again: the
+     builder (still one at a time, under `ordMu`) appends past the end
+     when the new keys all sort after the old, and merges into a new array
+     otherwise. `ensureOrdered` returns the slice, and a cursor keeps the
+     one it started with. (Step 4 publishes it through an atomic pointer
+     and drops `ordMu`.)
+   - *No lost keys.* A writer adding a key sets `ordDirty`. The builder
+     clears `ordDirty` *before* it reads the sub-tables, so a key added
+     during a build leaves it set, and the next reader builds again.
+   - *Reading at `S`.* Memtable cursors and seeks skip keys with no
+     version at or below `S`, and read each key's version at `S` under its
+     `ks.mu` (copied out). A key the memtables skip is then read from the
+     lower layer, as `Lookup` reads it.
+     A cursor at a snapshot reads ahead a window of up to 512 index
+     entries, grouped by sub-table, one `ks.mu` per sub-table per window:
+     a key read at `S` does not change later (`cand_stable`), so this is
+     what reading each in turn gives. (A mutex a key cost a scan 2-3x.)
+     At `hlcLatest`, a WriteTx's iterator, it reads one key at a time.
+   - *Iterators.* A read-only iterator stops watching the HLC to detect
+     change: what it can see at `S` does not change (`vis_stable`,
+     `newest_kept`, `cand_stable`), and in 3b the lower layer is fixed. A
+     WriteTx iterator, which sees its own writes, keeps the check.
+
+   Why a scan is right (`scan_complete`, `scan_sound`, `cand_stable` in
+   the Lean model): the keys a scan finds (those with a version at or
+   below `S` in a loaded memtable, and the lower layer's) are exactly the
+   keys with a value at `S`, each read as a lookup at `S` reads it, and a
+   key found once stays found while the scan holds `S`. The ordered index
+   a cursor uses covers every key with a version at or below `S`, because
+   it is taken after `S`, and every write at or below `S` was applied, its
+   slot allocated, before `S` was taken (`visible_complete`).
+
+   Not yet: a Put inside a View can wait for room in the memtable, which
+   needs `flushMu`, which the View holds. So, until 3c, no Put inside a
+   View. `Len` and the counters stop the writers for the count (as the
+   flusher does). A Batch commit still takes the exclusive lock, which
+   includes `flushMu` and the read stripes, so it waits for open Views and
+   Finds; the ordered index's in-place appends on that path rely on it.
+   The wormhole memtable keeps one version of a key, so with it a View and
+   an ordered Find still stop the writers (`viewStopsWriters`).
+
+   Tests (`mvcc_view_test.go`), red first: a Put returns while a View is
+   open, and the View does not see it; a scan under concurrent writers
+   (new keys, overwrites, deletes, Batches) is the same twice in one
+   View, has every Batch whole or not at all, and has every write that
+   returned before the View began; an ordered Find under a writer returns
+   the right key, and what a reader sees by Find and then Get never goes
+   back. Mutations caught: a View reading the newest version, and an
+   ordered Find reading the newest version.
+
+   Acceptance (4 writers doing Puts, 2 goroutines scanning 200K keys in
+   Views, back to back): Puts go from 0.01M/s at 3a to 1.45M/s (1.75M/s
+   with no scans); the scans from 11M to 10M rows/s. Scans with no
+   writers are as before (20-39M rows/s), except while the flusher works
+   off a backlog: a View waits for `flushMu` (3c).
+
+   **3c. Views stop holding `flushMu`.** The flusher gets its grace period
+   (4.7, G2), and installs no longer sweep the read stripes for
+   registered readers. A View then reads the lower layer as it is now
+   (`lookup_newest`, `grace_all`), and an iterator re-finds its place in
+   the lower layer after an install, by key (4.5). Puts inside a View
+   are allowed. Acceptance: YCSB E; a scan running through a flush.
 4. **Lock-free memtable reads.** Atomic heads and chain links, sub-table
    arrays published through an atomic pointer, immutable `ord`. Dropped
    versions are unlinked, and their entries reused only after a grace

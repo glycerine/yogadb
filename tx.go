@@ -65,10 +65,14 @@ type WritableDB interface {
 type txBase struct {
 	db    *FlexDB
 	iters []*Iter
+	// S is the snapshot the transaction reads at: a ReadOnlyTx's, taken
+	// when it began; hlcLatest for a WriteTx, which excludes every other
+	// writer and sees its own writes.
+	S HLC
 }
 
 func (tx *txBase) newIter(x bool) *Iter {
-	it := &Iter{db: tx.db, x: x}
+	it := &Iter{db: tx.db, x: x, S: tx.S}
 	tx.iters = append(tx.iters, it)
 	return it
 }
@@ -693,13 +697,32 @@ var _ ReadOnlyDB = (*ReadOnlyTx)(nil)
 
 // ReadOnlyTx provides read-only access to the database within a View
 // transaction. Methods must not be used after the callback returns.
-type ReadOnlyTx struct{ txBase }
+type ReadOnlyTx struct {
+	txBase
+	// The registration of the View's snapshot (beginSnapshot).
+	regStripe uint32
+	regEpoch  uint64
+}
+
+// beginReadOnlyTx starts a View's transaction: the caller has entered the
+// view group. Its snapshot is taken now.
+func (db *FlexDB) beginReadOnlyTx() *ReadOnlyTx {
+	tx := &ReadOnlyTx{txBase: txBase{db: db}}
+	tx.S, tx.regStripe, tx.regEpoch = db.beginSnapshot()
+	return tx
+}
+
+// end closes the transaction's iterators and ends its registration; the
+// caller then leaves the view group.
+func (roTx *ReadOnlyTx) end() {
+	roTx.closeAll()
+	roTx.db.endSnapshot(roTx.regStripe, roTx.regEpoch)
+}
 
 // Get retrieves the value for key. Returns (nil, false, nil) if not found
 // or deleted. The returned []byte is a copy, safe to retain.
 func (roTx *ReadOnlyTx) Get(key string) (value []byte, found bool, vtyp uint64, hlc HLC, err error) {
-	const x = false
-	return roTx.db.someLockHeldGet(key, x)
+	return roTx.db.getAtSnapshot(key, roTx.S)
 }
 
 // GetKV is equivalent to roTx.Find(Exact, key).
@@ -747,8 +770,21 @@ func (roTx *ReadOnlyTx) NewIter() *Iter {
 // See also LenBigSmall to get the count partitioned by
 // the size class (small inline, large in the VLOG).
 func (roTx *ReadOnlyTx) Len() int64 {
-	live, _, _ := roTx.db.liveCounts()
+	live, _, _ := roTx.liveCounts()
 	return live
+}
+
+// liveCounts counts as it is now, not at the View's snapshot: the
+// counters are kept by the writers, which it stops for the count (MVCC.md,
+// section 11). The View holds flushMu, so it stops them as the flusher
+// does.
+func (roTx *ReadOnlyTx) liveCounts() (live, big, small int64) {
+	l := &roTx.db.topMutRW
+	if !l.viewStopsWriters {
+		l.flusherStopWriters()
+		defer l.flusherResumeWriters()
+	}
+	return roTx.db.liveCounts()
 }
 
 // LenBigSmall returns live key counts partitioned by size
@@ -756,7 +792,7 @@ func (roTx *ReadOnlyTx) Len() int64 {
 // while small gives the number of keys with inline values.
 // See also Len to get the total directly.
 func (roTx *ReadOnlyTx) LenBigSmall() (big, small int64) {
-	_, big, small = roTx.db.liveCounts()
+	_, big, small = roTx.liveCounts()
 	return
 }
 
@@ -908,7 +944,7 @@ func (db *FlexDB) beginWriteTxLocked(managedByUpdate bool) (*WriteTx, error) {
 		return nil, fmt.Errorf("flexdb: begin write transaction sync: %w", err)
 	}
 	tx := &WriteTx{
-		txBase:          txBase{db: db},
+		txBase:          txBase{db: db, S: hlcLatest},
 		managedByUpdate: managedByUpdate,
 		beginLiveKeys:   db.liveKeys,
 		beginBigKeys:    db.liveBigKeys,
@@ -933,9 +969,9 @@ func (db *FlexDB) beginWriteTxLocked(managedByUpdate bool) (*WriteTx, error) {
 func (db *FlexDB) View(fn func(ro *ReadOnlyTx) error) (err error) {
 	db.requireReadsAllowed()
 	db.topMutRW.RLock()
-	tx := &ReadOnlyTx{txBase{db: db}}
+	tx := db.beginReadOnlyTx()
 	defer func() {
-		tx.closeAll()
+		tx.end()
 		db.topMutRW.RUnlock()
 	}()
 	defer recoverIterIOErr(&err)
@@ -964,9 +1000,9 @@ func (db *FlexDB) BeginView() *ReadOnlyTx {
 		db.topMutRW.RUnlock()
 		panic(err)
 	}
-	return &ReadOnlyTx{txBase{db: db}}
+	return db.beginReadOnlyTx()
 }
 func (rtx *ReadOnlyTx) Close() {
-	rtx.closeAll()
+	rtx.end()
 	rtx.db.topMutRW.RUnlock()
 }

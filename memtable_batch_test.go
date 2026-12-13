@@ -51,9 +51,9 @@ func TestMemtableBatch_ParallelSameAsOneAtATime(t *testing.T) {
 						name, n, round, par.ordDirty.Load(), len(par.ord), seq.ordDirty.Load(), len(seq.ord))
 				}
 				for i := range par.ord {
-					if par.ordKey(par.ord[i]) != seq.ordKey(seq.ord[i]) {
+					if par.ord[i].key != seq.ord[i].key {
 						t.Fatalf("%s n=%d round %d: ordered index entry %d is %q, one at a time %q",
-							name, n, round, i, par.ordKey(par.ord[i]), seq.ordKey(seq.ord[i]))
+							name, n, round, i, par.ord[i].key, seq.ord[i].key)
 					}
 				}
 				for s := range par.shards {

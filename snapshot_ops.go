@@ -274,7 +274,7 @@ func (db *FlexDB) snapshotClearAll() error {
 
 func (db *FlexDB) snapshotDeleteRange(hook func() error, large bool, lo, hi string, li, ri bool) (n int64, all bool, err error) {
 	defer snapshotIOError(&err)
-	it := Iter{db: db, x: true}
+	it := Iter{db: db, x: true, S: hlcLatest}
 	defer it.Close()
 	if large {
 		it.SeekFirst()

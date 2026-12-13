@@ -711,6 +711,25 @@ func (s *keyStable) getAtH(key string, h uint64, S HLC, x bool) (kv KV, found bo
 	return KV{}, false
 }
 
+// slotAt returns slot's newest version with an HLC at or below S.
+func (s *keyStable) slotAt(slot int, S HLC, x bool) (kv KV, found bool) {
+	if !x {
+		spinLock(&s.mu)
+		defer s.mu.Unlock()
+	}
+	if kv = s.kvs[slot]; kv.Hlc <= S {
+		return kv, true
+	}
+	for p := s.prevOf[slot]; p > 0; {
+		o := &s.olds[p-1]
+		if o.kv.Hlc <= S {
+			return o.kv, true
+		}
+		p = o.prev
+	}
+	return KV{}, false
+}
+
 // external
 func (s *keyStable) seekGE(target string, strict bool, x bool) (KV, bool) {
 	// called by iter.go Iter.Seek etc.

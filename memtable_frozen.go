@@ -76,15 +76,16 @@ func (db *FlexDB) memGetAt(key string, S HLC, x bool) (KV, bool) {
 }
 
 // memSeekGE returns the entry with the smallest key >= target (> target if
-// strict) in the two memtables. If both hold that key, the active
-// memtable's entry is returned.
-func (db *FlexDB) memSeekGE(target string, strict bool, x bool) (KV, bool) {
+// strict) in the two memtables, among the keys with a version at or below
+// S, at that version. If both hold that key so, the active memtable's
+// entry is returned.
+func (db *FlexDB) memSeekGE(target string, strict bool, x bool, S HLC) (KV, bool) {
 	fz := db.frozen
 	if fz == nil {
-		return db.mt.seekGE(target, strict, x)
+		return db.mt.seekGE(target, strict, x, S)
 	}
-	a, okA := db.mt.seekGE(target, strict, x)
-	f, okF := fz.seekGE(target, strict, x)
+	a, okA := db.mt.seekGE(target, strict, x, S)
+	f, okF := fz.seekGE(target, strict, x, S)
 	if !okF || (okA && a.Key <= f.Key) {
 		return a, okA
 	}
@@ -94,13 +95,13 @@ func (db *FlexDB) memSeekGE(target string, strict bool, x bool) (KV, bool) {
 // memSeekLE returns the entry with the largest key <= target (< target if
 // strict) in the two memtables. An empty target means the largest key. If
 // both hold that key, the active memtable's entry is returned.
-func (db *FlexDB) memSeekLE(target string, strict bool, x bool) (KV, bool) {
+func (db *FlexDB) memSeekLE(target string, strict bool, x bool, S HLC) (KV, bool) {
 	fz := db.frozen
 	if fz == nil {
-		return db.mt.seekLE(target, strict, x)
+		return db.mt.seekLE(target, strict, x, S)
 	}
-	a, okA := db.mt.seekLE(target, strict, x)
-	f, okF := fz.seekLE(target, strict, x)
+	a, okA := db.mt.seekLE(target, strict, x, S)
+	f, okF := fz.seekLE(target, strict, x, S)
 	if !okF || (okA && a.Key >= f.Key) {
 		return a, okA
 	}

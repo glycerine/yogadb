@@ -129,6 +129,14 @@ type Iter struct {
 	// Stateful FlexSpace cursor for O(1) amortized forward iteration.
 	fc flexCursor
 
+	// S is the snapshot the iterator reads the memtables at (MVCC.md,
+	// step 3b): hlcLatest under a WriteTx or with the writers stopped.
+	S HLC
+
+	// memEmptyAtS caches, for a read-only iterator, whether the memtables
+	// had nothing when first asked (memEmpty).
+	memEmptyKnown, memEmptyAtS bool
+
 	// HLC snapshot for fast-path version detection.
 	// If db.hlc hasn't changed since snapshotHLC, no mutations occurred
 	// and the FlexSpace cursor remains valid - use the fast path.
@@ -210,6 +218,37 @@ type Iter struct {
 // 		it.cntInlineFast, it.cntServePrefetch, it.cntInlineRefill1, it.cntInlineRefill2,
 // 		it.cntFullRefill, it.cntSlowPath, it.cntHLCStale, it.cntSnapshotZero)
 // }
+
+// readOnly: the iterator reads at a snapshot of a View, with the writers
+// running (MVCC.md, step 3b). What it can see does not change.
+func (it *Iter) readOnly() bool { return it.S != hlcLatest }
+
+// clock is what the iterator watches to notice a change to what it reads:
+// the HLC, for an iterator that sees writes as they are made (its own,
+// under a WriteTx). For a read-only one nothing it can see changes
+// (vis_stable, newest_kept and cand_stable in
+// formal/lean/NewLocking/MVCC.lean; in step 3b the lower layer is fixed
+// for the View's lifetime), so it is a constant, never zero.
+func (it *Iter) clock() HLC {
+	if it.readOnly() {
+		return it.S + 1
+	}
+	return it.db.hlc.Aload()
+}
+
+// memEmpty reports that the memtables hold nothing the iterator can
+// see. For a read-only iterator, memtables found empty after its
+// snapshot was taken hold nothing at or below it from then on: every
+// write at or below the snapshot was in them already.
+func (it *Iter) memEmpty() bool {
+	if !it.readOnly() {
+		return it.db.memEmpty()
+	}
+	if !it.memEmptyKnown {
+		it.memEmptyAtS, it.memEmptyKnown = it.db.memEmpty(), true
+	}
+	return it.memEmptyAtS
+}
 
 // releaseIterState releases all stateful cursor resources.
 func (it *Iter) releaseIterState() {
@@ -754,7 +793,7 @@ func (it *Iter) initFlexCursorSeekGE(target string) {
 		iterIOPanic(err)
 		return
 	}
-	it.snapshotHLC = it.db.hlc.Aload()
+	it.snapshotHLC = it.clock()
 }
 
 // initFlexCursorSeekLE positions the FlexSpace cursor at the last KV <= target
@@ -766,7 +805,7 @@ func (it *Iter) initFlexCursorSeekLE(target string) {
 		iterIOPanic(err)
 		return
 	}
-	it.snapshotHLC = it.db.hlc.Aload()
+	it.snapshotHLC = it.clock()
 }
 
 // prefetchFillFlexSpaceReverse records span descriptors for upcoming KV entries
@@ -865,7 +904,7 @@ func (it *Iter) mergedSeekGE(target string, strict bool, x bool) (kv *KV, found 
 
 	// Fast path: memtable empty -> pure FlexSpace iteration.
 	// Skip memtable seek and 2-way merging.
-	if db.memEmpty() {
+	if it.memEmpty() {
 		kv, found = it.flexSpaceOnlySeekGE(target, strict)
 		it.valueNeedsCopy = found
 		it.valueResolved = false // value is lazy cache reference
@@ -880,7 +919,7 @@ func (it *Iter) mergedSeekGE(target string, strict bool, x bool) (kv *KV, found 
 		var have [2]bool
 
 		// Memtable: one-shot seek
-		candidates[0], have[0] = db.memSeekGE(target, strict, x)
+		candidates[0], have[0] = db.memSeekGE(target, strict, x, it.S)
 
 		// FlexSpace: use stateful cursor
 		it.positionFlexCursorForSeek(target, strict)
@@ -1093,7 +1132,7 @@ func (it *Iter) mergedSeekLE(target string, strict bool, x bool) (kv *KV, found 
 
 	// Fast path: memtable empty -> pure FlexSpace iteration.
 	// Skip memtable seek and 2-way merging.
-	if db.memEmpty() {
+	if it.memEmpty() {
 		kv, found = it.flexSpaceOnlySeekLE(target, strict)
 		it.valueNeedsCopy = found
 		it.valueResolved = false // value is lazy cache reference
@@ -1107,7 +1146,7 @@ func (it *Iter) mergedSeekLE(target string, strict bool, x bool) (kv *KV, found 
 		var candidates [2]KV
 		var have [2]bool
 
-		candidates[0], have[0] = db.memSeekLE(target, strict, x)
+		candidates[0], have[0] = db.memSeekLE(target, strict, x, it.S)
 
 		// FlexSpace: use stateful cursor
 		it.positionFlexCursorForSeekLE(target, strict)
@@ -1171,11 +1210,10 @@ func (it *Iter) Seek(target string) {
 		return
 	}
 	it.releaseIterState()
-	db := it.db
 	it.initFlexCursorSeekGE(target)
 
 	// Prefetch fast path: memtable empty -> fill buffer from FlexSpace.
-	if db.memEmpty() {
+	if it.memEmpty() {
 		it.prefetchFillFlexSpaceOnly()
 		if it.pfSpanCount == 0 || !it.servePrefetch() {
 			it.valid = false
@@ -1194,7 +1232,7 @@ func (it *Iter) startMergedForward(target string, strict bool) {
 		it.positionFlexCursorForSeek(target, true)
 	}
 	it.prefetchFillFlexSpaceOnly()
-	it.mc.seek(it.db, target, strict, it.x)
+	it.mc.seek(it.db, target, strict, it.x, it.S)
 	it.memMerge = true
 	it.dir = 1
 	it.mergedNext()
@@ -1265,11 +1303,10 @@ func (it *Iter) seekLE(target string, strict bool) {
 		return
 	}
 	it.releaseIterState()
-	db := it.db
 	it.initFlexCursorSeekLE(target)
 
 	// Prefetch fast path: memtable empty -> fill buffer backward from FlexSpace.
-	if db.memEmpty() {
+	if it.memEmpty() {
 		if strict && target != "" {
 			it.retreatFlexCursorBefore(target, true)
 		}
@@ -1297,11 +1334,10 @@ func (it *Iter) SeekLast() {
 		return
 	}
 	it.releaseIterState()
-	db := it.db
 	it.initFlexCursorSeekLE("")
 
 	// Prefetch fast path: memtable empty -> fill buffer backward from FlexSpace.
-	if db.memEmpty() {
+	if it.memEmpty() {
 		it.prefetchFillFlexSpaceReverse()
 		if it.pfSpanCount == 0 || !it.servePrefetchReverse() {
 			it.valid = false
@@ -1321,7 +1357,7 @@ func (it *Iter) Next() {
 		return
 	}
 
-	currentHLC := it.db.hlc.Aload()
+	currentHLC := it.clock()
 
 	if it.memMerge && it.dir == 1 && it.snapshotHLC == currentHLC && it.snapshotHLC != 0 {
 		it.mergedNext()
@@ -1400,10 +1436,9 @@ func (it *Iter) Next() {
 		}
 	}
 
-	db := it.db
 	if it.dir == 1 && it.snapshotHLC == currentHLC && it.snapshotHLC != 0 {
 		// Cursor still valid. Try prefetch refill on the FlexSpace-only fast path.
-		if db.memEmpty() {
+		if it.memEmpty() {
 			// Inline single-interval refill: if the cursor still has entries
 			// in its current interval, create a span directly without calling
 			// prefetchFillFlexSpaceOnly (avoids function call + loop overhead).
@@ -1469,7 +1504,7 @@ func (it *Iter) Next() {
 	it.initFlexCursorSeekGE(curKey)
 
 	// Try prefetch on fresh cursor if memtable is empty.
-	if db.memEmpty() {
+	if it.memEmpty() {
 		// Position cursor past curKey (strict > curKey).
 		it.positionFlexCursorForSeek(curKey, true)
 		it.prefetchFillFlexSpaceOnly()
@@ -1489,7 +1524,7 @@ func (it *Iter) Prev() {
 		return
 	}
 
-	currentHLC := it.db.hlc.Aload()
+	currentHLC := it.clock()
 
 	// Fast path: serve from reverse prefetch spans.
 	// HLC check detects mutations made via it.Put/it.Delete since last fill.
@@ -1550,12 +1585,11 @@ func (it *Iter) Prev() {
 		}
 	}
 
-	db := it.db
 	curKey := it.pKV.Key // save before any re-seek overwrites pKV
 
 	if it.dir == -1 && it.snapshotHLC == currentHLC && it.snapshotHLC != 0 {
 		// Cursor still valid. Try prefetch refill on the FlexSpace-only fast path.
-		if db.memEmpty() {
+		if it.memEmpty() {
 			// Inline single-interval refill, mirroring the Next() fast path.
 			if it.fc.fce != nil && it.fc.kvIdx >= 0 && it.fc.kvIdx < it.fc.fce.count {
 				count := it.fc.fce.count
@@ -1617,7 +1651,7 @@ func (it *Iter) Prev() {
 	}
 
 	// Try prefetch on fresh cursor if memtable is empty.
-	if db.memEmpty() {
+	if it.memEmpty() {
 		it.prefetchFillFlexSpaceReverse()
 		if it.pfSpanCount == 0 || !it.servePrefetchReverse() {
 			it.valid = false
@@ -1884,7 +1918,7 @@ func (it *Iter) vlogValueAppend(dst []byte, vp VPtr) ([]byte, error) {
 func (it *Iter) scatterAhead(gen int64) bool {
 	var gmc *memCursors
 	if it.memMerge {
-		it.gmc = it.mc
+		it.gmc.copyFrom(&it.mc)
 		gmc = &it.gmc
 	}
 	if it.pKV != &it.mergedKV || !it.memMerge {
@@ -1920,7 +1954,7 @@ func (it *Iter) scatterAhead(gen int64) bool {
 func (it *Iter) scatterExtend(gen int64) {
 	it.sc.toEnd = false // once per batch
 	db := it.db
-	if it.snapshotHLC == 0 || it.snapshotHLC != db.hlc.Aload() || (!it.memMerge && !db.memEmpty()) ||
+	if it.snapshotHLC == 0 || it.snapshotHLC != it.clock() || (!it.memMerge && !it.memEmpty()) ||
 		!it.fc.positioned || it.fc.fce == nil {
 		return // the spans are not to be extended (see Next)
 	}

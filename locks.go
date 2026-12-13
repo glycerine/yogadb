@@ -89,6 +89,13 @@ type dbLocks struct {
 	beforeWritersResume func()
 	// beforeUnlock, if set, runs at the start of Unlock.
 	beforeUnlock func()
+
+	// viewStopsWriters: the view group also stops the writers, as before
+	// MVCC. Set for a memtable that keeps one version of a key (the
+	// wormhole memtable), which a View cannot read at a snapshot. A View
+	// of the key-stable memtable reads at its snapshot while writers go
+	// on (MVCC.md, step 3b).
+	viewStopsWriters bool
 }
 
 // stripeMutex is a mutex alone on its cache line.
@@ -323,10 +330,11 @@ func (l *dbLocks) waitNoFlushWaiting() {
 	}
 }
 
-// lockView enters the view group. The first View in takes flushMu, writeMu
-// and a write-stripe sweep on behalf of the group; the last one out
-// releases them. Nothing changes any layer while the group is open, and
-// point reads go on.
+// lockView enters the view group. The first View in takes flushMu on
+// behalf of the group, and the last one out releases it: no rotation,
+// install or drop runs while the group is open, and point reads and
+// writers go on (MVCC.md, step 3b). With viewStopsWriters the group also
+// takes writeMu and a write-stripe sweep.
 func (l *dbLocks) lockView() {
 	for {
 		l.waitNoFlushWaiting()
@@ -351,8 +359,10 @@ func (l *dbLocks) lockView() {
 			continue
 		}
 		l.flushAdmits.Add(1)
-		l.writeMu.Lock()
-		l.sweepW()
+		if l.viewStopsWriters {
+			l.writeMu.Lock()
+			l.sweepW()
+		}
 		l.viewCount = 1
 		l.viewMu.Unlock()
 		return
@@ -365,8 +375,10 @@ func (l *dbLocks) unlockView() {
 	l.viewMu.Lock()
 	l.viewCount--
 	if l.viewCount == 0 {
-		l.unsweepW()
-		l.writeMu.Unlock()
+		if l.viewStopsWriters {
+			l.unsweepW()
+			l.writeMu.Unlock()
+		}
 		l.flushMu.Unlock()
 	}
 	l.viewMu.Unlock()

@@ -2002,6 +2002,7 @@ func openFlexEngine(path string, cfg Config, fs vfs.FS, passive bool) (*FlexDB, 
 		flushHalt:    idem.NewHalterNamed("flushWorker-orig"),
 	}
 	db.topMutRW.init()
+	db.topMutRW.viewStopsWriters = cfg.MemtableKind == MemtableWormhole
 	db.wscratch = make([]writeScratch, len(db.topMutRW.wstripes))
 	db.mvcc.init(len(db.topMutRW.wstripes), db.topMutRW.stripes)
 	db.topMutRW.onWritersStopped = func() {
@@ -4331,20 +4332,31 @@ func (db *FlexDB) Find(smod SearchModifier, key string) (kvc *KVcloser, exact bo
 		if db.snapshotFault != nil {
 			return nil, false, db.snapshotFault
 		}
-		return db.findExact(smod, key)
+		return db.findExact(smod, key, stripe)
 	}
-	// An ordered search reads the active memtable in key order, which
-	// needs the writers stopped. It does not need a View: a flush may run
-	// between two Finds, and point reads go on.
-	w := db.topMutRW.lockStopWriters()
+	// An ordered search holds a read stripe, which keeps the lower layer
+	// as it is, and reads the memtables in key order at a snapshot, with
+	// the writers running (MVCC.md, step 3b). With the wormhole memtable,
+	// which keeps one version of a key, it stops the writers instead.
 	const x = false
-	defer db.topMutRW.unlockStopWriters(w)
+	S := hlcLatest
+	if db.topMutRW.viewStopsWriters {
+		w := db.topMutRW.lockStopWriters()
+		defer db.topMutRW.unlockStopWriters(w)
+	} else {
+		stripe := db.topMutRW.lockRead()
+		defer db.topMutRW.unlockRead(stripe)
+		e := db.mvcc.register(stripe)
+		defer db.mvcc.unregister(stripe, e)
+		S = db.visibleHLC()
+		db.topMutRW.stripes[stripe].vis = S
+	}
 	defer recoverIterIOErr(&err)
 	if db.snapshotFault != nil {
 		return nil, false, db.snapshotFault
 	}
 
-	it := &Iter{db: db}
+	it := &Iter{db: db, S: S}
 	lazyLarge := (smod&LAZY_LARGE != 0)
 	lazySmall := (smod&LAZY_SMALL != 0)
 	skipValues := (smod&SKIP_VALUES != 0)
@@ -4417,13 +4429,23 @@ func (db *FlexDB) Find(smod SearchModifier, key string) (kvc *KVcloser, exact bo
 // memtables by hash, then FlexSpace. An ordered seek of the active memtable
 // would need the writers stopped; this does not. Caller holds a read
 // stripe.
-func (db *FlexDB) findExact(smod SearchModifier, key string) (kvc *KVcloser, exact bool, err error) {
+func (db *FlexDB) findExact(smod SearchModifier, key string, stripe uint32) (kvc *KVcloser, exact bool, err error) {
 	const x = false
 	lazyLarge := smod&LAZY_LARGE != 0
 	lazySmall := smod&LAZY_SMALL != 0
 	skipValues := smod&SKIP_VALUES != 0
 
+	// As Get: the newest version, if the stripe's readers have seen it,
+	// else the version at a snapshot taken after registering.
+	rs := &db.topMutRW.stripes[stripe]
 	zc, found := db.memGet(key, x)
+	if found && zc.Hlc > rs.vis {
+		e := db.mvcc.register(stripe)
+		defer db.mvcc.unregister(stripe, e)
+		S := db.visibleHLC()
+		rs.vis = S
+		zc, found = db.memGetAt(key, S, x)
+	}
 	fromMem := found
 	if !found {
 		zc, found, err = db.getPassthroughKV(key, x)
@@ -4661,6 +4683,26 @@ func (db *FlexDB) Get(key string) (value []byte, found bool, vtyp uint64, hlc HL
 	}
 
 	// Check FlexSpace via sparse index
+	return db.getPassthrough(key, x)
+}
+
+// getAtSnapshot is Get for a reader that holds a snapshot S, in the view
+// group (so the memtables and the lower layer do not change under it).
+func (db *FlexDB) getAtSnapshot(key string, S HLC) (val []byte, found bool, vtyp uint64, hlc HLC, err error) {
+	const x = false
+	if kv, ok := db.memGetAt(key, S, x); ok {
+		if kv.isTombstone() {
+			return nil, false, 0, 0, nil
+		}
+		val, vtyp, _, err = db.resolveVPtr(kv, x)
+		if err != nil {
+			return
+		}
+		if len(val) == 0 {
+			return nil, true, vtyp, kv.Hlc, nil
+		}
+		return ownValue(kv, val), true, vtyp, kv.Hlc, nil
+	}
 	return db.getPassthrough(key, x)
 }
 

@@ -1,6 +1,8 @@
 package yogadb
 
 import (
+	"math"
+	"math/rand/v2"
 	"runtime"
 	"sync/atomic"
 	"time"
@@ -25,6 +27,10 @@ import (
 // Batch commit, WriteTx, maintenance) have no concurrent writer to wait
 // for: publishAllVisible raises visible to the clock when the sweep
 // starts and again before it ends.
+// hlcLatest, as a snapshot, reads the newest version of everything: for
+// readers that exclude the writers, or see their own writes.
+const hlcLatest = HLC(math.MaxInt64)
+
 type mvccState struct {
 	visible atomic.Int64
 	_       [56]byte
@@ -93,6 +99,21 @@ func (m *mvccState) register(i uint32) uint64 {
 	}
 }
 
+// beginSnapshot registers a long-lived reader (a View) and takes its
+// snapshot: register, then read the watermark (MVCC.md, section 4.4). The
+// reader holds no read stripe; it counts itself on a stripe's counter
+// picked at random. endSnapshot undoes it.
+func (db *FlexDB) beginSnapshot() (S HLC, i uint32, e uint64) {
+	m := &db.mvcc
+	i = rand.Uint32() & uint32(len(m.rs)-1)
+	e = m.register(i)
+	return db.visibleHLC(), i, e
+}
+
+func (db *FlexDB) endSnapshot(i uint32, e uint64) {
+	db.mvcc.unregister(i, e)
+}
+
 func (m *mvccState) unregister(i uint32, e uint64) {
 	m.rs[i].rc[e&1].Add(-1)
 }
@@ -114,6 +135,7 @@ func (m *mvccState) noteKept() {
 //     registered since took its snapshot after the flip;
 //   - then, if the floor is below the watermark, a new one starts: read
 //     the watermark, then flip the epoch.
+//
 // graceGap is the least time between the starts of two reclaim grace
 // periods. The floor trails the writers by about this much.
 const graceGap = 50 * time.Microsecond

@@ -27,10 +27,13 @@ import (
 // Locking. The x argument means, as elsewhere, that the caller has
 // exclusive access to the whole memtable. Without it:
 //   - a point read or write locks its sub-table's mutex;
-//   - an ordered read needs that no writer is running, which every ordered
-//     reader arranges before it starts. Ordered readers can run
-//     concurrently with each other and with point reads; ordMu serializes
-//     their rebuilds of the index.
+//   - an ordered reader brings ord up to date under ordMu (ensureOrdered)
+//     and keeps the slice it got: writers may run meanwhile (MVCC.md,
+//     step 3b). An entry carries its key, copied under the sub-table's
+//     mutex, and an array of entries, once published in ord, is never
+//     written inside the published length again, so a reader's slice
+//     does not change under it. The reader reads each key's version
+//     under the key's sub-table mutex.
 
 const (
 	memShardBits  = 6
@@ -54,6 +57,7 @@ type memOrdEnt struct {
 	pfx  uint64
 	sh   uint32
 	slot uint32
+	key  string
 }
 
 func memShardOf(h uint64) int {
@@ -65,7 +69,7 @@ func (m *memtable) initShards() {
 	for i := range m.shards {
 		m.shards[i] = &memShard{ks: makeKeyStable(64)}
 	}
-	m.ord = m.ord[:0]
+	m.ord = nil
 	m.ordSorted = 0
 	m.ordDirty.Store(false)
 }
@@ -79,7 +83,7 @@ func (m *memtable) clearShards(x bool) {
 		sh.ks.clear(x)
 		sh.merged = 0
 	}
-	m.ord = m.ord[:0]
+	m.ord = nil // a reader may still have the old array
 	m.ordSorted = 0
 	m.ordDirty.Store(false)
 }
@@ -106,8 +110,8 @@ func (m *memtable) shardsPut(kv KV, x bool) (old KV, replaced bool, freed int) {
 	// them all to the end of ord, so that a load of ascending keys leaves
 	// nothing to put in order. No ordered reader runs meanwhile.
 	slot := len(sh.ks.kvs) - 1
-	if x && sh.merged == slot && (len(m.ord) == 0 || m.ordKey(m.ord[len(m.ord)-1]) < kv.Key) {
-		m.ord = append(m.ord, memOrdEnt{pfx: keyStablePrefix(kv.Key), sh: uint32(i), slot: uint32(slot)})
+	if x && sh.merged == slot && (len(m.ord) == 0 || m.ord[len(m.ord)-1].key < kv.Key) {
+		m.ord = append(m.ord, memOrdEnt{pfx: keyStablePrefix(kv.Key), sh: uint32(i), slot: uint32(slot), key: kv.Key})
 		sh.merged = slot + 1
 		return old, replaced, freed
 	}
@@ -201,8 +205,8 @@ func (m *memtable) putBatchX(puts []KV) []memPutResult {
 		shi := memShardOf(hs[i])
 		sh := m.shards[shi]
 		key := puts[i].Key
-		if sh.merged == int(slots[i]) && (len(m.ord) == 0 || m.ordKey(m.ord[len(m.ord)-1]) < key) {
-			m.ord = append(m.ord, memOrdEnt{pfx: keyStablePrefix(key), sh: uint32(shi), slot: slots[i]})
+		if sh.merged == int(slots[i]) && (len(m.ord) == 0 || m.ord[len(m.ord)-1].key < key) {
+			m.ord = append(m.ord, memOrdEnt{pfx: keyStablePrefix(key), sh: uint32(shi), slot: slots[i], key: key})
 			sh.merged = int(slots[i]) + 1
 			continue
 		}
@@ -229,128 +233,126 @@ func (m *memtable) shardsGet(key string, x bool) (KV, bool) {
 	return m.shards[memShardOf(h)].ks.getH(key, h, x || m.immutable)
 }
 
-func (m *memtable) ordKey(e memOrdEnt) string {
-	return m.shards[e.sh].ks.kvs[e.slot].Key
+// ordKV returns the version of e's key at snapshot S, if it has one. The
+// sub-table's mutex is taken unless x, or the memtable is immutable.
+func (m *memtable) ordKV(e memOrdEnt, S HLC, x bool) (KV, bool) {
+	return m.shards[e.sh].ks.slotAt(int(e.slot), S, x || m.immutable)
 }
 
-func (m *memtable) ordKV(e memOrdEnt) KV {
-	return m.shards[e.sh].ks.kvs[e.slot]
-}
-
-func (m *memtable) ordLess(a, b memOrdEnt) bool {
+func ordLess(a, b memOrdEnt) bool {
 	if a.pfx != b.pfx {
 		return a.pfx < b.pfx
 	}
-	return m.ordKey(a) < m.ordKey(b)
+	return a.key < b.key
 }
 
-// memOrdKeepScratch is the most HLCs of scratch that a memtable keeps for
-// its next ensureOrdered. A load of millions of keys is put in order once;
-// the scratch for it is not worth holding on to.
+// memOrdKeepScratch is the most entries of scratch that a memtable keeps
+// for its next ensureOrdered. A load of millions of keys is put in order
+// once; the scratch for it is not worth holding on to.
 const memOrdKeepScratch = 1 << 16
 
-// memOrdFill is how many HLCs of a sub-table ensureOrdered copies to its
-// scratch at a time: enough that the copy reads the sub-table in a run,
-// and few enough that the keys copied are still in the cache when the
-// merge emits them.
-const memOrdFill = 32
-
-// ensureOrdered brings m.ord up to date. The caller has excluded writers.
-func (m *memtable) ensureOrdered(x bool) {
-	if !m.ordDirty.Load() {
-		return
-	}
+// ensureOrdered brings m.ord up to date and returns it. The slice it
+// returns does not change under the caller: writers, and later builds,
+// only append past its length or make a new array (MVCC.md, step 3b).
+func (m *memtable) ensureOrdered(x bool) []memOrdEnt {
 	if !x {
 		m.ordMu.Lock()
 		defer m.ordMu.Unlock()
-		if !m.ordDirty.Load() {
-			return
-		}
 	}
-	// Put the new keys in the order they arrived. A sub-table's slots are
-	// in arrival order, and every write has an HLC, so a merge of the
-	// sub-tables by HLC is the arrival order, and costs integer
-	// comparisons only. Keys that arrived in ascending order are then
-	// already in key order, which costs one more comparison each to see,
-	// as when the memtable was one table. The keys of one Batch share an
-	// HLC, so among equal HLCs the merge goes by key: a Batch of ascending
-	// keys comes out in order too.
-	//
-	// The merge reads no key until it emits it, so it reads the keys in
-	// the order they arrived, which is the order a loader allocated them
-	// in. The HLCs of sub-table i's new keys are copied to
-	// hlcs[pos[i]:hi[i]], some at a time (fill): pos[i] is the next key to
-	// merge, got[i] the end of the HLCs copied, and next[i] the HLC at
-	// pos[i].
+	if !m.ordDirty.Load() {
+		return m.ord
+	}
+	// Cleared before the sub-tables are read: a writer that adds a key
+	// after we read its sub-table sets it again, and the next reader
+	// builds again.
+	m.ordDirty.Store(false)
+
+	// Copy the new keys of each sub-table, and their HLCs, under its
+	// mutex. A sub-table's slots are in arrival order, and every write
+	// has an HLC, so a merge of the sub-tables by HLC is (nearly) the
+	// arrival order, and costs integer comparisons only. Keys that
+	// arrived in ascending order are then already in key order. The keys
+	// of one Batch share an HLC, so among equal HLCs the merge goes by
+	// key: a Batch of ascending keys comes out in order too.
 	const n = memShardCount
 	const none = HLC(math.MaxInt64)
-	var slotOf, pos, got, hi [n]int
-	var next [n]HLC
+	var lo, hi, ends [n]int // sub-table i's new entries are ents[lo[i]:hi[i]]
+	locked := !x && !m.immutable
 	total := 0
 	for i, sh := range m.shards {
-		slotOf[i] = sh.merged - total // slot = index in hlcs + slotOf[i]
-		pos[i], got[i] = total, total
-		total += len(sh.ks.kvs) - sh.merged
-		hi[i] = total
-		sh.merged = len(sh.ks.kvs)
+		ks := &sh.ks
+		if locked {
+			ks.mu.Lock()
+		}
+		ends[i] = len(ks.kvs)
+		if locked {
+			ks.mu.Unlock()
+		}
+		total += ends[i] - sh.merged
 	}
-	hlcs := m.ordHLCs
+	// A slot added since is left for the next build: ordDirty is set.
+	ents := m.ordTail[:0]
+	if cap(ents) < total {
+		ents = make([]memOrdEnt, 0, total)
+	}
+	hlcs := m.ordHLCs[:0]
 	if cap(hlcs) < total {
-		hlcs = make([]HLC, total)
+		hlcs = make([]HLC, 0, total)
 	}
-	hlcs = hlcs[:total]
-	load := func(i int) {
+	tail := m.ordScratch[:0]
+	if cap(tail) < total {
+		tail = make([]memOrdEnt, 0, total)
+	}
+	for i, sh := range m.shards {
+		lo[i] = len(ents)
+		ks := &sh.ks
+		if locked {
+			ks.mu.Lock()
+		}
+		end := ends[i]
+		for slot := sh.merged; slot < end; slot++ {
+			kv := &ks.kvs[slot]
+			ents = append(ents, memOrdEnt{pfx: keyStablePrefix(kv.Key), sh: uint32(i), slot: uint32(slot), key: kv.Key})
+			hlcs = append(hlcs, kv.Hlc)
+		}
+		if locked {
+			ks.mu.Unlock()
+		}
+		sh.merged = end
+		hi[i] = len(ents)
+	}
+	pos := lo
+	next := func(i int) HLC {
 		if pos[i] == hi[i] {
-			next[i] = none
-			return
+			return none
 		}
-		if pos[i] == got[i] {
-			end := min(hi[i], got[i]+memOrdFill)
-			kvs := m.shards[i].ks.kvs[got[i]+slotOf[i] : end+slotOf[i]]
-			for j := range kvs {
-				hlcs[got[i]+j] = kvs[j].Hlc
-			}
-			got[i] = end
-		}
-		next[i] = hlcs[pos[i]]
-	}
-	ent := func(i, at int) memOrdEnt {
-		slot := at + slotOf[i]
-		return memOrdEnt{pfx: keyStablePrefix(m.shards[i].ks.kvs[slot].Key), sh: uint32(i), slot: uint32(slot)}
+		return hlcs[pos[i]]
 	}
 	// tree[1] is the sub-table whose next key arrived first: node k holds
 	// the earlier of its children 2k and 2k+1, and leaf n+i is sub-table i.
 	var tree [2 * n]int32
-	// Which sub-table goes first is as good as random, so the common case
-	// is written for the compiler to make a conditional move of, not a
-	// branch.
 	earlier := func(a, b int32) int32 {
-		na, nb := next[a], next[b]
+		na, nb := next(int(a)), next(int(b))
 		w := a
 		if nb < na {
 			w = b
 		}
-		if nb == na && na != none && m.ordLess(ent(int(b), pos[b]), ent(int(a), pos[a])) {
+		if nb == na && na != none && ordLess(ents[pos[b]], ents[pos[a]]) {
 			w = b
 		}
 		return w
 	}
 	for i := 0; i < n; i++ {
-		load(i)
 		tree[n+i] = int32(i)
 	}
 	for k := n - 1; k >= 1; k-- {
 		tree[k] = earlier(tree[2*k], tree[2*k+1])
 	}
-	tail := m.ordTail[:0]
-	if cap(tail) < total {
-		tail = make([]memOrdEnt, 0, total)
-	}
 	disorder := 0
 	for len(tail) < total {
 		w := int(tree[1])
-		e := ent(w, pos[w])
-		if len(tail) > 0 && !m.ordLess(tail[len(tail)-1], e) {
+		e := ents[pos[w]]
+		if len(tail) > 0 && !ordLess(tail[len(tail)-1], e) {
 			// Keys that did not arrive in order have to be sorted. When
 			// only a few are out of place the arrival order is still
 			// the best input for the sort. When many are, it is no use,
@@ -362,16 +364,13 @@ func (m *memtable) ensureOrdered(x bool) {
 		}
 		tail = append(tail, e)
 		pos[w]++
-		load(w)
 		for k := (n + w) / 2; k >= 1; k /= 2 {
 			tree[k] = earlier(tree[2*k], tree[2*k+1])
 		}
 	}
 	if disorder > 0 {
 		for i := 0; i < n; i++ {
-			for at := pos[i]; at < hi[i]; at++ {
-				tail = append(tail, ent(i, at))
-			}
+			tail = append(tail, ents[pos[i]:hi[i]]...)
 		}
 		m.ordSorted += len(tail)
 		slices.SortFunc(tail, func(a, b memOrdEnt) int {
@@ -381,31 +380,24 @@ func (m *memtable) ensureOrdered(x bool) {
 				}
 				return 1
 			}
-			return strings.Compare(m.ordKey(a), m.ordKey(b))
+			return strings.Compare(a.key, b.key)
 		})
 	}
-	if cap(hlcs) > memOrdKeepScratch {
-		hlcs = nil
-	}
-	m.ordHLCs = hlcs[:0]
-
 	head := m.ord
 	switch {
 	case len(tail) == 0:
 	case len(head) == 0:
-		m.ord, tail = tail, head
-	case m.ordLess(head[len(head)-1], tail[0]):
+		m.ord = slices.Clone(tail)
+	case ordLess(head[len(head)-1], tail[0]):
+		// Past the end of every reader's slice.
 		m.ord = append(head, tail...)
 	default:
-		// Merge the sorted new keys into the sorted old ones. Keys are
-		// distinct.
-		out := m.ordMerge[:0]
-		if cap(out) < len(head)+len(tail) {
-			out = make([]memOrdEnt, 0, (len(head)+len(tail))*5/4)
-		}
+		// Merge the sorted new keys into the sorted old ones, in a new
+		// array: readers may have the old one. Keys are distinct.
+		out := make([]memOrdEnt, 0, len(head)+len(tail))
 		i, j := 0, 0
 		for i < len(head) && j < len(tail) {
-			if m.ordLess(head[i], tail[j]) {
+			if ordLess(head[i], tail[j]) {
 				out = append(out, head[i])
 				i++
 			} else {
@@ -415,79 +407,94 @@ func (m *memtable) ensureOrdered(x bool) {
 		}
 		out = append(out, head[i:]...)
 		out = append(out, tail[j:]...)
-		m.ord, m.ordMerge = out, head[:0]
+		m.ord = out
 	}
-	m.ordTail = tail[:0]
-	m.ordDirty.Store(false)
+	// Keep the scratch, cleared of the keys it holds, unless it is large.
+	clear(ents)
+	clear(tail)
+	if cap(ents) > memOrdKeepScratch {
+		ents, hlcs, tail = nil, nil, nil
+	}
+	m.ordTail, m.ordHLCs, m.ordScratch = ents[:0], hlcs[:0], tail[:0]
+	return m.ord
 }
 
-// ordSearch returns the index of the first key >= target, and whether that
-// key equals target. m.ord must be up to date.
-func (m *memtable) ordSearch(target string) (w int, found bool) {
+// ordSearch returns the index in ord of the first key >= target, and
+// whether that key equals target.
+func ordSearch(ord []memOrdEnt, target string) (w int, found bool) {
 	tp := keyStablePrefix(target)
-	ord := m.ord
 	w = sort.Search(len(ord), func(i int) bool {
-		e := ord[i]
+		e := &ord[i]
 		if e.pfx != tp {
 			return e.pfx > tp
 		}
-		return m.ordKey(e) >= target
+		return e.key >= target
 	})
-	found = w < len(ord) && m.ordKey(ord[w]) == target
+	found = w < len(ord) && ord[w].key == target
 	return w, found
 }
 
-func (m *memtable) shardsSeekGE(target string, strict bool, x bool) (KV, bool) {
-	m.ensureOrdered(x)
-	w, found := m.ordSearch(target)
+// shardsSeekGE returns the first key >= target (> target if strict) with a
+// version at or below S, at that version.
+func (m *memtable) shardsSeekGE(target string, strict bool, x bool, S HLC) (KV, bool) {
+	ord := m.ensureOrdered(x)
+	w, found := ordSearch(ord, target)
 	if strict && found {
 		w++
 	}
-	if w >= len(m.ord) {
-		return KV{}, false
+	for ; w < len(ord); w++ {
+		if kv, ok := m.ordKV(ord[w], S, x); ok {
+			return kv, true
+		}
 	}
-	return m.ordKV(m.ord[w]), true
+	return KV{}, false
 }
 
-func (m *memtable) shardsSeekLE(target string, strict bool, x bool) (KV, bool) {
-	m.ensureOrdered(x)
-	if len(m.ord) == 0 {
-		return KV{}, false
+// shardsSeekLE returns the last key <= target (< target if strict; the
+// last key of all if target is empty) with a version at or below S, at
+// that version.
+func (m *memtable) shardsSeekLE(target string, strict bool, x bool, S HLC) (KV, bool) {
+	ord := m.ensureOrdered(x)
+	w := len(ord) - 1
+	if target != "" {
+		var found bool
+		w, found = ordSearch(ord, target)
+		if !found || strict {
+			w--
+		}
 	}
-	if target == "" {
-		return m.ordKV(m.ord[len(m.ord)-1]), true
+	for ; w >= 0; w-- {
+		if kv, ok := m.ordKV(ord[w], S, x); ok {
+			return kv, true
+		}
 	}
-	w, found := m.ordSearch(target)
-	if !found || strict {
-		w--
-	}
-	if w < 0 {
-		return KV{}, false
-	}
-	return m.ordKV(m.ord[w]), true
+	return KV{}, false
 }
 
-// shardsAscend calls fn for every key >= start, in ascending order, until
-// fn returns false. fn must not add keys to the memtable.
+// shardsAscend calls fn for every key >= start, at its newest version, in
+// ascending order, until fn returns false. fn must not add keys to the
+// memtable.
 func (m *memtable) shardsAscend(start string, x bool, fn func(KV) bool) {
-	m.ensureOrdered(x)
+	ord := m.ensureOrdered(x)
 	w := 0
 	if start != "" {
-		w, _ = m.ordSearch(start)
+		w, _ = ordSearch(ord, start)
 	}
-	for ; w < len(m.ord); w++ {
-		if !fn(m.ordKV(m.ord[w])) {
+	for ; w < len(ord); w++ {
+		kv, _ := m.ordKV(ord[w], hlcLatest, x)
+		if !fn(kv) {
 			return
 		}
 	}
 }
 
-// shardsReverse calls fn for every key, in descending order, until fn
-// returns false.
+// shardsReverse calls fn for every key, at its newest version, in
+// descending order, until fn returns false.
 func (m *memtable) shardsReverse(x bool, fn func(KV) bool) {
-	m.ensureOrdered(x)
-	for w := len(m.ord) - 1; w >= 0; w-- {
-		if !fn(m.ordKV(m.ord[w])) {
+	ord := m.ensureOrdered(x)
+	for w := len(ord) - 1; w >= 0; w-- {
+		kv, _ := m.ordKV(ord[w], hlcLatest, x)
+		if !fn(kv) {
 			return
 		}
 	}

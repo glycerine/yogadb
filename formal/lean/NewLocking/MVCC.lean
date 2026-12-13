@@ -1693,6 +1693,83 @@ theorem lookup_exists (s : St W R K Sh) (vlo vact S : Nat) (k : K) :
     omega
   · refine ⟨s.lower k, Or.inr ⟨fun g h hlo hle hv => hany ⟨g, hle, hlo, h, hv⟩, rfl⟩⟩
 
+/-! ## Ordered scans
+
+An iterator does not look keys up by name: it finds them, merging the
+keys of the memtables it loaded, at its snapshot, with the lower layer's.
+A key is a candidate if a loaded memtable has a version of it at or below
+the snapshot, or the lower layer has it. The scan is right if the
+candidates are exactly the keys with a value at the snapshot, each read
+as `Lookup` reads it (`lookup_newest`), and if a candidate stays one while
+the scan goes on, so that the scan finds it whenever it gets there. -/
+
+/-- `k` is a candidate for a scan of `(vlo, vact)` at snapshot `S`. -/
+def St.Cand (s : St W R K Sh) (vlo vact S : Nat) (k : K) : Prop :=
+  (∃ g h, vlo ≤ g ∧ g ≤ vact ∧ s.Vis g k S h) ∨ s.lower k ≠ none
+
+/-- A key has one value at a snapshot. -/
+theorem newest_unique {s : St W R K Sh} {k : K} {S : Nat} {a b : Option Nat}
+    (ha : s.Newest k S a) (hb : s.Newest k S b) : a = b := by
+  cases a with
+  | none =>
+    cases b with
+    | none => rfl
+    | some h => exact absurd hb.2.1 (ha h hb.1)
+  | some h =>
+    cases b with
+    | none => exact absurd ha.2.1 (hb h ha.1)
+    | some h' =>
+      have h1 := ha.2.2 h' hb.1 hb.2.1
+      have h2 := hb.2.2 h ha.1 ha.2.1
+      rw [Nat.le_antisymm h2 h1]
+
+/-- Every key with a value at the snapshot is a candidate. -/
+theorem scan_complete {s : St W R K Sh} (hi : Inv s) {r : R} (hr : (s.r r).ph = .ready)
+    {k : K} {h : Nat} (hn : s.Newest k (s.r r).S (some h)) :
+    s.Cand (s.r r).vlo (s.r r).vact (s.r r).S k := by
+  obtain ⟨res, hl⟩ := lookup_exists s (s.r r).vlo (s.r r).vact (s.r r).S k
+  have e := newest_unique (lookup_newest hi hr hl) hn
+  rcases hl with ⟨g, h', hg1, hg2, hv, _⟩ | ⟨_, hres⟩
+  · exact Or.inl ⟨g, h', hg1, hg2, hv⟩
+  · refine Or.inr ?_
+    rw [← hres, e]; simp
+
+/-- A key that is not a candidate has no value at the snapshot. -/
+theorem scan_sound {s : St W R K Sh} (hi : Inv s) {r : R} (hr : (s.r r).ph = .ready)
+    {k : K} (hc : ¬ s.Cand (s.r r).vlo (s.r r).vact (s.r r).S k) :
+    s.Newest k (s.r r).S none := by
+  have hl : s.Lookup (s.r r).vlo (s.r r).vact (s.r r).S k none := by
+    refine Or.inr ⟨fun g h a b c => hc (Or.inl ⟨g, h, a, b, c⟩), ?_⟩
+    cases e : s.lower k with
+    | none => rfl
+    | some _ => exact absurd (Or.inr (by rw [e]; simp)) hc
+  exact lookup_newest hi hr hl
+
+/-- An install never takes a key out of the lower layer. -/
+theorem lower_stable {s s' : St W R K Sh} (hs : Step s s') {k : K}
+    (hk : s.lower k ≠ none) : s'.lower k ≠ none := by
+  cases hs with
+  | fInst D k0 lw _ _ h3 =>
+    rcases h3 with ⟨h, _, _, rfl⟩ | ⟨_, rfl⟩
+    · show set s.lower k0 (some h) k ≠ none
+      by_cases e : k = k0
+      · subst e; simp [set]
+      · simp [set, e]; exact hk
+    · exact hk
+  | _ => exact hk
+
+/-- A candidate stays one while the reader holds its snapshot: through any
+step but the reader's own. -/
+theorem cand_stable {s s' : St W R K Sh} (hi : Inv s) (hs : Step s s') {r : R}
+    (hr : (s.r r).ph.hasS) {vlo vact : Nat} {k : K}
+    (hc : s.Cand vlo vact (s.r r).S k) : s'.Cand vlo vact (s.r r).S k := by
+  rcases hc with ⟨g, h0, hg1, hg2, hv0⟩ | hl
+  · obtain ⟨h, _, hv, hmax⟩ :=
+      exists_max (fun h => s.Vis g k (s.r r).S h) (s.r r).S ⟨h0, hv0.2.2, hv0⟩
+    exact Or.inl ⟨g, h, hg1, hg2,
+      newest_kept hi hs hr hv (fun h' hv' => hmax h' hv'.2.2 hv')⟩
+  · exact Or.inr (lower_stable hs hl)
+
 /-- Whatever the writers, the rotator and the flusher are doing, a reader
 has a next step that changes only its own state. A reader never waits. -/
 theorem readers_never_wait (s : St W R K Sh) (r : R) :
@@ -1715,5 +1792,8 @@ theorem readers_never_wait (s : St W R K Sh) (r : R) :
 #print axioms newest_kept
 #print axioms fast_newest
 #print axioms visible_mono
+#print axioms scan_complete
+#print axioms scan_sound
+#print axioms cand_stable
 
 end NewLocking.MVCC

@@ -41,8 +41,8 @@ type memtable struct {
 	batchRes    []memPutResult
 	// ordSorted counts the keys that ensureOrdered has put through a
 	// comparison sort. Keys that arrive in ascending order need none.
-	ordSorted int
-	ordMerge  []memOrdEnt // scratch
+	ordSorted  int
+	ordScratch []memOrdEnt // scratch
 
 	// bulk is used only for pristine initial batch loads. It
 	// avoid per-key sorted-table insertion until a read requires materialization or
@@ -358,7 +358,10 @@ func (m *memtable) reverse(x bool, fn func(KV) bool) {
 	}
 }
 
-func (m *memtable) seekGE(target string, strict bool, x bool) (KV, bool) {
+// seekGE returns the first key >= target (> target if strict) with a
+// version at or below S, at that version. Only the key-stable memtable
+// keeps versions; the others have one, the newest.
+func (m *memtable) seekGE(target string, strict bool, x bool, S HLC) (KV, bool) {
 	if m.snapshot != nil {
 		return m.snapshot.mustSeek(target, strict, false)
 	}
@@ -366,14 +369,15 @@ func (m *memtable) seekGE(target string, strict bool, x bool) (KV, bool) {
 	case MemtableWormhole:
 		return m.wh.SeekGE(target, strict, x)
 	case MemtableKeyStable:
-		return m.shardsSeekGE(target, strict, x)
+		return m.shardsSeekGE(target, strict, x, S)
 	default:
 		panicf("invalid memtable kind: %v", m.kind)
 		return KV{}, false
 	}
 }
 
-func (m *memtable) seekLE(target string, strict bool, x bool) (KV, bool) {
+// seekLE is seekGE's mirror: the last key <= target (< target if strict).
+func (m *memtable) seekLE(target string, strict bool, x bool, S HLC) (KV, bool) {
 	if m.snapshot != nil {
 		return m.snapshot.mustSeek(target, strict, true)
 	}
@@ -381,7 +385,7 @@ func (m *memtable) seekLE(target string, strict bool, x bool) (KV, bool) {
 	case MemtableWormhole:
 		return m.wh.SeekLE(target, strict, x)
 	case MemtableKeyStable:
-		return m.shardsSeekLE(target, strict, x)
+		return m.shardsSeekLE(target, strict, x, S)
 	default:
 		panicf("invalid memtable kind: %v", m.kind)
 		return KV{}, false
