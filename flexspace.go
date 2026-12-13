@@ -476,10 +476,10 @@ type FlexSpace struct {
 	vfs           vfs.FS
 	tree          *FlexTree
 	gcGen         atomic.Uint64 // bumped as each GC starts (lowerMiss)
-	fdKV128blocks vfs.File // data file, "FLEXSPACE.KV.SLOT_BLOCKS"
-	redoLogFD     vfs.File // redo log file, "FLEXSPACE.REDO.LOG".
-	logBuf        []byte   // in-memory log buffer (cap = FLEXSPACE_LOG_MEM_CAP)
-	syncDue       bool     // syncLogFull put off a sync (finishDeferred)
+	fdKV128blocks vfs.File      // data file, "FLEXSPACE.KV.SLOT_BLOCKS"
+	redoLogFD     vfs.File      // redo log file, "FLEXSPACE.REDO.LOG".
+	logBuf        []byte        // in-memory log buffer (cap = FLEXSPACE_LOG_MEM_CAP)
+	syncDue       bool          // syncLogFull put off a sync (finishDeferred)
 	logBufSize    uint32
 	logTotalSize  uint32 // bytes persisted to the log file (including header)
 	bm            *blockManager
