@@ -91,7 +91,7 @@ func (c *memCursor) fill() {
 	}
 	c.buf, c.bok = c.buf[:n], c.bok[:n]
 	m := c.m
-	if c.x || m.immutable || n <= 2 {
+	if c.x || m.immutable.Load() || n <= 2 {
 		for i := range win {
 			c.buf[i], c.bok[i] = m.ordKV(win[i], c.S, c.x)
 		}

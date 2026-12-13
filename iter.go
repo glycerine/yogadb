@@ -136,6 +136,20 @@ type Iter struct {
 	// it reads the current ones (curMem).
 	mem *memView
 
+	// lease: a View's iterator, reading while writers, rotations and
+	// installs go on (MVCC.md, step 3c). It holds a read stripe only while
+	// it touches the lower layer (lowerEnter), and when it finds the lower
+	// layer changed since (lowerGen), it finds its place there again by
+	// key (lp*: the key its lower-layer cursor is at, recorded on leaving).
+	lease       bool
+	lowerHeld   bool
+	lowerStripe uint32
+	lowerGen    uint64
+	lpOK        bool
+	lpRev       bool
+	lpStrict    bool
+	lpKey       string
+
 	// memEmptyAtS caches, for a read-only iterator, whether the memtables
 	// had nothing when first asked (memEmpty).
 	memEmptyKnown, memEmptyAtS bool
@@ -222,6 +236,115 @@ type Iter struct {
 // 		it.cntFullRefill, it.cntSlowPath, it.cntHLCStale, it.cntSnapshotZero)
 // }
 
+// ---- a View's iterator and the lower layer (MVCC.md, step 3c) ----
+
+// lowerEnter takes a read stripe for a leased iterator about to touch the
+// lower layer, unless it holds one; it reports whether it took one, for
+// lowerExit. If the lower layer was changed since the iterator last held
+// a stripe (an install, under a sweep of the read stripes), the
+// iterator's lower-layer cursor is found again by key. What the iterator
+// keeps meanwhile does not change: its memtables (View's, intact:
+// reuse_safe), its ordered-index slices, and the interval rows its spans
+// cover (changed copy-on-write while a View is open). Reading the lower
+// layer as it is now gives, at S, what it gave before (lookup_newest,
+// cand_stable).
+func (it *Iter) lowerEnter() bool {
+	if !it.lease || it.lowerHeld {
+		return false
+	}
+	l := &it.db.topMutRW
+	it.lowerStripe = l.lockRead()
+	it.lowerHeld = true
+	if g := l.lowerGen.Load(); g != it.lowerGen {
+		it.lowerGen = g
+		it.refindLower()
+	}
+	return true
+}
+
+func (it *Iter) lowerExit(took bool) {
+	if !took {
+		return
+	}
+	it.noteLowerPlace()
+	it.lowerHeld = false
+	it.db.topMutRW.unlockRead(it.lowerStripe)
+}
+
+// noteLowerPlace records, as a key, where the lower-layer cursor is: the
+// key it is at, or past the last key of its interval when it has used
+// them all. Caller holds a read stripe.
+func (it *Iter) noteLowerPlace() {
+	fc := &it.fc
+	if !fc.positioned || fc.fce == nil {
+		it.lpOK = false
+		return
+	}
+	n := fc.fce.count
+	if n == 0 {
+		return // keep the last place
+	}
+	it.lpOK, it.lpRev = true, it.dir < 0
+	switch {
+	case !it.lpRev && fc.kvIdx < n:
+		it.lpKey, it.lpStrict = fc.fce.kvs[max(fc.kvIdx, 0)].Key, false
+	case !it.lpRev:
+		it.lpKey, it.lpStrict = fc.fce.kvs[n-1].Key, true
+	case fc.kvIdx >= 0 && fc.kvIdx < n:
+		it.lpKey, it.lpStrict = fc.fce.kvs[fc.kvIdx].Key, false
+	case fc.kvIdx < 0:
+		it.lpKey, it.lpStrict = fc.fce.kvs[0].Key, true
+	default:
+		it.lpKey, it.lpStrict = fc.fce.kvs[n-1].Key, false
+	}
+}
+
+// refindLower positions the lower-layer cursor again at the place
+// noteLowerPlace recorded, in the lower layer as it is now. Caller holds a
+// read stripe.
+func (it *Iter) refindLower() {
+	fc := &it.fc
+	if !fc.positioned || !it.lpOK {
+		return
+	}
+	fc.reset()
+	var err error
+	if it.lpRev {
+		err = it.db.flexCursorSeekLE(fc, it.lpKey, it.lpStrict)
+	} else {
+		err = it.db.flexCursorSeekGE(fc, it.lpKey, it.lpStrict)
+	}
+	if err != nil {
+		fc.positioned = false
+		iterIOPanic(err)
+	}
+}
+
+// nextLeased is Next's common case for a leased iterator, forward over
+// spans and memtable cursors, which takes a read stripe only to refill
+// the spans. It reports false for every other case, which Next does
+// holding a stripe.
+func (it *Iter) nextLeased() bool {
+	if it.dir != 1 || it.snapshotHLC == 0 {
+		return false
+	}
+	if it.memMerge {
+		it.mergedNext() // spanPeek refills under a stripe
+		return true
+	}
+	if it.pfSpanIdx >= it.pfSpanCount {
+		return false
+	}
+	if it.servePrefetch() {
+		return true
+	}
+	it.prefetchFillFlexSpaceOnly()
+	if it.pfSpanCount == 0 || !it.servePrefetch() {
+		it.valid = false
+	}
+	return true
+}
+
 // readOnly: the iterator reads at a snapshot of a View, with the writers
 // running (MVCC.md, step 3b). What it can see does not change.
 func (it *Iter) readOnly() bool { return it.S != hlcLatest }
@@ -283,6 +406,8 @@ func (it *Iter) releaseIterState() {
 // Per-KV work (tombstone check, pointer deref) is deferred to servePrefetch.
 // Caller must hold topMutRW.RLock().
 func (it *Iter) prefetchFillFlexSpaceOnly() {
+	took := it.lowerEnter()
+	defer it.lowerExit(took)
 	it.pfSpanCount = 0
 	it.pfSpanIdx = 0
 	it.prefetchFillFrom(0)
@@ -293,6 +418,8 @@ func (it *Iter) prefetchFillFlexSpaceOnly() {
 // front, and returns the index of the first new span. Caller must hold
 // topMutRW.RLock().
 func (it *Iter) prefetchExtend() int {
+	took := it.lowerEnter()
+	defer it.lowerExit(took)
 	n := copy(it.pfSpans[:], it.pfSpans[it.pfSpanIdx:it.pfSpanCount])
 	for i := n; i < it.pfSpanCount; i++ {
 		it.pfSpans[i].kvs = nil
@@ -824,6 +951,8 @@ func (it *Iter) initFlexCursorSeekLE(target string) {
 // For reverse spans, pos starts high and decrements toward end (lower bound).
 // Caller must hold topMutRW.RLock().
 func (it *Iter) prefetchFillFlexSpaceReverse() {
+	took := it.lowerEnter()
+	defer it.lowerExit(took)
 	it.pfSpanCount = 0
 	it.pfSpanIdx = 0
 	nSpans := 0
@@ -1220,6 +1349,8 @@ func (it *Iter) Seek(target string) {
 	if it.closed {
 		return
 	}
+	took := it.lowerEnter()
+	defer it.lowerExit(took)
 	it.releaseIterState()
 	it.initFlexCursorSeekGE(target)
 
@@ -1313,6 +1444,8 @@ func (it *Iter) seekLE(target string, strict bool) {
 	if it.closed {
 		return
 	}
+	took := it.lowerEnter()
+	defer it.lowerExit(took)
 	it.releaseIterState()
 	it.initFlexCursorSeekLE(target)
 
@@ -1344,6 +1477,8 @@ func (it *Iter) SeekLast() {
 	if it.closed {
 		return
 	}
+	took := it.lowerEnter()
+	defer it.lowerExit(took)
 	it.releaseIterState()
 	it.initFlexCursorSeekLE("")
 
@@ -1367,6 +1502,11 @@ func (it *Iter) Next() {
 	if !it.valid || it.closed {
 		return
 	}
+	if it.lease && !it.lowerHeld && it.nextLeased() {
+		return
+	}
+	took := it.lowerEnter()
+	defer it.lowerExit(took)
 
 	currentHLC := it.clock()
 
@@ -1534,6 +1674,8 @@ func (it *Iter) Prev() {
 	if !it.valid || it.closed {
 		return
 	}
+	took := it.lowerEnter()
+	defer it.lowerExit(took)
 
 	currentHLC := it.clock()
 
@@ -1683,6 +1825,8 @@ func (it *Iter) Close() {
 	if it.closed {
 		return
 	}
+	took := it.lowerEnter()
+	defer it.lowerExit(took)
 	it.releaseIterState()
 	if it.sc != nil {
 		it.sc.reset() // no reader may still be filling in its batch
@@ -1927,6 +2071,8 @@ func (it *Iter) vlogValueAppend(dst []byte, vp VPtr) ([]byte, error) {
 // VLOG (the readahead's large reads do better there). It reports whether
 // it read a batch that starts with the current row's value.
 func (it *Iter) scatterAhead(gen int64) bool {
+	took := it.lowerEnter()
+	defer it.lowerExit(took)
 	var gmc *memCursors
 	if it.memMerge {
 		it.gmc.copyFrom(&it.mc)
@@ -1963,6 +2109,8 @@ func (it *Iter) scatterAhead(gen int64) bool {
 // rows among the new spans' rows: the gather goes on from where sc's
 // stopped (gmc).
 func (it *Iter) scatterExtend(gen int64) {
+	took := it.lowerEnter()
+	defer it.lowerExit(took)
 	it.sc.toEnd = false // once per batch
 	db := it.db
 	if it.snapshotHLC == 0 || it.snapshotHLC != it.clock() || (!it.memMerge && !it.memEmpty()) ||

@@ -230,13 +230,13 @@ func (m *memtable) releaseBatchResults(res []memPutResult) {
 func (m *memtable) shardsGet(key string, x bool) (KV, bool) {
 	h := xxhash.Sum64String(key)
 	// Nobody writes an immutable memtable, so its readers need no lock.
-	return m.shards[memShardOf(h)].ks.getH(key, h, x || m.immutable)
+	return m.shards[memShardOf(h)].ks.getH(key, h, x || m.immutable.Load())
 }
 
 // ordKV returns the version of e's key at snapshot S, if it has one. The
 // sub-table's mutex is taken unless x, or the memtable is immutable.
 func (m *memtable) ordKV(e memOrdEnt, S HLC, x bool) (KV, bool) {
-	return m.shards[e.sh].ks.slotAt(int(e.slot), S, x || m.immutable)
+	return m.shards[e.sh].ks.slotAt(int(e.slot), S, x || m.immutable.Load())
 }
 
 func ordLess(a, b memOrdEnt) bool {
@@ -277,7 +277,7 @@ func (m *memtable) ensureOrdered(x bool) []memOrdEnt {
 	const n = memShardCount
 	const none = HLC(math.MaxInt64)
 	var lo, hi, ends [n]int // sub-table i's new entries are ents[lo[i]:hi[i]]
-	locked := !x && !m.immutable
+	locked := !x && !m.immutable.Load()
 	total := 0
 	for i, sh := range m.shards {
 		ks := &sh.ks

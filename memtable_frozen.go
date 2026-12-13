@@ -281,7 +281,7 @@ func (db *FlexDB) rotatePrepare() (*memtable, error) {
 // one. Caller holds every lock.
 func (db *FlexDB) rotateSwap(nm *memtable) {
 	old := db.mt
-	old.immutable = true
+	old.immutable.Store(true)
 	db.frozen = old
 	db.frozenGraced = false
 	db.mt = nm
@@ -360,7 +360,7 @@ func (db *FlexDB) takeSpare() *memtable {
 	if fz == nil || (db.spareDropE != 0 && !db.mvcc.graceEndedSince(db.spareDropE)) {
 		return nil
 	}
-	fz.immutable = false
+	fz.immutable.Store(false)
 	fz.clearData(true)
 	fz.memWalBuf = fz.memWalBuf[:0]
 	fz.memWalWriteOffset = memWalHeaderSize

@@ -4699,10 +4699,15 @@ func (db *FlexDB) Get(key string) (value []byte, found bool, vtyp uint64, hlc HL
 	return db.getPassthrough(key, x)
 }
 
-// getAtSnapshot is Get for a reader that holds a snapshot S, in the view
-// group (so the memtables and the lower layer do not change under it).
+// getAtSnapshot is Get for a reader that holds a snapshot S and the
+// memtables v it loaded after taking S (a View): v at S, then the lower
+// layer as it is now (lookup_newest).
 func (db *FlexDB) getAtSnapshot(v memView, key string, S HLC) (val []byte, found bool, vtyp uint64, hlc HLC, err error) {
 	const x = false
+	// A read stripe, as for any point read: a rotation, install or drop
+	// does not run under it (MVCC.md, step 3c).
+	stripe := db.topMutRW.lockRead()
+	defer db.topMutRW.unlockRead(stripe)
 	if kv, ok := v.getAt(key, S, x); ok {
 		if kv.isTombstone() {
 			return nil, false, 0, 0, nil
@@ -6471,8 +6476,13 @@ flush:
 		L.flusherStopWriters()
 		if !db.canRotateXLocked() {
 			// Nothing to rotate, or a state in which the memtable must
-			// be flushed with everyone held out.
-			L.sweepR()
+			// be flushed with everyone held out. Views too: the
+			// exclusive lock is taken from the start, viewGate first
+			// (it ranks below flushMu); doFlushExclusive looks at the
+			// state again under it.
+			L.flusherResumeWriters()
+			L.unlockFlush()
+			L.Lock()
 			return db.doFlushExclusive()
 		}
 		nm, err := db.rotatePrepare()
@@ -6544,9 +6554,10 @@ flush:
 		L.unlockFlush()
 		return nil
 	}
-	// An auto-vacuum needs everyone held out; it takes over our locks.
-	L.flusherStopWriters()
-	L.sweepR()
+	// An auto-vacuum needs everyone held out, Views too; it takes over
+	// our locks. The exclusive lock is taken from the start, as above.
+	L.unlockFlush()
+	L.Lock()
 	if !db.maybeStartAutoVacuumXLocked() {
 		L.Unlock()
 	}
@@ -6666,7 +6677,7 @@ func (db *FlexDB) flushMemtableChunk(m *memtable, x bool, budget time.Duration) 
 	if budget > 0 {
 		deadline = time.Now().Add(budget)
 	}
-	resume := m.immutable && m.flushAny
+	resume := m.immutable.Load() && m.flushAny
 	start := ""
 	if resume {
 		start = m.flushThrough

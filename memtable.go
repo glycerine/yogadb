@@ -95,7 +95,7 @@ type memtable struct {
 	pendingDelta    keyCountDelta
 
 	// immutable is set while this is the frozen memtable.
-	immutable bool
+	immutable atomic.Bool
 
 	// Progress of a chunked flush of this memtable while it is frozen:
 	// entries with keys <= flushThrough are in FlexSpace.
@@ -310,7 +310,7 @@ func (m *memtable) getAt(key string, S HLC, x bool) (KV, bool) {
 	}
 	h := xxhash.Sum64String(key)
 	// Nobody writes an immutable memtable, so its readers need no lock.
-	return m.shards[memShardOf(h)].ks.getAtH(key, h, S, x || m.immutable)
+	return m.shards[memShardOf(h)].ks.getAtH(key, h, S, x || m.immutable.Load())
 }
 
 func (m *memtable) ascend(start string, x bool, fn func(KV) bool) {

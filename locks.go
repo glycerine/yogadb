@@ -18,6 +18,9 @@ import (
 //	            a slow path holds it until they have the lock they are
 //	            waiting for, which keeps new Views out.
 //	viewMu      guards viewCount.
+//	viewGate    held by an open view group (its first View takes it, its
+//	            last lets it go), and by maintenance: it keeps them apart
+//	            (MVCC.md, step 3c). The flusher never takes it.
 //	flushMu     the right to change the frozen memtable and FlexSpace.
 //	writeMu     the right to stop all writers.
 //	wsweepGate  held for the length of a write-stripe sweep.
@@ -35,6 +38,7 @@ type dbLocks struct {
 	viewTurn  sync.Mutex
 	viewMu    sync.Mutex
 	viewCount int // open Views; guarded by viewMu
+	viewGate  sync.Mutex
 
 	flushMu sync.Mutex
 	writeMu sync.Mutex
@@ -338,18 +342,21 @@ func (l *dbLocks) waitNoFlushWaiting() {
 	}
 }
 
-// lockView enters the view group. The first View in takes flushMu on
-// behalf of the group, and the last one out releases it: no rotation,
-// install or drop runs while the group is open, and point reads and
-// writers go on (MVCC.md, step 3b). With viewStopsWriters the group also
-// takes writeMu and a write-stripe sweep.
+// lockView enters the view group. The first View in takes viewGate on
+// behalf of the group, and the last one out lets it go: no maintenance
+// runs while the group is open. Writers, point reads, rotations, installs
+// and drops go on: a View reads at its snapshot (MVCC.md, step 3c). With
+// viewStopsWriters (a memtable that keeps one version of a key) the group
+// also takes flushMu, writeMu and a write-stripe sweep, as before MVCC.
 func (l *dbLocks) lockView() {
 	for {
-		l.waitNoFlushWaiting()
+		if l.viewStopsWriters {
+			l.waitNoFlushWaiting()
+		}
 		l.viewTurn.Lock()
 		l.viewTurn.Unlock()
 		l.viewMu.Lock()
-		if l.flushWaiting.Load() {
+		if l.viewStopsWriters && l.flushWaiting.Load() {
 			l.viewMu.Unlock()
 			continue
 		}
@@ -358,16 +365,18 @@ func (l *dbLocks) lockView() {
 			l.viewMu.Unlock()
 			return
 		}
-		l.awaitFlush()
-		l.flushMu.Lock()
-		l.flushAwaited.Add(-1)
-		if l.flushWaiting.Load() {
-			l.flushMu.Unlock()
-			l.viewMu.Unlock()
-			continue
-		}
-		l.flushAdmits.Add(1)
+		l.viewGate.Lock()
 		if l.viewStopsWriters {
+			l.awaitFlush()
+			l.flushMu.Lock()
+			l.flushAwaited.Add(-1)
+			if l.flushWaiting.Load() {
+				l.flushMu.Unlock()
+				l.viewGate.Unlock()
+				l.viewMu.Unlock()
+				continue
+			}
+			l.flushAdmits.Add(1)
 			l.writeMu.Lock()
 			l.sweepW()
 		}
@@ -386,8 +395,9 @@ func (l *dbLocks) unlockView() {
 		if l.viewStopsWriters {
 			l.unsweepW()
 			l.writeMu.Unlock()
+			l.flushMu.Unlock()
 		}
-		l.flushMu.Unlock()
+		l.viewGate.Unlock()
 	}
 	l.viewMu.Unlock()
 }
@@ -425,9 +435,16 @@ func (l *dbLocks) resumeWriters() {
 
 // Lock gives the caller the whole database to itself.
 func (l *dbLocks) Lock() {
+	gate := false
 	for {
 		l.waitNoFlushWaiting()
 		l.viewTurn.Lock()
+		if !gate {
+			// Wait for the open view group to close, keeping new
+			// Views out at the turnstile.
+			l.viewGate.Lock()
+			gate = true
+		}
 		l.awaitFlush()
 		l.flushMu.Lock()
 		l.flushAwaited.Add(-1)
@@ -452,6 +469,7 @@ func (l *dbLocks) Unlock() {
 	l.unsweepW()
 	l.writeMu.Unlock()
 	l.flushMu.Unlock()
+	l.viewGate.Unlock()
 }
 
 // ---- the flusher ----

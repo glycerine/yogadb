@@ -75,6 +75,7 @@ type txBase struct {
 
 func (tx *txBase) newIter(x bool) *Iter {
 	it := &Iter{db: tx.db, x: x, S: tx.S, mem: tx.mem}
+	it.lease = tx.mem != nil && !tx.db.topMutRW.viewStopsWriters
 	tx.iters = append(tx.iters, it)
 	return it
 }
@@ -787,14 +788,17 @@ func (roTx *ReadOnlyTx) Len() int64 {
 }
 
 // liveCounts counts as it is now, not at the View's snapshot: the
-// counters are kept by the writers, which it stops for the count (MVCC.md,
-// section 11). The View holds flushMu, so it stops them as the flusher
-// does.
+// counters are kept by the writers and the flusher, which it stops for the
+// count (MVCC.md, section 11): the writers as the flusher does (not
+// through the turnstile, which maintenance may hold while it waits for
+// this View), and the flusher's installs with a read stripe.
 func (roTx *ReadOnlyTx) liveCounts() (live, big, small int64) {
 	l := &roTx.db.topMutRW
 	if !l.viewStopsWriters {
 		l.flusherStopWriters()
 		defer l.flusherResumeWriters()
+		i := l.lockRead()
+		defer l.unlockRead(i)
 	}
 	return roTx.db.liveCounts()
 }
