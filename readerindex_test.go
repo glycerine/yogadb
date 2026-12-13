@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math/rand"
 	"testing"
+	"time"
 )
 
 // checkReaderIndex: the published reader index is of db.tree and holds
@@ -75,4 +76,134 @@ func TestReaderIndexFollowsTree(t *testing.T) {
 	panicOn(err)
 	panicOn(db.Sync())
 	checkReaderIndex(t, db, probes)
+}
+
+// TestLowerHitAcrossSplit: a lock-free reader that found its anchor in
+// the reader index before a flush split the anchor's interval reads the
+// split's left view either while the flush is still going (stage 0: the
+// view must still hold the rows that moved right, holdView) or after the
+// new index and views are published (stage 1: it must notice the new
+// index and read again). Either way it finds its key.
+func TestLowerHitAcrossSplit(t *testing.T) {
+	for stage := 0; stage < 2; stage++ {
+		t.Run(fmt.Sprintf("stage%d", stage), func(t *testing.T) {
+			db, err := OpenFlexDB(t.TempDir(), &Config{OmitMemWalFsync: true})
+			panicOn(err)
+			defer db.Close()
+			db.AllowReads()
+			pad := string(make([]byte, 200))
+			for i := 0; i < 200; i++ {
+				_, err := db.Put(fmt.Sprintf("k%04d0", i), []byte(fmt.Sprintf("v%d%s", i, pad)), 0)
+				panicOn(err)
+			}
+			panicOn(db.Sync())
+			const key = "k01990"
+			if _, ok, handled := db.lowerHit(key); !ok || !handled {
+				t.Fatalf("lowerHit(%s) before the split: ok %v handled %v", key, ok, handled)
+			}
+			before := db.ridxPub.Load().ix.Len()
+
+			found, ready, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			var got KV
+			var ok, handled bool
+			first := true
+			db.testHookLowerHit = func() {
+				if first {
+					first = false
+					close(found)
+					<-ready
+				}
+			}
+			db.testHookPublishLower = func(s int) {
+				if s == stage {
+					db.testHookPublishLower = nil
+					close(ready)
+					<-done
+				}
+			}
+			go func() {
+				got, ok, handled = db.lowerHit(key)
+				close(done)
+			}()
+			<-found
+			// Split the interval: new keys among its rows.
+			for i := 0; i < 200; i++ {
+				_, err := db.Put(fmt.Sprintf("k%04d5", i), []byte("w"+pad), 0)
+				panicOn(err)
+			}
+			panicOn(db.Sync())
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatalf("no reader index published with a split")
+			}
+			if after := db.ridxPub.Load().ix.Len(); after <= before {
+				t.Fatalf("no split: %d anchors before, %d after", before, after)
+			}
+			if !handled || !ok || got.Key != key {
+				t.Fatalf("lowerHit(%s) across the split: %q ok %v handled %v", key, got.Key, ok, handled)
+			}
+		})
+	}
+}
+
+// TestLowerHitRacesFlushes: readers calling lowerHit with no lock while a
+// writer's flushes split and append intervals. The keys they read were
+// written once, before, so lowerHit either declines (not cached) or finds
+// the key's one version.
+func TestLowerHitRacesFlushes(t *testing.T) {
+	db, err := OpenFlexDB(t.TempDir(), &Config{OmitMemWalFsync: true})
+	panicOn(err)
+	defer db.Close()
+	db.AllowReads()
+	const n = 3000
+	for i := 0; i < n; i++ {
+		_, err := db.Put(fmt.Sprintf("k%05d0", i), []byte(fmt.Sprintf("v%d", i)), 0)
+		panicOn(err)
+	}
+	panicOn(db.Sync())
+	stop := make(chan struct{})
+	errs := make(chan error, 4)
+	hits := make([]int, 4)
+	for r := 0; r < 4; r++ {
+		go func(r int) {
+			rng := rand.New(rand.NewSource(int64(r)))
+			for {
+				select {
+				case <-stop:
+					errs <- nil
+					return
+				default:
+				}
+				i := rng.Intn(n)
+				key := fmt.Sprintf("k%05d0", i)
+				kv, ok, handled := db.lowerHit(key)
+				if !handled {
+					continue
+				}
+				hits[r]++
+				if !ok || kv.Key != key || string(kv.Value) != fmt.Sprintf("v%d", i) {
+					errs <- fmt.Errorf("lowerHit(%s) = %q %q ok %v", key, kv.Key, kv.Value, ok)
+					return
+				}
+			}
+		}(r)
+	}
+	rng := rand.New(rand.NewSource(9))
+	for round := 0; round < 30; round++ {
+		for i := 0; i < 1000; i++ {
+			_, err := db.Put(fmt.Sprintf("k%05d%d", rng.Intn(n+500), 1+rng.Intn(9)), []byte("w"), 0)
+			panicOn(err)
+		}
+		panicOn(db.Sync())
+	}
+	close(stop)
+	for r := 0; r < 4; r++ {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if hits[0] == 0 {
+		t.Fatalf("no hits")
+	}
 }

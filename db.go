@@ -1536,6 +1536,15 @@ type PiggybackGCStats struct {
 type FlexDB struct {
 	// ridxPub is the reader index as last published (readerindex.go).
 	ridxPub atomic.Pointer[readerIndex]
+	// heldViews: entries whose views wait for the next reader index
+	// (holdView). The lower layer's writer's.
+	heldViews []*intervalCacheEntry
+
+	// testHookPublishLower runs in publishLower before (0) the reader
+	// index is stored and after (1) the held views are published;
+	// testHookLowerHit in lowerHit after the anchor is found.
+	testHookPublishLower func(stage int)
+	testHookLowerHit     func()
 
 	// hlc must be first field for 64-bit alignment on 32-bit architectures.
 	hlc HLC // hybrid logical clock for timestamping every KV
@@ -5744,6 +5753,23 @@ func (db *FlexDB) writeLockHeldMergeWithHook(beforeWrite func() error, key strin
 // Caller must hold db.topMutRW. but is RLock sufficient? should be since we change nothing.
 
 func (db *FlexDB) getPassthrough(key string, x bool) (val []byte, found bool, vtyp uint64, hlc HLC, err0 error) {
+	// The key's interval in the cache: read its view, with no lock.
+	// The caller excludes the lower layer's writer, who may be this
+	// caller and have changed it since its last publish.
+	if !db.lowerPublished() {
+	} else if kv, ok, handled := db.lowerHit(key); handled {
+		if !ok || kv.isTombstone() {
+			return nil, false, 0, 0, nil
+		}
+		val, vtyp, _, err0 = db.resolveVPtr(kv, x)
+		if err0 != nil {
+			return nil, false, 0, 0, err0
+		}
+		if len(val) == 0 {
+			return nil, true, vtyp, kv.Hlc, nil
+		}
+		return ownValue(kv, val), true, vtyp, kv.Hlc, nil
+	}
 	var nh memSparseIndexTreeHandler
 	db.tree.findAnchorPos(key, &nh)
 	anchor := nh.node.anchors[nh.idx]
@@ -5769,12 +5795,11 @@ func (db *FlexDB) getPassthrough(key string, x bool) (val []byte, found bool, vt
 	}
 	defer partition.releaseEntry(fce)
 
-	rows := fce.view()
-	idx, ok := intervalViewFindKeyGE(rows, key)
+	idx, ok := intervalCacheEntryFindKeyGE(fce, key)
 	if !ok {
 		return nil, false, 0, 0, nil
 	}
-	kv := rows[idx]
+	kv := fce.kvs[idx]
 	if kv.isTombstone() {
 		return nil, false, 0, 0, nil
 	}
@@ -5824,12 +5849,11 @@ func (db *FlexDB) getPassthroughKVWithHint(key string, nh *memSparseIndexTreeHan
 	}
 	defer partition.releaseEntry(fce)
 
-	rows := fce.view()
-	idx, ok := intervalViewFindKeyGE(rows, key)
+	idx, ok := intervalCacheEntryFindKeyGE(fce, key)
 	if !ok {
 		return KV{}, false, nil
 	}
-	return rows[idx], true, nil
+	return fce.kvs[idx], true, nil
 }
 
 func (db *FlexDB) putPassthrough(kv KV, nh *memSparseIndexTreeHandler) error {
@@ -6063,7 +6087,10 @@ func (db *FlexDB) treeInsertAnchor(nh *memSparseIndexTreeHandler, partition *int
 	fce.kvs = fce.kvs[:leftCount:leftCount]
 	fce.count = leftCount
 	fce.size = leftSize
-	fce.publish()
+	// The left view keeps the rows that moved right until the reader
+	// index with the new anchor is published (publishLower): a reader of
+	// the index before it finds the left anchor for those keys.
+	db.holdView(fce)
 
 	newPartition.releaseEntry(newFce)
 

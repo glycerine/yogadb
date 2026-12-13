@@ -81,6 +81,9 @@ type intervalCacheEntry struct {
 	rows atomic.Pointer[[]KV]
 	// vfree: headers for publish to fill, each once (publish).
 	vfree [][]KV
+	// held: a split moved rows out of this entry, and its view keeps
+	// them until the next reader index is published (holdView).
+	held bool
 }
 
 // view returns the entry's contents as last published.
@@ -94,6 +97,9 @@ func (fce *intervalCacheEntry) view() []KV {
 // publish makes kvs[:count] the entry's view. Its capacity is cut, so an
 // append in place past count never writes a row of the view.
 func (fce *intervalCacheEntry) publish() {
+	if fce.held {
+		return // publishLower publishes it
+	}
 	// Headers come a block at a time, each filled once and never
 	// written again (a reader may hold any of them), so a publish
 	// costs an eighth of an allocation.
