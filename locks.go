@@ -438,17 +438,24 @@ func (l *dbLocks) Lock() {
 	gate := false
 	for {
 		l.waitNoFlushWaiting()
-		l.viewTurn.Lock()
 		if !gate {
 			// Wait for the open view group to close, keeping new
-			// Views out at the turnstile.
+			// Views out at the turnstile. Once we hold viewGate it
+			// keeps them out itself, and the turnstile, which ranks
+			// below it, is not taken again: a goroutine holding the
+			// turnstile may be waiting for viewGate.
+			l.viewTurn.Lock()
 			l.viewGate.Lock()
 			gate = true
+			l.awaitFlush()
+			l.flushMu.Lock()
+			l.flushAwaited.Add(-1)
+			l.viewTurn.Unlock()
+		} else {
+			l.awaitFlush()
+			l.flushMu.Lock()
+			l.flushAwaited.Add(-1)
 		}
-		l.awaitFlush()
-		l.flushMu.Lock()
-		l.flushAwaited.Add(-1)
-		l.viewTurn.Unlock()
 		if !l.flushWaiting.Load() {
 			l.flushAdmits.Add(1)
 			break

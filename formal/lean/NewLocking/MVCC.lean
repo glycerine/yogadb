@@ -209,6 +209,14 @@ and the keys of `lo` installed so far. -/
 def St.Inst (s : St W R K Sh) (k : K) (h : Nat) : Prop :=
   (∃ g, g < s.lo ∧ s.mem g k h) ∨ (s.fl.done k ∧ s.mem s.lo k h)
 
+/-- The state after writer `w0` aborts: idle, and every version at its HLC
+taken back. -/
+def St.abort (s : St W R K Sh) (w0 : W) : St W R K Sh :=
+  { s with w := set s.w w0 { s.w w0 with ph := .idle },
+                 mem := fun g k h => s.mem g k h ∧ h ≠ (s.w w0).h,
+                 gone := fun g k h => s.gone g k h ∧ h ≠ (s.w w0).h,
+                 hist := fun k h => s.hist k h ∧ h ≠ (s.w w0).h }
+
 /-! ## Steps -/
 
 inductive Step : St W R K Sh → St W R K Sh → Prop
@@ -276,6 +284,14 @@ inductive Step : St W R K Sh → St W R K Sh → Prop
       (s.w w).ph = .wait → (s.w w).h ≤ s.visible →
       Step s { s with w := set s.w w { s.w w with ph := .idle },
                       retMax := max s.retMax (s.w w).h }
+  /-- Abort (a WriteTx's Rollback, MVCC.md section 4.3): a writer still
+  applying, while no other writer is (the transaction holds every write
+  stripe), takes back every version at its HLC and lets its stripe go. In
+  the code it swaps the active memtable, which holds only its versions,
+  for an empty one. -/
+  | wAbort (s : St W R K Sh) (w : W) :
+      (s.w w).ph = .applying → (∀ x, x ≠ w → (s.w x).ph ≠ .applying) →
+      Step s (s.abort w)
   /- Readers: Get, View, iterators. -/
   | rLoad (s : St W R K Sh) (r : R) :
       (s.r r).ph = .idle →
@@ -923,6 +939,90 @@ theorem inv_wRet {s : St W R K Sh} (hi : Inv s) (w0 : W)
     · subst e; simp [Wr.holds] at hw
     · simp only [set_ne _ _ e] at hw; exact hi.rot_quiet h w hw
 
+/-- An abort takes back versions no reader, floor or install can have
+seen: they are above the watermark (`pend_h`), and in the active memtable
+(`pend_newer`), whose install has not begun. -/
+theorem inv_wAbort {s : St W R K Sh} (hi : Inv s) (w0 : W)
+    (h1 : (s.w w0).ph = .applying) (h2 : ∀ x, x ≠ w0 → (s.w x).ph ≠ .applying) :
+    Inv (s.abort w0) := by
+  unfold St.abort
+  have hv := (hi.pend_h w0 h1).1
+  -- No writer applies afterwards.
+  have na : ∀ w, (set s.w w0 { s.w w0 with ph := .idle } w).ph ≠ .applying := by
+    intro w hw; by_cases e : w = w0
+    · subst e; simp at hw
+    · simp only [set_ne _ _ e] at hw; exact h2 w e hw
+  -- Versions below the active memtable are older than the abort's.
+  have old : ∀ g k h, g < s.act → s.mem g k h → h ≠ (s.w w0).h := by
+    intro g k h hg hm e; have := hi.pend_newer w0 h1 g k h hg hm; omega
+  have notact : ∀ g, g ≤ s.lo → g < s.act ∨ ¬ s.fl.installing := by
+    intro g hg; by_cases hb : s.fl.installing
+    · exact Or.inl (by have := hi.lo_act.2 (FPh.installing_busy hb); omega)
+    · exact Or.inr hb
+  -- What the lower layer has taken in is the same.
+  have inst : ∀ k h, s.Inst k h ↔ (s.abort w0).Inst k h := by
+    intro k h; unfold St.abort St.Inst; constructor
+    · rintro (⟨g, hg, hm⟩ | ⟨hd, hm⟩)
+      · exact Or.inl ⟨g, hg, hm, old g k h (by have := hi.lo_act.1; omega) hm⟩
+      · have hb := FPh.done_installing hd
+        have : s.lo < s.act := hi.lo_act.2 (FPh.installing_busy hb)
+        exact Or.inr ⟨hd, hm, old _ k h this hm⟩
+    · rintro (⟨g, hg, hm, _⟩ | ⟨hd, hm, _⟩)
+      · exact Or.inl ⟨g, hg, hm⟩
+      · exact Or.inr ⟨hd, hm⟩
+  refine { vis_clock := hi.vis_clock
+           ret_vis := hi.ret_vis
+           pend_h := fun w hw => absurd hw (na w)
+           pend_hist := fun w _ hw _ => absurd hw (na w)
+           scan_inv := fun w hw => ?_
+           mem_hist := fun g k h hm => ?_
+           hist_done := fun k h hh => ?_
+           hist_clock := fun k h hh => hi.hist_clock k h hh.1
+           pend_newer := fun w hw => absurd hw (na w)
+           rot_quiet := fun h w _ => ?_
+           swap_clock := hi.swap_clock
+           gen_order := fun g k h g' k' h' hm hm' hg => hi.gen_order g k h g' k' h' hm.1 hm'.1 hg
+           frozen_vis := fun g k h hg hm => hi.frozen_vis g k h hg hm.1
+           lo_act := hi.lo_act
+           lower_some := fun k h hl => ?_
+           lower_none := fun k hl h' hn => hi.lower_none k hl h' ((inst k h').2 hn)
+           epoch_le := hi.epoch_le
+           passed_e := hi.passed_e
+           grace_cur := fun r hr he hg k h hm => hi.grace_cur r hr he hg k h hm.1
+           grace_all := fun r hr g k h hs hm => hi.grace_all r hr g k h hs hm.1
+           snap_le := hi.snap_le
+           ready_v := fun r hr => ?_
+           lk_ok := fun r k res hr hl => ?_
+           gone_ok := fun g k h hg => ?_
+           floor_ok := hi.floor_ok
+           cand_vis := hi.cand_vis
+           cand_cur := hi.cand_cur }
+  · have e : w ≠ w0 := by intro e; subst e; simp at hw
+    simp only [set_ne _ _ e] at hw
+    obtain ⟨a, _, _⟩ := hi.scan_inv w hw
+    exact ⟨by simp only [set_ne _ _ e]; exact a,
+      fun x hx _ => absurd hx (na x), fun x _ _ hx => absurd hx (na x)⟩
+  · obtain ⟨a, b, c⟩ := hi.mem_hist g k h hm.1; exact ⟨⟨a, hm.2⟩, b, c⟩
+  · rcases hi.hist_done k h hh.1 with ⟨g, hm⟩ | ⟨w, hw, hwh, _⟩
+    · exact Or.inl ⟨g, hm, hh.2⟩
+    · by_cases e : w = w0
+      · subst e; exact absurd hwh.symm hh.2
+      · exact absurd hw (h2 w e)
+  · have := hi.rot_quiet h w0; exact absurd (Or.inr h1) this
+  · obtain ⟨a, b⟩ := hi.lower_some k h hl
+    exact ⟨(inst k h).1 a, fun h' hn => b h' ((inst k h').2 hn)⟩
+  · obtain ⟨a, b, c⟩ := hi.ready_v r hr; exact ⟨a, b, fun g k h hg hm => c g k h hg hm.1⟩
+  · have hS := (hi.snap_le r (by rw [hr]; trivial)).1
+    have hn := hi.lk_ok r k res hr hl
+    cases res with
+    | none => exact fun h' hh hle => hn h' hh.1 hle
+    | some h =>
+      obtain ⟨a, b, c⟩ := hn
+      exact ⟨⟨a, by omega⟩, b, fun h' hh hle => c h' hh.1 hle⟩
+  · obtain ⟨h', hm, hng, hlt, hf⟩ := hi.gone_ok g k h hg.1
+    have : h' ≠ (s.w w0).h := by have := hf.1; omega
+    exact ⟨h', ⟨hm, this⟩, fun hc => hng hc.1, hlt, hf⟩
+
 /-! ### Readers -/
 
 /-- The fields of `Inv` about readers, for a step that changes only reader
@@ -1465,6 +1565,7 @@ theorem inv_step {s s' : St W R K Sh} (hi : Inv s) (hs : Step s s') : Inv s' := 
   | wEarly w h1 h2 => exact inv_wEarly hi w h1 h2
   | wPub w h1 h2 h3 => exact inv_wPub hi w h1 h2 h3
   | wRet w h1 h2 => exact inv_wRet hi w h1 h2
+  | wAbort w h1 h2 => exact inv_wAbort hi w h1 h2
   | rLoad r h1 => exact inv_rLoad hi r h1
   | rInc r sh h1 => exact inv_rInc hi r sh h1
   | rOk r h1 h2 => exact inv_rOk hi r h1 h2
@@ -1559,6 +1660,10 @@ theorem vis_stable {s s' : St W R K Sh} (hi : Inv s) (hs : Step s s') {r : R}
     obtain ⟨hm | ⟨_, _, rfl⟩, hg, hle⟩ := hv
     · exact ⟨hm, hg, hle⟩
     · have := (hi.pend_h w0 h1).1; have := (hi.snap_le r hr).1; omega
+  | wAbort w0 h1 _ =>
+    obtain ⟨hm, hg, hle⟩ := hv
+    have := (hi.pend_h w0 h1).1; have := (hi.snap_le r hr).1
+    exact ⟨hm.1, fun x => hg ⟨x, by omega⟩, hle⟩
   | vDrop g0 k0 h0 h0' _ _ _ _ _ =>
     obtain ⟨hm, hg, hle⟩ := hv
     exact ⟨hm, fun x => hg (Or.inl x), hle⟩
@@ -1574,6 +1679,10 @@ theorem newest_kept {s s' : St W R K Sh} (hi : Inv s) (hs : Step s s') {r : R}
   cases hs with
   | wApply w0 k0 _ _ =>
     obtain ⟨hm, hg, hle⟩ := hv; exact ⟨Or.inl hm, hg, hle⟩
+  | wAbort w0 h1 _ =>
+    obtain ⟨hm, hg, hle⟩ := hv
+    have := (hi.pend_h w0 h1).1; have := (hi.snap_le r hr).1
+    exact ⟨⟨hm, by omega⟩, fun x => hg x.1, hle⟩
   | vDrop g0 k0 h0 h0' _ h2 h3 h4 h5 =>
     obtain ⟨hm, hg, hle⟩ := hv
     refine ⟨hm, ?_, hle⟩
@@ -1662,7 +1771,7 @@ theorem fast_newest {s : St W R K Sh} (hi : Inv s) {k : K} {c : Nat} {res : Opti
 /-- The watermark never goes down. So a watermark a reader read earlier is
 at or below the watermark now, and the fast path may compare with it. -/
 theorem visible_mono {s s' : St W R K Sh} (hs : Step s s') : s.visible ≤ s'.visible := by
-  cases hs <;> simp only [] <;> omega
+  cases hs <;> simp only [St.abort] <;> omega
 
 /-! ## Readers never wait -/
 
@@ -1891,6 +2000,7 @@ theorem inv2_step {s s' : St W R K Sh} (hi : Inv s) (h2 : Inv2 s) (hs : Step s s
   | wEarly => exact inv2_congr (s := s) rfl rfl rfl rfl rfl h2
   | wPub => exact inv2_congr (s := s) rfl rfl rfl rfl rfl h2
   | wRet => exact inv2_congr (s := s) rfl rfl rfl rfl rfl h2
+  | wAbort => exact inv2_congr (s := s) rfl rfl rfl rfl rfl h2
   | rtStart => exact inv2_congr (s := s) rfl rfl rfl rfl rfl h2
   | rtWait => exact inv2_congr (s := s) rfl rfl rfl rfl rfl h2
   | rtVis => exact inv2_congr (s := s) rfl rfl rfl rfl rfl h2

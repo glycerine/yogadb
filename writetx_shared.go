@@ -1,0 +1,197 @@
+package yogadb
+
+import (
+	"fmt"
+	"sync/atomic"
+	"time"
+)
+
+// A WriteTx that runs with readers going on (MVCC.md, section 4.3). It
+// holds flushMu and stops the writers from begin to end, writes into an
+// active memtable that held nothing when it began, and keeps a reservation
+// on stripe 0's slot, so none of its versions is visible until the writers
+// resume after Commit. Rollback swaps that memtable for an empty one
+// (wAbort, inv_wAbort in formal/lean/NewLocking/MVCC.lean).
+
+// sharedTxOK reports whether a WriteTx may run with readers going on: not
+// in a state that needs the database to itself.
+func (db *FlexDB) sharedTxOK() bool {
+	return !db.exclusiveTx && !db.topMutRW.viewStopsWriters && db.cfg.AutoVacuumPct <= 0 &&
+		db.allowReads.Load() && !db.closed && db.snap == nil && db.restoreID == "" &&
+		db.snapshotFault == nil && db.cfg.MemtableKind == MemtableKeyStable
+}
+
+// beginSharedTx starts a shared WriteTx, or returns nil if the state needs
+// the exclusive path; then it holds nothing.
+func (db *FlexDB) beginSharedTx(managedByUpdate bool) (*WriteTx, error) {
+	L := &db.topMutRW
+	// The memtables change only under flushMu.
+	L.lockFlush()
+	ok := db.sharedTxOK()
+	busy := !db.mt.empty.Load() || db.frozen != nil
+	L.unlockFlush()
+	if !ok {
+		return nil, nil
+	}
+	// Flush most of the memtable with the writers running.
+	if busy {
+		if err := db.doFlush(); err != nil {
+			return nil, fmt.Errorf("flexdb: begin write transaction flush: %w", err)
+		}
+	}
+	L.lockFlush()
+	L.flusherStopWriters()
+	release := func() {
+		L.flusherResumeWriters()
+		L.unlockFlush()
+	}
+	if !db.sharedTxOK() {
+		release()
+		return nil, nil
+	}
+	// What came in meanwhile, with the writers stopped.
+	if db.frozen != nil {
+		if err := db.installFrozenHeld(); err != nil {
+			release()
+			return nil, err
+		}
+	}
+	if !db.mt.empty.Load() {
+		if !db.canRotateXLocked() {
+			release()
+			return nil, nil
+		}
+		nm, err := db.rotatePrepare()
+		if err != nil {
+			release()
+			return nil, fmt.Errorf("flexdb: begin write transaction rotate: %w", err)
+		}
+		L.sweepR()
+		db.rotateSwap(nm)
+		L.unsweepR()
+		if err := db.installFrozenHeld(); err != nil {
+			release()
+			return nil, err
+		}
+	}
+	// Rule V1: reserve below every HLC the transaction will take.
+	db.mvcc.reserve(0, db.hlc.Aload())
+	db.sharedTx = true
+	tx := &WriteTx{
+		txBase:          txBase{db: db, S: hlcLatest},
+		x:               false,
+		shared:          true,
+		managedByUpdate: managedByUpdate,
+		beginLiveKeys:   db.liveKeys,
+		beginBigKeys:    db.liveBigKeys,
+		beginSmallKeys:  db.liveSmallKeys,
+		beginAutoDel:    atomic.LoadInt64(&db.autoVacuumDeletedBytes),
+		beginAutoVLOG:   atomic.LoadInt64(&db.autoVacuumVLOGDeletedBytes),
+	}
+	return tx, nil
+}
+
+// installFrozenHeld installs the frozen memtable and drops it, as the
+// flusher does (grace period, then chunks under read sweeps). The caller
+// holds flushMu and has stopped the writers.
+func (db *FlexDB) installFrozenHeld() error {
+	L := &db.topMutRW
+	fz := db.frozen
+	if !db.frozenGraced {
+		db.mvcc.flushGrace()
+		db.frozenGraced = true
+	}
+	for {
+		t0 := time.Now()
+		sawReaders := L.sweepRSawReaders()
+		done, err := db.flushMemtableChunk(fz, false, flushChunkBudget)
+		pause := L.flusherMayPause(sawReaders)
+		L.unsweepR()
+		if err != nil {
+			return fmt.Errorf("flexdb: write transaction flush: %w", err)
+		}
+		if done {
+			break
+		}
+		if pause {
+			L.flusherPause(min(time.Since(t0), flushPauseMax))
+		}
+	}
+	return db.finishFrozenFlush()
+}
+
+// endSharedTx lets the writers and the flusher go on. Resuming the writers
+// raises the watermark to the clock (beforeWritersResume): what the
+// transaction committed is visible to every reader that starts afterwards.
+func (tx *WriteTx) endSharedTx() {
+	db := tx.db
+	db.sharedTx = false
+	db.mvcc.clear(0)
+	db.topMutRW.flusherResumeWriters()
+	db.topMutRW.unlockFlush()
+}
+
+// commitShared makes the transaction durable: its MEMWAL records, ended by
+// the COMMIT record, synced.
+func (tx *WriteTx) commitShared() error {
+	if err := tx.commitWalTxn(); err != nil {
+		return err
+	}
+	mt := tx.db.mt
+	if err := mt.logFlush(); err != nil {
+		return fmt.Errorf("flexdb: write transaction commit: %w", err)
+	}
+	if !tx.db.cfg.OmitMemWalFsync {
+		if err := mt.memWalFD.Sync(); err != nil {
+			return fmt.Errorf("flexdb: write transaction commit sync: %w", err)
+		}
+	}
+	return nil
+}
+
+// rollbackShared discards the transaction: the active memtable, which
+// holds only its versions, gives way to an empty one, which takes over its
+// MEMWAL file, restarted. The old one is the spare, emptied only when
+// reused after a grace period begun after this (reuse_safe): a View that
+// loaded it reads it intact meanwhile, and finds nothing in it at its
+// snapshot.
+func (tx *WriteTx) rollbackShared() error {
+	db := tx.db
+	old := db.mt
+	nm := db.takeSpare()
+	if nm == nil {
+		nm = newMemtableWithKind(old.memWalFD, db.cfg.MemtableKind)
+		nm.mv = &db.mvcc
+	} else {
+		nm.memWalFD = old.memWalFD
+	}
+	nm.beforeWALWrite = db.flushVLOGBuf
+	nm.memWalBytesWritten = &db.MemWALBytesWritten
+	nm.memWalFsyncs = &db.MemWALFsyncs
+	nm.memWalTS = old.memWalTS
+	ts := uint64(time.Now().UnixNano())
+	if ts <= nm.memWalTS {
+		ts = nm.memWalTS + 1
+	}
+	err := nm.logRestartSyncWithVersion(ts, 0)
+
+	L := &db.topMutRW
+	L.sweepR()
+	db.mt = nm
+	db.flushSeq++
+	L.unsweepR()
+	old.memWalFD = nil
+	old.immutable.Store(true)
+	db.spare, db.spareDropE = old, db.mvcc.epoch.Load()
+
+	db.liveKeys = tx.beginLiveKeys
+	db.liveBigKeys = tx.beginBigKeys
+	db.liveSmallKeys = tx.beginSmallKeys
+	atomic.StoreInt64(&db.autoVacuumDeletedBytes, tx.beginAutoDel)
+	atomic.StoreInt64(&db.autoVacuumVLOGDeletedBytes, tx.beginAutoVLOG)
+	tx.walTxnBegun = false
+	if err != nil {
+		return fmt.Errorf("flexdb: rollback restart memwal: %w", err)
+	}
+	return nil
+}

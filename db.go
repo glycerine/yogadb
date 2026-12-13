@@ -1628,6 +1628,13 @@ type FlexDB struct {
 	spare      *memtable
 	spareDropE uint64
 
+	// sharedTx is set while a WriteTx runs with readers going on (MVCC.md,
+	// section 4.3): the lock-held write paths then take the memtable's
+	// and caches' locks (x false). Only that WriteTx runs them meanwhile.
+	sharedTx bool
+	// exclusiveTx makes every WriteTx take the database to itself (tests).
+	exclusiveTx bool
+
 	// openViews counts the open ReadOnlyTx: while there are any, the
 	// lower layer's cached rows change copy-on-write (intervalCachePartition.cow).
 	openViews atomic.Int64
@@ -4133,7 +4140,7 @@ func (db *FlexDB) inlineFlushXLocked() error {
 // MEMWAL. Caller holds the exclusive lock. sharedPut (memtable_shared.go)
 // is the same write for one of many concurrent writers.
 func (db *FlexDB) writeLockHeldPutWithHook(beforeWrite func() error, key string, value []byte, vtyp uint64, doDelete bool) (HLC, error) {
-	const x = true
+	x := !db.sharedTx
 	if doDelete && len(value) > 0 {
 		return 0, fmt.Errorf("flexdb API use error: cannot supply a value and also delete it's key, this is a contradiction. Do not set a value on delete of a key: '%v'.", key)
 	}
@@ -4901,12 +4908,12 @@ func (db *FlexDB) writeLockHeldDeleteRangeWithHook(beforeWrite func() error, inc
 	if db.snap != nil {
 		return db.snapshotDeleteRange(beforeWrite, includeLarge, begKey, endKey, begInclusive, endInclusive)
 	}
-	const x = true
+	x := !db.sharedTx
 
 	// Fast path: if the range covers every key in the DB and we're
 	// including large values, reinitialize instead of iterating.
 	// When !includeLarge, large-value keys survive so we can't wipe.
-	if includeLarge && db.writeLockHeldCoversAllKeys(begKey, endKey, begInclusive, endInclusive) {
+	if includeLarge && !db.sharedTx && db.writeLockHeldCoversAllKeys(begKey, endKey, begInclusive, endInclusive) {
 		// Keep full-range DeleteRange fast even inside WriteTx. Like
 		// Clear(true), this is not rollbackable; WriteTx.Rollback can only
 		// discard later memtable writes in the same WriteTx.
@@ -4999,6 +5006,11 @@ func (db *FlexDB) writeLockHeldClearWithHook(beforeWrite func() error, includeLa
 		_, _, err := db.snapshotDeleteRange(beforeWrite, false, "", "", true, true)
 		return false, err
 	}
+	if includeLarge && db.sharedTx {
+		// With readers going on: a tombstone a key.
+		_, _, err := db.writeLockHeldDeleteRangeWithHook(beforeWrite, true, "", "", true, true)
+		return false, err
+	}
 	if includeLarge {
 		// Keep Clear(true) fast even inside WriteTx. This rewrites database
 		// files immediately, so WriteTx.Rollback cannot restore the cleared
@@ -5006,7 +5018,7 @@ func (db *FlexDB) writeLockHeldClearWithHook(beforeWrite func() error, includeLa
 		err := db.writeLockHeldDeleteAll()
 		return true, err
 	}
-	const x = true
+	x := !db.sharedTx
 
 	// !includeLarge: must iterate and tombstone only small-value keys.
 
@@ -5253,7 +5265,7 @@ func deleteRangePastEnd(key, endKey string, endInclusive bool) bool {
 //
 // Caller must hold topMutRW.Lock().
 func (db *FlexDB) deleteRangeFlexSpace(beforeWrite func() error, begKey, endKey string, begInclusive, endInclusive, includeLarge bool) (int64, error) {
-	const x = true
+	x := !db.sharedTx
 	var n int64
 	target := begKey
 	// On first seek, whether we include target depends on begInclusive.
@@ -5366,7 +5378,7 @@ func (db *FlexDB) deleteRangeFlexSpace(beforeWrite func() error, begKey, endKey 
 //
 // Caller must hold topMutRW.Lock().
 func (db *FlexDB) deleteRangeFlexSpaceClearSmall(beforeWrite func() error) (int64, error) {
-	const x = true
+	x := !db.sharedTx
 	var n int64
 	var target string
 	seekStrict := false
@@ -5592,7 +5604,7 @@ func (db *FlexDB) writeLockHeldMerge(key string, fn func(oldVal []byte, exists b
 }
 
 func (db *FlexDB) writeLockHeldMergeWithHook(beforeWrite func() error, key string, fn func(oldVal []byte, exists bool, oldVtyp uint64) (newVal []byte, write bool, doDelete bool, newVtyp uint64)) error {
-	const x = true
+	x := !db.sharedTx
 	if db.snapshotFault != nil {
 		return db.snapshotFault
 	}

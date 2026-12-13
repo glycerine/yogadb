@@ -305,11 +305,37 @@ Readers are not involved either way.
 That excludes other writers of the key only. It reads the newest applied
 version (not `S`), then writes as a Put from step 5.
 
-**WriteTx** (`Update`) stops the writers (`writeMu`, write-stripe sweep),
-reads the newest applied state, and commits like a Batch. Readers continue
-throughout. Two WriteTx run one at a time. Optimistic or serializable
-snapshot transactions are possible later; they are not needed to keep
-writers from blocking readers.
+**WriteTx** (`Update`, `BeginUpdate`) holds `flushMu` and stops the
+writers for its whole length; readers continue throughout. It is one writer
+in the sense of the model: a long `applying` phase over many keys.
+
+1. **Begin.** Flush as the flusher does, writers running. Then take
+   `flushMu`, stop the writers, and flush what came in meanwhile (rotate,
+   grace period, install), so the active memtable is empty. Reserve on
+   stripe 0's slot.
+2. **Body.** Its writes go into the active memtable under the sub-table
+   locks, each with its own HLC, all above the watermark, which nothing
+   raises while the writers are stopped and the flusher is out. Its reads
+   are at `hlcLatest`, so it reads its own writes. The lower layer does not
+   change under it (`flushMu`). The memtable may grow past its cap: a flush
+   would make part of the transaction durable on its own. DeleteRange and
+   Clear tombstone key by key (the reinitializing fast path needs the
+   database to itself).
+3. **Commit.** Append the COMMIT record, fsync the MEMWAL, clear the
+   reservation; resuming the writers raises the watermark to the clock, so
+   every reader that starts after Commit returns sees all of it.
+4. **Rollback** (`wAbort` in the Lean model, proved by `inv_wAbort`). The
+   active memtable holds only the transaction's versions, none of them seen
+   by any reader, floor or install. A new empty memtable takes over the
+   MEMWAL file (restarted, as before MVCC) and replaces it under a read
+   sweep. The old one becomes the spare, reused only after a grace period
+   that began after this (`reuse_safe`), so a View that loaded it keeps
+   reading it intact.
+
+States that need the database to itself (snapshots, auto-vacuum, the
+wormhole memtable, a database before AllowReads) keep the exclusive path.
+Optimistic or serializable snapshot transactions are possible later; they
+are not needed to keep writers from blocking readers.
 
 ### 4.4 Get, exact Find
 
@@ -580,6 +606,13 @@ installed and dropped, and maintenance finishes (section 12).
   they started, including their own goroutine's Puts.
 - `Put` inside a View is allowed (section 9 for the one case it can wait).
 - Batch commit and WriteTx no longer stop readers.
+- A WriteTx's Commit makes it durable by syncing the MEMWAL; it no longer
+  flushes the memtable (the next transaction's begin does). Inside a WriteTx
+  that runs with readers going on, `Clear(true)` and a DeleteRange over
+  every key tombstone each key and report `allGone` false, rather than
+  reinitialize the database.
+- `Len` inside a View stops the writers for its count, so it waits for a
+  WriteTx in progress.
 - `Close` waits for registered readers; a leaked iterator makes it wait
   for ever (as `sync.WaitGroup` would). Use `CloseWithTimeout` if needed.
 - The wormhole memtable (optional) is not multi-version. Under MVCC it
@@ -637,6 +670,7 @@ the watermark and the snapshot of every reader registered since).
 | `scan_complete`, `scan_sound` | a key has a value at a reader's snapshot exactly when it is a candidate for a scan: it has a version at or below the snapshot in a loaded memtable, or the lower layer has it |
 | `cand_stable` | a candidate stays one through every step while the reader holds its snapshot, installs included, so a scan finds it whenever it gets there |
 | `reuse_safe` | a dropped memtable is in no ready reader's loaded version once a grace period begun after its drop has ended, so its memory may then be reused (`Inv2`: readers past their check registered no earlier than the last grace period's end; a ready reader holding a dropped generation registered no later than its drop) |
+| `inv_wAbort` | a writer still applying, with no other writer applying (a WriteTx holds every write stripe), may take back every version at its HLC: no snapshot, lookup, floor witness or install can have used them, being above the watermark (`pend_h`) and in the active memtable (`pend_newer`); `vis_stable` and `newest_kept` cover the step too |
 | `readers_never_wait` | from every state, each reader has a step that changes only its own state |
 | `lookup_exists` | every lookup has an answer |
 
@@ -864,7 +898,14 @@ latency while a flush installs.
 5. **Lower layer, Tier 1.** Interval views, `lowerMu`, no read sweeps; the
    read stripes go. Acceptance: full scan against flush. A scan running
    through a flush should no longer delay it or be delayed by it.
-6. **Batch commit and WriteTx** move off the maintenance lock (4.2, 4.3).
+6. **Batch commit and WriteTx** move off the maintenance lock (4.2, 4.3)
+   (done). A batch or transaction in a state that needs the database to
+   itself (section 4.3) keeps the exclusive path. On the way, `Lock()` had
+   a lock-order deadlock from step 3c: retrying, it held `viewGate` and
+   took the turnstile `viewTurn`, which ranks below it, while another
+   caller held the turnstile and waited for `viewGate`. Concurrent
+   WriteTx, whose begin can fall back to it, made it show; a retry no
+   longer takes the turnstile.
 7. **The maintenance gate** replaces `dbLocks.Lock`.
 8. **Tier 2**, only if step 5's measurements show `lowerMu` in profiles.
 

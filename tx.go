@@ -244,6 +244,10 @@ type WriteTx struct {
 	walTxnBegun      bool
 	done             bool
 	managedByUpdate  bool
+	// x: the transaction has the database to itself. shared: it runs
+	// with readers going on (writetx_shared.go), and x is false.
+	x                bool
+	shared           bool
 	beginLiveKeys    int64
 	beginBigKeys     int64
 	beginSmallKeys   int64
@@ -305,8 +309,17 @@ func (tx *WriteTx) finish() {
 	tx.done = true
 	tx.closeAll()
 	if !tx.managedByUpdate {
-		tx.db.topMutRW.Unlock()
+		tx.release()
 	}
+}
+
+// release lets go of what the transaction holds.
+func (tx *WriteTx) release() {
+	if tx.shared {
+		tx.endSharedTx()
+		return
+	}
+	tx.db.topMutRW.Unlock()
 }
 
 // Rollback discards all writes made in this WriteTx. It is safe to defer:
@@ -321,6 +334,9 @@ func (tx *WriteTx) Rollback() error {
 }
 
 func (tx *WriteTx) rollbackOpen() error {
+	if tx.shared {
+		return tx.rollbackShared()
+	}
 	const x = true
 	db := tx.db
 	if db.snap != nil {
@@ -364,7 +380,7 @@ func (tx *WriteTx) resetRollbackBaseline() {
 // Get retrieves the value for key. Returns (nil, false, nil) if not found
 // or deleted. The returned []byte is a copy, safe to retain.
 func (tx *WriteTx) Get(key string) (value []byte, found bool, vtyp uint64, hlc HLC, err error) {
-	const x = true
+	x := tx.x
 	if err := tx.checkOpen(); err != nil {
 		return nil, false, 0, 0, err
 	}
@@ -421,6 +437,10 @@ func (tx *WriteTx) Commit() (err error) {
 		if tx.managedByUpdate {
 			return
 		}
+		if tx.shared {
+			tx.endSharedTx()
+			return
+		}
 		autoVacuumHandoff := false
 		if err == nil {
 			autoVacuumHandoff = tx.db.maybeStartAutoVacuumXLocked()
@@ -429,6 +449,12 @@ func (tx *WriteTx) Commit() (err error) {
 			tx.db.topMutRW.Unlock()
 		}
 	}()
+	if tx.shared {
+		if err := tx.commitShared(); err != nil {
+			return errors.Join(err, tx.rollbackOpen())
+		}
+		return nil
+	}
 	if err := tx.commitWalTxn(); err != nil {
 		return errors.Join(err, tx.rollbackOpen())
 	}
@@ -451,7 +477,7 @@ func (tx *WriteTx) Commit() (err error) {
 // Warning: the user must call Close() on the kvc *KVcloser when done copying any
 // value out, or else memory and resource leaks will ensue.
 func (tx *WriteTx) Find(smod SearchModifier, key string) (kvc *KVcloser, exact bool, err error) {
-	const x = true
+	x := tx.x
 	if err := tx.checkOpen(); err != nil {
 		return nil, false, err
 	}
@@ -465,7 +491,7 @@ func (tx *WriteTx) Find(smod SearchModifier, key string) (kvc *KVcloser, exact b
 // call kvc.Close() when done with the initial result, and use the iterator
 // for continued scanning. The iterator is auto-closed when the transaction ends.
 func (tx *WriteTx) FindIt(smod SearchModifier, key string) (kvc *KVcloser, exact bool, err error, it *Iter) {
-	const x = true
+	x := tx.x
 	if err := tx.checkOpen(); err != nil {
 		return nil, false, err, nil
 	}
@@ -477,7 +503,7 @@ func (tx *WriteTx) FindIt(smod SearchModifier, key string) (kvc *KVcloser, exact
 // FetchLarge retrieves the full value for a KV. For VLOG-stored
 // values it reads from disk; for inline values it returns kv.Value directly.
 func (tx *WriteTx) FetchLarge(kv *KV) (val []byte, vtyp uint64, hlc HLC, err error) {
-	const x = true
+	x := tx.x
 	if err := tx.checkOpen(); err != nil {
 		return nil, 0, 0, err
 	}
@@ -494,7 +520,7 @@ func (tx *WriteTx) NewIter() *Iter {
 		panic(err)
 	}
 	tx.db.requireReadsAllowed()
-	const x = true
+	x := tx.x
 	return tx.newIter(x)
 }
 
@@ -609,7 +635,7 @@ func (tx *WriteTx) Ascend(pivot string, callback func(key string, value []byte, 
 		panic(err)
 	}
 	tx.db.requireReadsAllowed()
-	const x = true
+	x := tx.x
 	it := tx.newIter(x)
 	defer it.Close()
 	it.Seek(pivot)
@@ -628,7 +654,7 @@ func (tx *WriteTx) Descend(pivot string, callback func(key string, value []byte,
 		panic(err)
 	}
 	tx.db.requireReadsAllowed()
-	const x = true
+	x := tx.x
 	it := tx.newIter(x)
 	defer it.Close()
 
@@ -652,7 +678,7 @@ func (tx *WriteTx) AscendRange(greaterOrEqual, lessThan string, callback func(ke
 		panic(err)
 	}
 	tx.db.requireReadsAllowed()
-	const x = true
+	x := tx.x
 	it := tx.newIter(x)
 	defer it.Close()
 	it.Seek(greaterOrEqual)
@@ -674,7 +700,7 @@ func (tx *WriteTx) DescendRange(lessOrEqual, greaterThan string, callback func(k
 		panic(err)
 	}
 	tx.db.requireReadsAllowed()
-	const x = true
+	x := tx.x
 	it := tx.newIter(x)
 	defer it.Close()
 
@@ -912,6 +938,11 @@ func (roTx *ReadOnlyTx) DescendRange(lessOrEqual, greaterThan string, callback f
 // methods on the WriteTx instead (to avoid deadlock).
 func (db *FlexDB) Update(fn func(rw *WriteTx) error) (err error) {
 	db.requireReadsAllowed()
+	if tx, err := db.beginSharedTx(true); err != nil {
+		return err
+	} else if tx != nil {
+		return db.updateShared(tx, fn)
+	}
 	db.lockSnapshotWriter()
 	db.mustDrainFrozenXLocked()
 	tx, err := db.beginWriteTxLocked(true)
@@ -955,12 +986,39 @@ func (db *FlexDB) Update(fn func(rw *WriteTx) error) (err error) {
 	return fn(tx)
 }
 
+// updateShared is Update for a transaction that runs with readers going on.
+func (db *FlexDB) updateShared(tx *WriteTx, fn func(rw *WriteTx) error) (err error) {
+	defer func() {
+		defer tx.endSharedTx()
+		defer tx.closeAll()
+		if r := recover(); r != nil {
+			rollbackErr := tx.Rollback()
+			if ioe, ok := r.(iterIOErr); ok {
+				err = errors.Join(ioe.err, rollbackErr)
+			} else {
+				panic(r)
+			}
+			return
+		}
+		if tx.done {
+			return
+		}
+		if err != nil {
+			err = errors.Join(err, tx.Rollback())
+			return
+		}
+		err = tx.Commit()
+	}()
+	return fn(tx)
+}
+
 func (db *FlexDB) beginWriteTxLocked(managedByUpdate bool) (*WriteTx, error) {
 	if err := db.writeLockHeldSync(); err != nil {
 		return nil, fmt.Errorf("flexdb: begin write transaction sync: %w", err)
 	}
 	tx := &WriteTx{
 		txBase:          txBase{db: db, S: hlcLatest},
+		x:               true,
 		managedByUpdate: managedByUpdate,
 		beginLiveKeys:   db.liveKeys,
 		beginBigKeys:    db.liveBigKeys,
@@ -999,6 +1057,9 @@ func (db *FlexDB) View(fn func(ro *ReadOnlyTx) error) (err error) {
 
 func (db *FlexDB) BeginUpdate() (*WriteTx, error) {
 	db.requireReadsAllowed()
+	if tx, err := db.beginSharedTx(false); err != nil || tx != nil {
+		return tx, err
+	}
 	db.lockSnapshotWriter()
 	db.mustDrainFrozenXLocked()
 	tx, err := db.beginWriteTxLocked(false)

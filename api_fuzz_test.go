@@ -919,8 +919,10 @@ func (h *apiFuzzHarness) applyTxOps(tx *WriteTx, model *apiFuzzModel, ops []apiF
 			baseline := apiFuzzCloneModel(model)
 			return h.applyPostAllGoneTxOps(tx, model, baseline)
 		}
+		// Clear(true) in a WriteTx that runs with readers going on
+		// tombstones every key instead of reinitializing (allGone false).
 		model.DeleteIf(func(key string, rec apiFuzzValue) bool {
-			return len(rec.value) <= vlogInlineThreshold
+			return includeLarge || len(rec.value) <= vlogInlineThreshold
 		})
 	}
 	return nil

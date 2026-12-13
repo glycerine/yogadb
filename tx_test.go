@@ -122,10 +122,14 @@ func TestTx_GreenMEMWALLazyBeginAfterCommit(t *testing.T) {
 	if len(db.mt.memWalBuf) != 0 {
 		t.Fatalf("Update after tx.Commit left %d buffered MEMWAL bytes, want 0", len(db.mt.memWalBuf))
 	}
-	// The MEMWAL starts a new generation, written over the last in place:
-	// it holds no record of it, whatever the file's size.
+	// The next transaction starts by flushing the committed one, so its
+	// MEMWAL starts a new generation, written over the last in place: an
+	// empty transaction leaves no record of it, whatever the file's size.
+	if err := db.Update(func(rwDB *WriteTx) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
 	if got := db.mt.memWalWriteOffset; got != memWalHeaderSize {
-		t.Fatalf("Update after tx.Commit MEMWAL write offset = %d, want %d (no records)", got, memWalHeaderSize)
+		t.Fatalf("empty Update after a commit: MEMWAL write offset = %d, want %d (no records)", got, memWalHeaderSize)
 	}
 }
 
@@ -212,6 +216,7 @@ func TestBeginUpdateRollbackCommitFirstWins(t *testing.T) {
 
 func TestWriteTxClearTrueResetsRollbackBaselineAndContinues(t *testing.T) {
 	db, _ := openTestDB(t, &Config{DisableBackgroundFlush: true})
+	db.exclusiveTx = true // the fast path needs the database to itself
 	mustPut(t, db, "a", "1")
 	mustPut(t, db, "b", "2")
 	if err := db.Sync(); err != nil {
@@ -248,6 +253,7 @@ func TestWriteTxClearTrueResetsRollbackBaselineAndContinues(t *testing.T) {
 
 func TestWriteTxDeleteRangeAllGoneResetsRollbackBaselineAndContinues(t *testing.T) {
 	db, _ := openTestDB(t, &Config{DisableBackgroundFlush: true})
+	db.exclusiveTx = true // the fast path needs the database to itself
 	mustPut(t, db, "a", "1")
 	mustPut(t, db, "b", "2")
 	mustPut(t, db, "c", "3")
