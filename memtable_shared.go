@@ -98,6 +98,9 @@ func (m *memtable) deferKeyLocked(key string, h uint64) {
 	sl := &m.wslots[memShardOf(h)]
 	sl.pending = append(sl.pending, key)
 	m.noteWriteSlots()
+	if m.deferredOut != nil {
+		m.deferredOut.Add(1)
+	}
 }
 
 func (m *memtable) noteWriteSlots() {
@@ -308,9 +311,6 @@ func (db *FlexDB) writerNeedsExclusive() bool {
 // database is closed, or auto-vacuum is configured (its trigger is
 // evaluated, and the lock handed to the vacuum, by an exclusive holder).
 func (db *FlexDB) beginWrite() (w uint32, ok bool, err error) {
-	if db.cfg.AutoVacuumPct > 0 {
-		return 0, false, nil
-	}
 	for {
 		w = db.topMutRW.lockWrite()
 		if db.writerNeedsExclusive() {
@@ -548,6 +548,7 @@ func (db *FlexDB) sharedCommitKeyLocked(w uint32, m *memtable, kv *KV, h uint64)
 	oldState := ksNotExists
 	if replaced {
 		oldState = kvToState(old)
+		db.noteAutoVacuumObsoleteKV(old, true, *kv)
 	}
 	db.adjustKeyCounters(oldState, newState)
 	if oldState == ksNotExists {
@@ -593,4 +594,69 @@ func (db *FlexDB) sharedMerge(w uint32, key string, fn func(oldVal []byte, exist
 	}
 	spilled, err = db.sharedCommitKeyLocked(w, m, &nkv, h)
 	return nkv.Hlc, spilled, err
+}
+
+// maybeKickAutoVacuum is the auto-vacuum trigger for the writers that run
+// with readers going on, and for the flusher. It costs a write two atomic
+// loads. When the deleted bytes pass the threshold, and the level of the
+// last check that started nothing, one goroutine checks the whole trigger
+// under a read stripe, stopping no one, and only if it holds takes the
+// exclusive lock, which the vacuum then keeps until it is done.
+func (db *FlexDB) maybeKickAutoVacuum() {
+	if db.cfg.AutoVacuumPct <= 0 {
+		return
+	}
+	d := atomic.LoadInt64(&db.autoVacuumDeletedBytes)
+	n := db.autoVacuumDeferred.Load()
+	deletedDue := d >= db.autoVacuumDeletedThresholdBytes() && d >= db.autoVacuumNextCheck.Load()
+	// A write over a key that has a version only in FlexSpace is
+	// counted at flush (pending_keystate.go), so the deferred writes
+	// are a trigger of their own: checked as their number doubles.
+	deferredDue := n >= db.autoVacuumNextDeferred.Load()
+	if !deletedDue && !deferredDue {
+		return
+	}
+	if !db.autoVacuumKick.CompareAndSwap(false, true) {
+		return
+	}
+	go db.autoVacuumKicked(d, n)
+}
+
+func (db *FlexDB) autoVacuumKicked(d, n int64) {
+	defer db.autoVacuumKick.Store(false)
+	// Stop the writers, not the readers: the writers' deferred keys
+	// are gathered as they stop (gatherWriteSlots).
+	r := db.topMutRW.lockStopWriters()
+	run := !db.closed && db.autoVacuumShouldRunShared()
+	db.topMutRW.unlockStopWriters(r)
+	if !run {
+		// Look again once a tenth more is deleted, or twice as
+		// many writes are deferred.
+		db.autoVacuumNextCheck.Store(d + d/10 + 1)
+		db.autoVacuumNextDeferred.Store(max(2*n, n+autoVacuumDeferredStep))
+		return
+	}
+	db.lockMaint()
+	if db.maybeStartAutoVacuumXLocked() {
+		return // the vacuum lets the lock go
+	}
+	db.topMutRW.Unlock()
+}
+
+// autoVacuumDeferredStep is the fewest deferred writes between two checks
+// of the auto-vacuum trigger that they prompt.
+const autoVacuumDeferredStep = 64
+
+// autoVacuumShouldRunShared is autoVacuumShouldRunLocked for a caller
+// that has stopped the writers, with readers going on.
+func (db *FlexDB) autoVacuumShouldRunShared() bool {
+	deleted := atomic.LoadInt64(&db.autoVacuumDeletedBytes)
+	m := db.mt
+	m.pendingMu.Lock()
+	if len(m.pendingKS) != 0 && !m.flushCorrectedAny {
+		db.resolvePendingKeyStatesLocked(m)
+		deleted += m.pendingDelta.deletedBytes
+	}
+	m.pendingMu.Unlock()
+	return db.autoVacuumRatioMet(deleted)
 }

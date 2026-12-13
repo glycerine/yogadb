@@ -302,3 +302,35 @@ func TestAutoVacuumHandoffBeatsQueuedWriters(t *testing.T) {
 		t.Fatal("autovacuum did not run")
 	}
 }
+
+// TestAutoVacuumWritesDoNotStopReaders: with auto-vacuum on, a Put runs
+// beside an open View and does not wait for it: the writes take the
+// shared path, and only the vacuum itself, when the trigger fires, takes
+// the database to itself.
+func TestAutoVacuumWritesDoNotStopReaders(t *testing.T) {
+	db, _ := openTestDB(t, &Config{AutoVacuumPct: 0.5})
+	mustPut(t, db, "a", "1")
+	ro := db.BeginView()
+	done := make(chan error, 1)
+	go func() {
+		_, err := db.Put("b", []byte("2"), 0)
+		if err == nil {
+			err = db.Delete("a")
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		ro.Close()
+		t.Fatal("a Put with auto-vacuum on waited for an open View")
+	}
+	if v, ok, _, _, _ := ro.Get("a"); !ok || string(v) != "1" {
+		t.Fatalf("the View, older than the Delete, read a=%q %v", v, ok)
+	}
+	ro.Close()
+	mustGet(t, db, "b", "2")
+}

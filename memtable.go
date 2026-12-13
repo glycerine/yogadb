@@ -29,6 +29,9 @@ type memtable struct {
 	// reader of this memtable has or will take: keyStable.setHV drops
 	// the versions no such snapshot can see. Nil keeps every version.
 	mv *mvccState
+	// deferredOut, if set, counts the writes deferKeyLocked records
+	// (FlexDB.autoVacuumDeferred).
+	deferredOut *atomic.Int64
 
 	ordMu    sync.Mutex  // serializes rebuilds of ord by readers
 	ord      []memOrdEnt // every key, in ascending key order

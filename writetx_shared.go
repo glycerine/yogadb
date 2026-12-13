@@ -14,9 +14,16 @@ import (
 // (wAbort, inv_wAbort in formal/lean/NewLocking/MVCC.lean).
 
 // sharedTxOK reports whether a WriteTx may run with readers going on: not
-// in a state that needs the database to itself.
+// in a state that needs the database to itself. With auto-vacuum on, a
+// WriteTx keeps the exclusive path: its Commit hands the lock straight to
+// the vacuum when the trigger fires, ahead of the writers queued behind it.
 func (db *FlexDB) sharedTxOK() bool {
-	return !db.exclusiveTx && !db.topMutRW.viewStopsWriters && db.cfg.AutoVacuumPct <= 0 &&
+	return !db.exclusiveTx && db.cfg.AutoVacuumPct <= 0 && db.sharedSyncOK()
+}
+
+// sharedSyncOK reports whether Sync may run with readers going on.
+func (db *FlexDB) sharedSyncOK() bool {
+	return !db.topMutRW.viewStopsWriters &&
 		db.allowReads.Load() && !db.closed && db.snap == nil && db.restoreID == "" &&
 		db.snapshotFault == nil && db.cfg.MemtableKind == MemtableKeyStable
 }
@@ -162,6 +169,7 @@ func (tx *WriteTx) rollbackShared() error {
 	if nm == nil {
 		nm = newMemtableWithKind(old.memWalFD, db.cfg.MemtableKind)
 		nm.mv = &db.mvcc
+		nm.deferredOut = &db.autoVacuumDeferred
 	} else {
 		nm.memWalFD = old.memWalFD
 	}
@@ -204,7 +212,7 @@ func (tx *WriteTx) rollbackShared() error {
 func (db *FlexDB) syncShared() (ok bool, err error) {
 	L := &db.topMutRW
 	L.lockFlush()
-	if !db.sharedTxOK() || db.cfg.PiggybackGC_on_SyncOrFlush {
+	if !db.sharedSyncOK() || db.cfg.PiggybackGC_on_SyncOrFlush {
 		L.unlockFlush()
 		return false, nil
 	}

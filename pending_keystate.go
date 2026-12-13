@@ -76,6 +76,7 @@ func (d *keyCountDelta) remove(st keyState) {
 func (db *FlexDB) deferKeyState(kv KV) {
 	db.adjustKeyCounters(ksNotExists, kvToState(kv))
 	db.mt.pendingKS = append(db.mt.pendingKS, kv.Key)
+	db.autoVacuumDeferred.Add(1)
 }
 
 // testHookPendingLookup, when set, is called with the number of keys each

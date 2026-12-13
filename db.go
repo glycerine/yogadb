@@ -492,6 +492,9 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 			// (beforeWritersResume): the batch is visible before
 			// Commit returns.
 			db.topMutRW.unlockStopWriters(rstripe)
+			if err == nil {
+				db.maybeKickAutoVacuum()
+			}
 			return
 		}
 		if err == nil {
@@ -972,7 +975,7 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 func (s *Batch) lockShared(wantMetrics bool) (bool, uint32) {
 	db := s.db
 	l := &db.topMutRW
-	if wantMetrics || l.viewStopsWriters || db.cfg.AutoVacuumPct > 0 || !db.allowReads.Load() ||
+	if wantMetrics || l.viewStopsWriters || !db.allowReads.Load() ||
 		s.err != nil {
 		return false, 0
 	}
@@ -1682,6 +1685,17 @@ type FlexDB struct {
 	autoVacuumDeletedBytes     int64
 	autoVacuumVLOGDeletedBytes int64
 	autoVacuumRuns             int64
+	// autoVacuumKick: a goroutine is checking the trigger for the
+	// writers that run with readers going on (maybeKickAutoVacuum).
+	autoVacuumKick atomic.Bool
+	// autoVacuumNextCheck: the deleted bytes at which the writers next
+	// check the trigger, after a check that did not start a vacuum.
+	autoVacuumNextCheck atomic.Int64
+	// autoVacuumDeferred counts the shared writes whose key's old version
+	// is only in FlexSpace (memtable.deferKeyLocked); at
+	// autoVacuumNextDeferred of them the writers check the trigger.
+	autoVacuumDeferred     atomic.Int64
+	autoVacuumNextDeferred atomic.Int64
 	autoVacuumLastDurMs        int64
 	autoVacuumLastErr          string
 
@@ -2120,7 +2134,7 @@ func openFlexEngine(path string, cfg Config, fs vfs.FS, passive bool) (*FlexDB, 
 			vl.syncedTo.Store(0)
 		}
 		db.exclEpoch.Add(1)
-		db.sharedWritesOff.Store(db.cfg.AutoVacuumPct > 0 || (db.mt != nil && db.writerNeedsExclusive()))
+		db.sharedWritesOff.Store(db.mt != nil && db.writerNeedsExclusive())
 	}
 	db.cache.db = db
 	for i := range db.cache.partitions {
@@ -2128,6 +2142,8 @@ func openFlexEngine(path string, cfg Config, fs vfs.FS, passive bool) (*FlexDB, 
 	}
 	db.mt = newMemtableWithKind(walFD, cfg.MemtableKind)
 	db.mt.mv = &db.mvcc
+	db.mt.deferredOut = &db.autoVacuumDeferred
+	db.autoVacuumNextDeferred.Store(autoVacuumDeferredStep)
 	db.installVLOGOrderingHooks()
 	db.mt.memWalBytesWritten = &db.MemWALBytesWritten
 	db.mt.memWalFsyncs = &db.MemWALFsyncs
@@ -3823,6 +3839,9 @@ func (db *FlexDB) CheckIntegrity() []IntegrityError {
 // Users must call Sync after Puts for them to be durable.
 func (db *FlexDB) Sync() (err error) {
 	if ok, err := db.syncShared(); ok {
+		if err == nil {
+			db.maybeKickAutoVacuum()
+		}
 		return err
 	}
 	db.lockMaint()
@@ -3890,6 +3909,12 @@ func (db *FlexDB) autoVacuumShouldRunLocked() bool {
 		deleted += db.mt.pendingDelta.deletedBytes
 		db.mt.pendingMu.Unlock()
 	}
+	return db.autoVacuumRatioMet(deleted)
+}
+
+// autoVacuumRatioMet reports that deleted bytes pass the threshold and the
+// configured share of what is on disk.
+func (db *FlexDB) autoVacuumRatioMet(deleted int64) bool {
 	if deleted < db.autoVacuumDeletedThresholdBytes() {
 		return false
 	}
@@ -4101,6 +4126,7 @@ func (db *FlexDB) Put(key string, value []byte, vtyp uint64) (hlc HLC, err error
 		var spilled bool
 		hlc, spilled, err = db.sharedPut(w, key, value, vtyp, false, ahead)
 		db.endWrite(w, hlc)
+		db.maybeKickAutoVacuum()
 		if spilled && err == nil {
 			err = db.makeWalRoom()
 		}
@@ -4871,6 +4897,7 @@ func (db *FlexDB) Delete(key string) error {
 		var h HLC
 		h, spilled, err = db.sharedPut(w, key, nil, 0, true, valueAhead{})
 		db.endWrite(w, h)
+		db.maybeKickAutoVacuum()
 		if spilled && err == nil {
 			err = db.makeWalRoom()
 		}
@@ -5244,6 +5271,8 @@ func (db *FlexDB) writeLockHeldDeleteAll() error {
 	atomic.StoreInt64(&db.MemWALBytesWritten, 0)
 	atomic.StoreInt64(&db.autoVacuumDeletedBytes, 0)
 	atomic.StoreInt64(&db.autoVacuumVLOGDeletedBytes, 0)
+	db.autoVacuumNextCheck.Store(0)
+	db.autoVacuumNextDeferred.Store(db.autoVacuumDeferred.Load() + autoVacuumDeferredStep)
 	db.mt.resetPendingKeyStatesLocked()
 	db.liveKeys = 0
 	db.liveBigKeys = 0
@@ -5625,6 +5654,7 @@ func (db *FlexDB) Merge(key string, fn func(oldVal []byte, exists bool, oldVtyp 
 	} else if ok {
 		h, spilled, err := db.sharedMerge(w, key, fn)
 		db.endWrite(w, h)
+		db.maybeKickAutoVacuum()
 		if spilled && err == nil {
 			err = db.makeWalRoom()
 		}
@@ -6571,6 +6601,8 @@ func (db *FlexDB) doAutoVacuumLocked() error {
 
 	atomic.StoreInt64(&db.autoVacuumDeletedBytes, 0)
 	atomic.StoreInt64(&db.autoVacuumVLOGDeletedBytes, 0)
+	db.autoVacuumNextCheck.Store(0)
+	db.autoVacuumNextDeferred.Store(db.autoVacuumDeferred.Load() + autoVacuumDeferredStep)
 	atomic.StoreInt64(&db.autoVacuumLastDurMs, time.Since(start).Milliseconds())
 	atomic.AddInt64(&db.autoVacuumRuns, 1)
 	db.autoVacuumLastErr = ""
@@ -6670,17 +6702,8 @@ flush:
 		db.maybePiggybackGC()
 		L.unsweepR()
 	}
-	if db.cfg.AutoVacuumPct <= 0 {
-		L.unlockFlush()
-		return nil
-	}
-	// An auto-vacuum needs everyone held out, Views too; it takes over
-	// our locks. The exclusive lock is taken from the start, as above.
 	L.unlockFlush()
-	L.Lock()
-	if !db.maybeStartAutoVacuumXLocked() {
-		L.Unlock()
-	}
+	db.maybeKickAutoVacuum()
 	return nil
 }
 

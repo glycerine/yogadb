@@ -655,6 +655,15 @@ installed and dropped, and maintenance finishes (section 12).
   itself (as for a WriteTx, and with `PiggybackGC_on_SyncOrFlush`) keeps
   the exclusive Sync. After a rotating Sync the MEMWAL file in use is the
   one retired by the rotation before; it is written over in place.
+- With auto-vacuum on (`AutoVacuumPct > 0`), Puts, Deletes, Merges, Batch
+  commits and Sync take the shared paths too; they used to take the
+  database to themselves, so every write stopped every reader (Get p99
+  with a writer running: 444us, now 15us). They check the trigger with
+  two atomic loads (`maybeKickAutoVacuum`); when it may fire, one
+  goroutine checks it fully with the writers stopped, and only if it
+  holds takes the exclusive lock for the vacuum. A WriteTx keeps the
+  exclusive path with auto-vacuum on, so that its Commit can hand the
+  lock straight to the vacuum.
 - `Len` inside a View stops the writers for its count, so it waits for a
   WriteTx in progress.
 - `Close` waits for registered readers; a leaked iterator makes it wait
