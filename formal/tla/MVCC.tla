@@ -35,7 +35,8 @@ EXTENDS Integers, Sequences, FiniteSets
 CONSTANTS Writers, Readers, Maints, Rot, Flusher,
           Keys, Shards, MaxWrites, MaxRot, MaxFrozen, AllowBatch, None,
           Reserve,              \* reserve pend[w] before taking the HLC
-          CommitWait,           \* a write returns only once visible >= its HLC
+          CommitWait,           \* a write waits for the lower reservations before
+                                \* raising visible to its HLC and returning
           AppendVersions,       \* a write appends a version (FALSE: overwrites in place)
           SnapshotBeforeVersion,\* a reader takes S, then loads pubV
           RotVisBeforeSwap,     \* rotation publishes the watermark before the new version (FALSE: after)
@@ -60,7 +61,8 @@ VARIABLES
   wleft,     \* [writer -> keys still to lock, then still to apply]
   th,        \* [writer -> its HLC]
   wid,       \* [writer -> value it writes]
-  wt, wm, wscan, \* the watermark computation in progress
+  wwp, wwx, wscan, \* the commit wait: value seen in the slot watched, the
+                   \* slot watched (None), the slots still to read
   started, retMax,
   \* data
   mem,       \* [gen -> [key -> Seq of [v, h]]]
@@ -76,12 +78,12 @@ VARIABLES
   \* maintenance
   excl, mscan
 
-vars == <<pc, wx, wh, shard, clock, pend, visible, wk, wleft, th, wid, wt, wm, wscan,
+vars == <<pc, wx, wh, shard, clock, pend, visible, wk, wleft, th, wid, wwp, wwx, wscan,
           started, retMax, mem, pubV, nrot, lower, phys, hist,
           epoch, cnt, fg, fscan, fleft, flushMu,
           re, rsh, rS, rmin, rV, rkeys, rk, rlay, rres, excl, mscan>>
 
-wvars == <<wx, wh, shard, clock, pend, visible, wk, wleft, th, wid, wt, wm, wscan, started, retMax>>
+wvars == <<wx, wh, shard, clock, pend, visible, wk, wleft, th, wid, wwp, wwx, wscan, started, retMax>>
 rvars == <<re, rsh, rS, rmin, rV, rkeys, rk, rlay, rres>>
 gvars == <<epoch, cnt, fg, fscan, fleft, flushMu>>
 dvars == <<mem, pubV, nrot, lower, phys, hist>>
@@ -122,7 +124,7 @@ Init ==
   /\ clock = 0 /\ pend = [w \in Writers |-> None] /\ visible = 0
   /\ wk = [w \in Writers |-> {}] /\ wleft = [w \in Writers |-> {}]
   /\ th = [w \in Writers |-> 0] /\ wid = [w \in Writers |-> 0]
-  /\ wt = [w \in Writers |-> 0] /\ wm = [w \in Writers |-> Inf]
+  /\ wwp = [w \in Writers |-> 0] /\ wwx = [w \in Writers |-> None]
   /\ wscan = [w \in Writers |-> {}]
   /\ started = 0 /\ retMax = 0
   /\ mem = [g \in Gens |-> [k \in Keys |-> <<>>]]
@@ -151,7 +153,7 @@ WStart(w) ==
   /\ started' = started + 1
   /\ wid' = [wid EXCEPT ![w] = started + 1]
   /\ pc' = [pc EXCEPT ![w] = "w_stripe"]
-  /\ UNCHANGED <<wx, wh, shard, clock, pend, visible, th, wt, wm, wscan, retMax>>
+  /\ UNCHANGED <<wx, wh, shard, clock, pend, visible, th, wwp, wwx, wscan, retMax>>
   /\ UNCHANGED <<dvars, gvars, rvars, excl, mscan>>
 
 \* One write stripe. Writers only: nobody but a writer-stopper holds them.
@@ -159,7 +161,7 @@ WStripe(w) ==
   /\ pc[w] = "w_stripe" /\ wx = None
   /\ wh' = wh \cup {w}
   /\ pc' = [pc EXCEPT ![w] = "w_shard"]
-  /\ UNCHANGED <<wx, shard, clock, pend, visible, wk, wleft, th, wid, wt, wm, wscan, started, retMax>>
+  /\ UNCHANGED <<wx, shard, clock, pend, visible, wk, wleft, th, wid, wwp, wwx, wscan, started, retMax>>
   /\ UNCHANGED <<dvars, gvars, rvars, excl, mscan>>
 
 \* The shard mutexes of the operation's keys, in key order (O1). For a
@@ -175,7 +177,7 @@ WShard(w) ==
             /\ shard' = [shard EXCEPT ![k] = w]
             /\ wleft' = [wleft EXCEPT ![w] = @ \ {k}]
             /\ UNCHANGED pc
-  /\ UNCHANGED <<wx, wh, clock, pend, visible, wk, th, wid, wt, wm, wscan, started, retMax>>
+  /\ UNCHANGED <<wx, wh, clock, pend, visible, wk, th, wid, wwp, wwx, wscan, started, retMax>>
   /\ UNCHANGED <<dvars, gvars, rvars, excl, mscan>>
 
 \* Reserve, then take the HLC. With Reserve off, the HLC is taken first
@@ -187,14 +189,14 @@ WReserve(w) ==
   /\ pend' = IF Reserve THEN [pend EXCEPT ![w] = clock] ELSE pend
   /\ hist' = hist \cup {[k |-> k, v |-> wid[w], h |-> clock + 1] : k \in wk[w]}
   /\ pc' = [pc EXCEPT ![w] = IF Reserve THEN "w_apply" ELSE "w_res2"]
-  /\ UNCHANGED <<wx, wh, shard, visible, wk, wleft, wid, wt, wm, wscan, started, retMax>>
+  /\ UNCHANGED <<wx, wh, shard, visible, wk, wleft, wid, wwp, wwx, wscan, started, retMax>>
   /\ UNCHANGED <<mem, pubV, nrot, lower, phys, gvars, rvars, excl, mscan>>
 
 WReserveLate(w) ==
   /\ pc[w] = "w_res2"
   /\ pend' = [pend EXCEPT ![w] = th[w] - 1]
   /\ pc' = [pc EXCEPT ![w] = "w_apply"]
-  /\ UNCHANGED <<wx, wh, shard, clock, visible, wk, wleft, th, wid, wt, wm, wscan, started, retMax>>
+  /\ UNCHANGED <<wx, wh, shard, clock, visible, wk, wleft, th, wid, wwp, wwx, wscan, started, retMax>>
   /\ UNCHANGED <<dvars, gvars, rvars, excl, mscan>>
 
 \* Append one key's version to the active memtable (the writer holds a
@@ -211,7 +213,7 @@ WApply(w) ==
                             IF AppendVersions THEN Append(@, ver) ELSE <<ver>>]
                /\ wleft' = [wleft EXCEPT ![w] = @ \ {k}]
                /\ UNCHANGED pc
-  /\ UNCHANGED <<wx, wh, shard, clock, pend, visible, wk, th, wid, wt, wm, wscan, started, retMax>>
+  /\ UNCHANGED <<wx, wh, shard, clock, pend, visible, wk, th, wid, wwp, wwx, wscan, started, retMax>>
   /\ UNCHANGED <<pubV, nrot, lower, phys, hist, gvars, rvars, excl, mscan>>
 
 \* Clear the reservation, unlock the shards, let the stripe go.
@@ -221,47 +223,63 @@ WDone(w) ==
   /\ shard' = [k \in Keys |-> IF shard[k] = w THEN None ELSE shard[k]]
   /\ wh' = wh \ {w}
   /\ pc' = [pc EXCEPT ![w] = "w_vis"]
-  /\ UNCHANGED <<wx, clock, visible, wk, wleft, th, wid, wt, wm, wscan, started, retMax>>
+  /\ UNCHANGED <<wx, clock, visible, wk, wleft, th, wid, wwp, wwx, wscan, started, retMax>>
   /\ UNCHANGED <<dvars, gvars, rvars, excl, mscan>>
 
-\* Compute min(clock, every reservation): the clock first, then the slots
-\* one at a time.
+\* The commit wait (MVCC.md, section 3.1). Read each reservation slot once;
+\* for one below this writer's HLC, wait until it changes; then raise visible
+\* to the HLC. With CommitWait off, raise it at once and return: the bug of
+\* not waiting for the writers below.
 WVisStart(w) ==
   /\ pc[w] = "w_vis"
-  /\ wt' = [wt EXCEPT ![w] = clock]
-  /\ wm' = [wm EXCEPT ![w] = Inf]
-  /\ wscan' = [wscan EXCEPT ![w] = Writers]
-  /\ pc' = [pc EXCEPT ![w] = "w_scan"]
-  /\ UNCHANGED <<wx, wh, shard, clock, pend, visible, wk, wleft, th, wid, started, retMax>>
+  /\ IF CommitWait
+       THEN /\ wscan' = [wscan EXCEPT ![w] = Writers]
+            /\ pc' = [pc EXCEPT ![w] = "w_scan"]
+            /\ UNCHANGED <<visible, wk, wid, th, retMax>>
+       ELSE /\ visible' = Max(visible, th[w])
+            /\ retMax' = Max(retMax, th[w])
+            /\ th' = [th EXCEPT ![w] = 0]
+            /\ wk' = [wk EXCEPT ![w] = {}]
+            /\ wid' = [wid EXCEPT ![w] = 0]
+            /\ pc' = [pc EXCEPT ![w] = "w_idle"]
+            /\ UNCHANGED wscan
+  /\ UNCHANGED <<wx, wh, shard, clock, pend, wleft, wwp, wwx, started>>
   /\ UNCHANGED <<dvars, gvars, rvars, excl, mscan>>
+
+\* Leave the scan for the wait at the end, resetting what it kept.
+WScanOver(w) ==
+  /\ wk' = [wk EXCEPT ![w] = {}]
+  /\ wid' = [wid EXCEPT ![w] = 0]
+  /\ wscan' = [wscan EXCEPT ![w] = {}]
+  /\ wwx' = [wwx EXCEPT ![w] = None]
+  /\ wwp' = [wwp EXCEPT ![w] = 0]
+  /\ pc' = [pc EXCEPT ![w] = "w_wait"]
 
 WVisScan(w) ==
   /\ pc[w] = "w_scan"
-  /\ IF wscan[w] = {}
-       THEN /\ pc' = [pc EXCEPT ![w] = "w_pub"]
-            /\ UNCHANGED <<wscan, wm>>
-       ELSE \E x \in wscan[w] :
-            /\ wm' = [wm EXCEPT ![w] = IF pend[x] = None THEN @ ELSE Min(@, pend[x])]
-            /\ wscan' = [wscan EXCEPT ![w] = @ \ {x}]
-            /\ UNCHANGED pc
-  /\ UNCHANGED <<wx, wh, shard, clock, pend, visible, wk, wleft, th, wid, wt, started, retMax>>
-  /\ UNCHANGED <<dvars, gvars, rvars, excl, mscan>>
-
-\* CAS-max into visible.
-WVisPub(w) ==
-  /\ pc[w] = "w_pub"
-  /\ visible' = Max(visible, Min(wt[w], wm[w]))
-  /\ wt' = [wt EXCEPT ![w] = 0]
-  /\ wm' = [wm EXCEPT ![w] = Inf]
-  /\ wk' = [wk EXCEPT ![w] = {}]
-  /\ wid' = [wid EXCEPT ![w] = 0]
-  /\ IF CommitWait
-       THEN /\ pc' = [pc EXCEPT ![w] = "w_wait"]
-            /\ UNCHANGED <<retMax, th>>
-       ELSE /\ pc' = [pc EXCEPT ![w] = "w_idle"]
-            /\ retMax' = Max(retMax, th[w])
-            /\ th' = [th EXCEPT ![w] = 0]
-  /\ UNCHANGED <<wx, wh, shard, clock, pend, wleft, wscan, started>>
+  /\ \/ \* another writer has raised visible past this one
+        /\ visible >= th[w]
+        /\ WScanOver(w)
+        /\ UNCHANGED visible
+     \/ \* every slot read and none to wait for: CAS-max
+        /\ wwx[w] = None /\ wscan[w] = {}
+        /\ visible' = Max(visible, th[w])
+        /\ WScanOver(w)
+     \/ \* read one slot
+        /\ wwx[w] = None
+        /\ \E x \in wscan[w] :
+             /\ wscan' = [wscan EXCEPT ![w] = @ \ {x}]
+             /\ IF pend[x] # None /\ pend[x] < th[w]
+                  THEN /\ wwx' = [wwx EXCEPT ![w] = x]
+                       /\ wwp' = [wwp EXCEPT ![w] = pend[x]]
+                  ELSE UNCHANGED <<wwx, wwp>>
+        /\ UNCHANGED <<visible, pc, wk, wid>>
+     \/ \* the slot watched has changed
+        /\ wwx[w] # None /\ pend[wwx[w]] # wwp[w]
+        /\ wwx' = [wwx EXCEPT ![w] = None]
+        /\ wwp' = [wwp EXCEPT ![w] = 0]
+        /\ UNCHANGED <<visible, pc, wk, wid, wscan>>
+  /\ UNCHANGED <<wx, wh, shard, clock, pend, wleft, th, started, retMax>>
   /\ UNCHANGED <<dvars, gvars, rvars, excl, mscan>>
 
 \* Commit wait: waits for other writers only.
@@ -270,12 +288,12 @@ WWait(w) ==
   /\ retMax' = Max(retMax, th[w])
   /\ th' = [th EXCEPT ![w] = 0]
   /\ pc' = [pc EXCEPT ![w] = "w_idle"]
-  /\ UNCHANGED <<wx, wh, shard, clock, pend, visible, wk, wleft, wid, wt, wm, wscan, started>>
+  /\ UNCHANGED <<wx, wh, shard, clock, pend, visible, wk, wleft, wid, wwp, wwx, wscan, started>>
   /\ UNCHANGED <<dvars, gvars, rvars, excl, mscan>>
 
 WriterNext(w) ==
   WStart(w) \/ WStripe(w) \/ WShard(w) \/ WReserve(w) \/ WReserveLate(w) \/ WApply(w)
-  \/ WDone(w) \/ WVisStart(w) \/ WVisScan(w) \/ WVisPub(w) \/ WWait(w)
+  \/ WDone(w) \/ WVisStart(w) \/ WVisScan(w) \/ WWait(w)
 
 -----------------------------------------------------------------------------
 (* Readers: Get, View, iterators. No lock; the gate only when maintenance  *)
@@ -414,7 +432,7 @@ RotStart ==
   /\ wx = None
   /\ wx' = Rot
   /\ pc' = [pc EXCEPT ![Rot] = "rt_wait"]
-  /\ UNCHANGED <<wh, shard, clock, pend, visible, wk, wleft, th, wid, wt, wm, wscan, started, retMax>>
+  /\ UNCHANGED <<wh, shard, clock, pend, visible, wk, wleft, th, wid, wwp, wwx, wscan, started, retMax>>
   /\ UNCHANGED <<dvars, gvars, rvars, excl, mscan>>
 
 RotWait ==
@@ -438,14 +456,14 @@ RotVis ==
   /\ pc[Rot] = "rt_vis"
   /\ visible' = Max(visible, clock)
   /\ pc' = [pc EXCEPT ![Rot] = IF RotVisBeforeSwap THEN "rt_swap" ELSE "rt_rel"]
-  /\ UNCHANGED <<wx, wh, shard, clock, pend, wk, wleft, th, wid, wt, wm, wscan, started, retMax>>
+  /\ UNCHANGED <<wx, wh, shard, clock, pend, wk, wleft, th, wid, wwp, wwx, wscan, started, retMax>>
   /\ UNCHANGED <<dvars, gvars, rvars, excl, mscan>>
 
 RotRel ==
   /\ pc[Rot] = "rt_rel"
   /\ wx' = None
   /\ pc' = [pc EXCEPT ![Rot] = "rt_idle"]
-  /\ UNCHANGED <<wh, shard, clock, pend, visible, wk, wleft, th, wid, wt, wm, wscan, started, retMax>>
+  /\ UNCHANGED <<wh, shard, clock, pend, visible, wk, wleft, th, wid, wwp, wwx, wscan, started, retMax>>
   /\ UNCHANGED <<dvars, gvars, rvars, excl, mscan>>
 
 RotNext == RotStart \/ RotWait \/ RotSwap \/ RotVis \/ RotRel

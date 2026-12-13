@@ -17,6 +17,13 @@ and every step keeps it. From it:
   applied.
 * `readers_never_wait`: whatever the other threads are doing, a reader
   always has a next step; a lookup always has an answer.
+* `vis_stable`, `newest_kept`: while a reader holds its snapshot, no version
+  at or below it appears in a memtable, and the newest one at or below it is
+  never dropped, so a walk down a version chain may take many steps.
+
+Writers publish the watermark with the targeted commit wait (`ScanOK`), and
+replaced versions are dropped below a floor that grace periods move up
+(`vDrop`, `floor_ok`, `fRStart` .. `fRDone`).
 
 Core Lean only, no Mathlib, no `sorry`.
 -/
@@ -39,7 +46,8 @@ def set {α β : Type} [DecidableEq α] (f : α → β) (a : α) (b : β) : α �
 /-! ## State -/
 
 /-- A writer: idle; holding a write stripe; applying (it has its HLC and its
-reservation is set); computing the watermark; in its commit wait. -/
+reservation is set); in its commit wait, reading the reservation slots
+(`scan`); its commit wait over, about to return (`wait`). -/
 inductive WPh | idle | held | applying | scan | wait
   deriving DecidableEq
 
@@ -51,10 +59,10 @@ structure Wr (W K : Type) where
   keys : K → Prop
   /-- The keys it has still to apply. -/
   rem : K → Prop
-  /-- The watermark computation: the clock it read first, the least
-  reservation seen so far (`none`: none), and the slots read. -/
-  wt : Nat
-  wm : Option Nat
+  /-- The commit wait (MVCC.md, section 3.1): the slot it is waiting on to
+  change, with the HLC of the writer whose reservation it found there
+  (`none`: none), and the slots it is done with. -/
+  wo : Option (W × Nat)
   scanned : W → Prop
 
 def Wr.holds {W K : Type} (w : Wr W K) : Prop := w.ph = .held ∨ w.ph = .applying
@@ -98,14 +106,21 @@ writers go. -/
 inductive RotPh | idle | stop | vis | swap | rel
   deriving DecidableEq
 
-/-- The flusher, on the oldest frozen generation `lo`: idle; about to flip
-the epoch; waiting for the old parity's counters (`F`: shards still to read
-as zero); installing (`D`: keys done); dropping. -/
-inductive FPh (K Sh : Type) | idle | flip | wait (F : Sh → Prop) | inst (D : K → Prop) | drop
+/-- The flusher, which also runs the grace periods: idle; flush started;
+the flush's grace period, `F` the counter shards still to read as zero;
+installing, `D` the keys done; dropping the installed memtable. `rwait F`:
+a reclaim grace period, run without a flush to move the version floor
+(MVCC.md, section 3.2). -/
+inductive FPh (K Sh : Type)
+  | idle | flip | wait (F : Sh → Prop) | inst (D : K → Prop) | drop | rwait (F : Sh → Prop)
 
 def FPh.busy {K Sh : Type} : FPh K Sh → Prop
-  | .idle => False
+  | .idle | .rwait _ => False
   | _ => True
+
+/-- A grace period, of a flush or a reclaim, waiting on shards `F`. -/
+def FPh.waits {K Sh : Type} (fl : FPh K Sh) (F : Sh → Prop) : Prop :=
+  fl = .wait F ∨ fl = .rwait F
 
 def FPh.installing {K Sh : Type} : FPh K Sh → Prop
   | .inst _ | .drop => True
@@ -137,23 +152,29 @@ structure St (W R K Sh : Type) where
   act : Nat
   lo : Nat
   mem : Nat → K → Nat → Prop
+  /-- Versions dropped from their memtable (keyStable.setHV): a lookup no
+  longer sees them. `mem` keeps every version ever written, as a ghost. -/
+  gone : Nat → K → Nat → Prop
+  /-- The version floor: at or below the watermark and every snapshot held.
+  `fcand`: the watermark as the grace period in progress (or the last one)
+  flipped the epoch; it becomes the floor when that grace period ends. -/
+  floor : Nat
+  fcand : Nat
   lower : K → Option Nat
   hist : K → Nat → Prop
 
 variable {W R K Sh : Type} [DecidableEq W] [DecidableEq R] [DecidableEq K] [DecidableEq Sh]
 
-def minO : Option Nat → Nat → Option Nat
-  | none, p => some p
-  | some m, p => some (min m p)
-
-def minv (t : Nat) : Option Nat → Nat
-  | none => t
-  | some m => min t m
-
 def par (e : Nat) : Nat := e % 2
 
 /-- A version a reader with snapshot `S` may see. -/
-def St.Vis (s : St W R K Sh) (g : Nat) (k : K) (S h : Nat) : Prop := s.mem g k h ∧ h ≤ S
+def St.Vis (s : St W R K Sh) (g : Nat) (k : K) (S h : Nat) : Prop :=
+  s.mem g k h ∧ ¬ s.gone g k h ∧ h ≤ S
+
+/-- `h` is at or below the floor: the watermark, and every snapshot held.
+Every snapshot taken from now on is too, being the watermark when taken. -/
+def St.Floor (s : St W R K Sh) (h : Nat) : Prop :=
+  h ≤ s.visible ∧ ∀ r, (s.r r).ph.hasS → h ≤ (s.r r).S
 
 /-- What a lookup of `k` returns, for a reader with snapshot `S` and version
 `(vlo, vact)`: the newest version at or below `S` in the first memtable,
@@ -186,6 +207,14 @@ def St.Inst (s : St W R K Sh) (k : K) (h : Nat) : Prop :=
 /-! ## Steps -/
 
 inductive Step : St W R K Sh → St W R K Sh → Prop
+  /-- Drop version `h` of `k` from memtable `g`: allowed when a newer
+  version `h'` of `k` there, still kept, is at or below the floor. No
+  snapshot then needs `h`: every one is at or above `h'`. In the code the
+  writer of an overwrite drops the slot's old versions (keyStable.setHV),
+  and the floor comes from the grace periods (MVCC.md, section 3.2). -/
+  | vDrop (s : St W R K Sh) (g : Nat) (k : K) (h h' : Nat) :
+      s.mem g k h → s.mem g k h' → ¬ s.gone g k h' → h < h' → h' ≤ s.floor →
+      Step s { s with gone := fun g0 k0 h0 => s.gone g0 k0 h0 ∨ (g0 = g ∧ k0 = k ∧ h0 = h) }
   /- Writers: Put, Delete, Batch commit. -/
   | wStart (s : St W R K Sh) (w : W) (ks : K → Prop) :
       (s.w w).ph = .idle → s.rot = .idle →
@@ -203,23 +232,40 @@ inductive Step : St W R K Sh → St W R K Sh → Prop
       Step s { s with
         w := set s.w w { s.w w with rem := fun x => x ≠ k ∧ (s.w w).rem x },
         mem := fun g x h => s.mem g x h ∨ (g = s.act ∧ x = k ∧ h = (s.w w).h) }
-  /-- Clear the reservation, let the stripe go; start the watermark
-  computation by reading the clock. -/
+  /-- Clear the reservation, let the stripe go; start the commit wait. -/
   | wFinish (s : St W R K Sh) (w : W) :
       (s.w w).ph = .applying → (∀ k, ¬ (s.w w).rem k) →
       Step s { s with w := set s.w w { s.w w with
-        ph := .scan, wt := s.clock, wm := none, scanned := fun _ => False } }
-  /-- Read one writer's reservation slot. -/
-  | wScan (s : St W R K Sh) (w x : W) :
-      (s.w w).ph = .scan → ¬ (s.w w).scanned x →
+        ph := .scan, wo := none, scanned := fun _ => False } }
+  /-- Read writer `x`'s reservation slot and find nothing to wait for: no
+  reservation, or one at or above this writer's HLC (`h_x - 1 ≥ h`). -/
+  | wSkip (s : St W R K Sh) (w x : W) :
+      (s.w w).ph = .scan → (s.w w).wo = none →
+      ¬ ((s.w x).ph = .applying ∧ (s.w x).h ≤ (s.w w).h) →
       Step s { s with w := set s.w w { s.w w with
-        wm := if (s.w x).ph = .applying then minO (s.w w).wm ((s.w x).h - 1) else (s.w w).wm,
         scanned := fun y => y = x ∨ (s.w w).scanned y } }
-  /-- CAS-max into the watermark. -/
+  /-- Read writer `x`'s reservation slot and find one below this writer's
+  HLC: wait for the slot to change. -/
+  | wFound (s : St W R K Sh) (w x : W) :
+      (s.w w).ph = .scan → (s.w w).wo = none →
+      (s.w x).ph = .applying → (s.w x).h ≤ (s.w w).h →
+      Step s { s with w := set s.w w { s.w w with wo := some (x, (s.w x).h) } }
+  /-- The slot waited on has changed: cleared, or holding the reservation of
+  a later write. -/
+  | wChanged (s : St W R K Sh) (w x : W) (hx : Nat) :
+      (s.w w).ph = .scan → (s.w w).wo = some (x, hx) →
+      ¬ ((s.w x).ph = .applying ∧ (s.w x).h = hx) →
+      Step s { s with w := set s.w w { s.w w with
+        wo := none, scanned := fun y => y = x ∨ (s.w w).scanned y } }
+  /-- Another writer has already raised the watermark past this one. -/
+  | wEarly (s : St W R K Sh) (w : W) :
+      (s.w w).ph = .scan → (s.w w).h ≤ s.visible →
+      Step s { s with w := set s.w w { s.w w with ph := .wait } }
+  /-- Every slot done with: CAS-max the watermark up to this writer's HLC. -/
   | wPub (s : St W R K Sh) (w : W) :
-      (s.w w).ph = .scan → (∀ x, (s.w w).scanned x) →
+      (s.w w).ph = .scan → (s.w w).wo = none → (∀ x, (s.w w).scanned x) →
       Step s { s with w := set s.w w { s.w w with ph := .wait },
-                      visible := max s.visible (minv (s.w w).wt (s.w w).wm) }
+                      visible := max s.visible (s.w w).h }
   /-- Commit wait over: return. -/
   | wRet (s : St W R K Sh) (w : W) :
       (s.w w).ph = .wait → (s.w w).h ≤ s.visible →
@@ -261,7 +307,7 @@ inductive Step : St W R K Sh → St W R K Sh → Prop
   /- The flusher. -/
   | fStart (s : St W R K Sh) : s.fl = .idle → s.lo < s.act → Step s { s with fl := .flip }
   | fFlip (s : St W R K Sh) : s.fl = .flip →
-      Step s { s with fl := .wait (fun _ => True), epoch := s.epoch + 1 }
+      Step s { s with fl := .wait (fun _ => True), epoch := s.epoch + 1, fcand := s.visible }
   /-- Read one shard of the old parity's counter as zero: no reader counted
   there with an epoch of that parity. -/
   | fScan (s : St W R K Sh) (F : Sh → Prop) (sh : Sh) :
@@ -271,24 +317,60 @@ inductive Step : St W R K Sh → St W R K Sh → Prop
   | fRestart (s : St W R K Sh) (F : Sh → Prop) :
       s.fl = .wait F → Step s { s with fl := .wait (fun _ => True) }
   | fWaitDone (s : St W R K Sh) (F : Sh → Prop) :
-      s.fl = .wait F → (∀ x, ¬ F x) → Step s { s with fl := .inst (fun _ => False) }
+      s.fl = .wait F → (∀ x, ¬ F x) →
+      Step s { s with fl := .inst (fun _ => False), floor := max s.floor s.fcand }
   | fInst (s : St W R K Sh) (D : K → Prop) (k : K) (lw : K → Option Nat) :
       s.fl = .inst D → ¬ D k → NewLower s k lw →
       Step s { s with fl := .inst (fun x => x = k ∨ D x), lower := lw }
   | fDone (s : St W R K Sh) (D : K → Prop) :
       s.fl = .inst D → (∀ k, D k) → Step s { s with fl := .drop }
   | fDrop (s : St W R K Sh) : s.fl = .drop → Step s { s with fl := .idle, lo := s.lo + 1 }
+  /- A reclaim grace period: the same flip and drain, with no install after
+  it; at its end the floor moves up to the watermark as it was at the flip. -/
+  | fRStart (s : St W R K Sh) : s.fl = .idle →
+      Step s { s with fl := .rwait (fun _ => True), epoch := s.epoch + 1, fcand := s.visible }
+  | fRScan (s : St W R K Sh) (F : Sh → Prop) (sh : Sh) :
+      s.fl = .rwait F →
+      (∀ r, (s.r r).ph.isCounted → par (s.r r).e = par (s.epoch - 1) → (s.r r).sh ≠ sh) →
+      Step s { s with fl := .rwait (fun x => x ≠ sh ∧ F x) }
+  | fRRestart (s : St W R K Sh) (F : Sh → Prop) :
+      s.fl = .rwait F → Step s { s with fl := .rwait (fun _ => True) }
+  | fRDone (s : St W R K Sh) (F : Sh → Prop) :
+      s.fl = .rwait F → (∀ x, ¬ F x) →
+      Step s { s with fl := .idle, floor := max s.floor s.fcand }
 
 def Init (s : St W R K Sh) : Prop :=
   (∀ w, (s.w w).ph = .idle) ∧ (∀ r, (s.r r).ph = .idle) ∧ s.rot = .idle ∧ s.fl = .idle ∧
   s.clock = 0 ∧ s.visible = 0 ∧ s.retMax = 0 ∧ s.epoch = 0 ∧ s.act = 0 ∧ s.lo = 0 ∧
-  (∀ g k h, ¬ s.mem g k h) ∧ (∀ k, s.lower k = none) ∧ (∀ k h, ¬ s.hist k h)
+  s.floor = 0 ∧ s.fcand = 0 ∧
+  (∀ g k h, ¬ s.mem g k h) ∧ (∀ g k h, ¬ s.gone g k h) ∧
+  (∀ k, s.lower k = none) ∧ (∀ k h, ¬ s.hist k h)
 
 inductive Reach : St W R K Sh → Prop
   | init (s : St W R K Sh) : Init s → Reach s
   | step (s s' : St W R K Sh) : Reach s → Step s s' → Reach s'
 
 /-! ## The invariant -/
+
+/-- A commit wait in progress. Its HLC has been taken; every writer applying
+whose slot it is done with is newer; and the writer whose slot it is waiting
+on, if applying, still has the HLC it found there or is newer. -/
+def ScanOK (s : St W R K Sh) (w : W) : Prop :=
+  (s.w w).h ≤ s.clock ∧
+  (∀ x, (s.w x).ph = .applying → (s.w w).scanned x → (s.w w).h < (s.w x).h) ∧
+  (∀ x hx, (s.w w).wo = some (x, hx) → (s.w x).ph = .applying →
+    (s.w x).h = hx ∨ (s.w w).h < (s.w x).h)
+
+/-- A commit wait is undisturbed by a step that leaves its writer alone,
+moves the clock forward, and makes no writer newly applying. -/
+theorem scan_tr {s s' : St W R K Sh} {w : W} (hsc : ScanOK s w) (hw : s'.w w = s.w w)
+    (hc : s.clock ≤ s'.clock)
+    (hap : ∀ x, (s'.w x).ph = .applying → (s.w x).ph = .applying ∧ (s'.w x).h = (s.w x).h) :
+    ScanOK s' w := by
+  obtain ⟨a, b, c⟩ := hsc
+  refine ⟨by rw [hw]; omega, fun x hx hs => ?_, fun x hx ho hx' => ?_⟩
+  · obtain ⟨p, q⟩ := hap x hx; rw [hw] at hs ⊢; rw [q]; exact b x p hs
+  · obtain ⟨p, q⟩ := hap x hx'; rw [hw] at ho ⊢; rw [q]; exact c x hx ho p
 
 structure Inv (s : St W R K Sh) : Prop where
   vis_clock : s.visible ≤ s.clock
@@ -297,11 +379,7 @@ structure Inv (s : St W R K Sh) : Prop where
   `h - 1`, is at or above it). -/
   pend_h : ∀ w, (s.w w).ph = .applying → s.visible < (s.w w).h ∧ (s.w w).h ≤ s.clock
   pend_hist : ∀ w k, (s.w w).ph = .applying → (s.w w).rem k → s.hist k (s.w w).h
-  /-- A watermark computation in progress: each applying writer whose slot
-  it has read is covered by the clock it read or by the least reservation. -/
-  scan_inv : ∀ w, (s.w w).ph = .scan → (s.w w).wt ≤ s.clock ∧
-    ∀ x, (s.w x).ph = .applying → (s.w w).scanned x →
-      ((s.w w).wt < (s.w x).h ∨ ∃ m, (s.w w).wm = some m ∧ m < (s.w x).h)
+  scan_inv : ∀ w, (s.w w).ph = .scan → ScanOK s w
   mem_hist : ∀ g k h, s.mem g k h → s.hist k h ∧ h ≤ s.clock ∧ g ≤ s.act
   /-- A write that has taken its HLC is in a memtable, or still being
   applied. -/
@@ -325,7 +403,7 @@ structure Inv (s : St W R K Sh) : Prop where
   /-- A reader past its check registered in this epoch, or in the last one
   and its shard has still to be read by the grace period in progress. -/
   passed_e : ∀ r, (s.r r).ph.isPassed →
-    (s.r r).e = s.epoch ∨ ((s.r r).e + 1 = s.epoch ∧ ∃ F, s.fl = .wait F ∧ F (s.r r).sh)
+    (s.r r).e = s.epoch ∨ ((s.r r).e + 1 = s.epoch ∧ ∃ F, s.fl.waits F ∧ F (s.r r).sh)
   /-- During a grace period and the install after it, a reader registered in
   the current epoch has a snapshot covering the generation being flushed. -/
   grace_cur : ∀ r, (s.r r).ph.hasS → (s.r r).e = s.epoch → s.fl.grace →
@@ -338,6 +416,15 @@ structure Inv (s : St W R K Sh) : Prop where
   ready_v : ∀ r, (s.r r).ph = .ready → (s.r r).vlo ≤ s.lo ∧ (s.r r).vlo ≤ (s.r r).vact ∧
     ∀ g k h, (s.r r).vact < g → s.mem g k h → (s.r r).S < h
   lk_ok : ∀ r k res, (s.r r).ph = .ready → (s.r r).lk = some (k, res) → s.Newest k (s.r r).S res
+  /-- A dropped version has a newer one in its memtable, kept, at or below
+  the floor. -/
+  gone_ok : ∀ g k h, s.gone g k h → ∃ h', s.mem g k h' ∧ ¬ s.gone g k h' ∧ h < h' ∧ s.Floor h'
+  /-- The floor is at or below the watermark and every snapshot held. -/
+  floor_ok : s.Floor s.floor
+  /-- The candidate is at or below the watermark, and the snapshot of every
+  reader registered in the current epoch: those registered after the flip. -/
+  cand_vis : s.fcand ≤ s.visible
+  cand_cur : ∀ r, (s.r r).ph.hasS → (s.r r).e = s.epoch → s.fcand ≤ (s.r r).S
 
 /-! ## A lookup returns what the key held at the snapshot -/
 
@@ -359,34 +446,46 @@ theorem hist_applied {s : St W R K Sh} (hi : Inv s) {r : R} (hr : (s.r r).ph.has
     have := (hi.snap_le r hr).1
     omega
 
+/-- A version of `k` at or below a held snapshot is, or has a newer one,
+kept and still at or below the snapshot, in the same memtable. -/
+theorem kept_above {s : St W R K Sh} (hi : Inv s) {r : R} (hr : (s.r r).ph.hasS)
+    {g : Nat} {k : K} {h : Nat} (hm : s.mem g k h) (hle : h ≤ (s.r r).S) :
+    ∃ h', h ≤ h' ∧ s.Vis g k (s.r r).S h' := by
+  by_cases hg : s.gone g k h
+  · obtain ⟨h', hm', hng, hlt, _, hS⟩ := hi.gone_ok g k h hg
+    exact ⟨h', Nat.le_of_lt hlt, hm', hng, hS r hr⟩
+  · exact ⟨h, Nat.le_refl _, hm, hg, hle⟩
+
 theorem lookup_newest {s : St W R K Sh} (hi : Inv s) {r : R} (hr : (s.r r).ph = .ready)
     {k : K} {res : Option Nat}
     (hl : s.Lookup (s.r r).vlo (s.r r).vact (s.r r).S k res) : s.Newest k (s.r r).S res := by
   have hS : (s.r r).ph.hasS := by rw [hr]; trivial
   obtain ⟨hvlo, _, habove⟩ := hi.ready_v r hr
-  -- where a visible write is: in a generation of the loaded version, or below it
+  -- where a visible write is: in a generation of the loaded version, or
+  -- below it, with a version at least as new still kept there
   have place : ∀ h', s.hist k h' → h' ≤ (s.r r).S →
-      ∃ g', s.mem g' k h' ∧ g' ≤ (s.r r).vact := by
+      ∃ g' h'', s.mem g' k h' ∧ g' ≤ (s.r r).vact ∧ h' ≤ h'' ∧ s.Vis g' k (s.r r).S h'' := by
     intro h' hh hle
     obtain ⟨g', hm⟩ := hist_applied hi hS hh hle
-    refine ⟨g', hm, ?_⟩
+    obtain ⟨h'', hge, hv⟩ := kept_above hi hS hm hle
+    refine ⟨g', h'', hm, ?_, hge, hv⟩
     by_cases hg : (s.r r).vact < g'
     · have := habove g' k h' hg hm; omega
     · omega
-  rcases hl with ⟨g, h, hg1, hg2, ⟨hm, hhS⟩, hmax, hnone, rfl⟩ | ⟨hnone, hres⟩
+  rcases hl with ⟨g, h, hg1, hg2, ⟨hm, _, hhS⟩, hmax, hnone, rfl⟩ | ⟨hnone, hres⟩
   · refine ⟨(hi.mem_hist g k h hm).1, hhS, ?_⟩
     intro h' hh hle
-    obtain ⟨g', hm', hg'⟩ := place h' hh hle
+    obtain ⟨g', h'', hm', hg', hge, hv''⟩ := place h' hh hle
     rcases Nat.lt_trichotomy g' g with hlt | heq | hgt
     · exact Nat.le_of_lt (hi.gen_order g' k h' g k h hm' hm hlt)
-    · subst heq; exact hmax h' ⟨hm', hle⟩
-    · exact absurd ⟨hm', hle⟩ (hnone g' h' hgt hg')
+    · subst heq; have := hmax h'' hv''; omega
+    · exact absurd hv'' (hnone g' h'' hgt hg')
   · -- nothing in the loaded memtables: what is visible is below vlo
     have below : ∀ h', s.hist k h' → h' ≤ (s.r r).S → s.Inst k h' := by
       intro h' hh hle
-      obtain ⟨g', hm', hg'⟩ := place h' hh hle
+      obtain ⟨g', h'', hm', hg', _, hv''⟩ := place h' hh hle
       by_cases hlo : (s.r r).vlo ≤ g'
-      · exact absurd ⟨hm', hle⟩ (hnone g' h' hlo hg')
+      · exact absurd hv'' (hnone g' h'' hlo hg')
       · exact Or.inl ⟨g', by omega, hm'⟩
     subst hres
     cases hlow : s.lower k with
@@ -422,17 +521,6 @@ theorem Inv.started_lt {s : St W R K Sh} (hi : Inv s) {g : Nat} (h : s.Started g
   · have := hi.lo_act.1; omega
   · exact hi.lo_act.2 (FPh.installing_busy h)
 
-theorem minv_le_wt (t : Nat) (o : Option Nat) : minv t o ≤ t := by
-  cases o <;> simp [minv]; omega
-
-theorem minv_le_m (t m : Nat) : minv t (some m) ≤ m := by simp [minv]; omega
-
-theorem minO_le (o : Option Nat) (p : Nat) : ∃ m, minO o p = some m ∧ m ≤ p := by
-  cases o <;> simp [minO]; omega
-
-theorem minO_le_old (m p : Nat) : ∃ m', minO (some m) p = some m' ∧ m' ≤ m := by
-  simp [minO]; omega
-
 /-- Lookups already answered stay right while new writes come in above every
 snapshot. -/
 theorem newest_extend {s s' : St W R K Sh} {k : K} {S : Nat} {res : Option Nat}
@@ -463,9 +551,9 @@ theorem inv_wStart {s : St W R K Sh} (hi : Inv s) (w0 : W) (ks : K → Prop)
     pend_hist := fun w k hw hr => by
       obtain ⟨e, hw⟩ := ap w hw; simp only [set_ne _ _ e] at hr ⊢; exact hi.pend_hist w k hw hr
     scan_inv := fun w hw => by
-      obtain ⟨e, hw⟩ := sc w hw; simp only [set_ne _ _ e]
-      refine ⟨(hi.scan_inv w hw).1, fun x hx hsc => ?_⟩
-      obtain ⟨ex, hx⟩ := ap x hx; simp only [set_ne _ _ ex]; exact (hi.scan_inv w hw).2 x hx hsc
+      obtain ⟨e, hw⟩ := sc w hw
+      exact scan_tr (hi.scan_inv w hw) (set_ne _ _ e) (Nat.le_refl _) fun x hx => by
+        obtain ⟨ex, hx⟩ := ap x hx; simp only [set_ne _ _ ex]; exact ⟨hx, trivial⟩
     hist_done := fun k h hh => by
       rcases hi.hist_done k h hh with A | ⟨w, hw, hwh, hr⟩
       · exact Or.inl A
@@ -501,12 +589,17 @@ theorem inv_wReserve {s : St W R K Sh} (hi : Inv s) (w0 : W) (h1 : (s.w w0).ph =
   · by_cases e : w = w0
     · subst e; simp at hr ⊢; simp [hr]
     · simp only [set_ne _ _ e] at hw hr ⊢; exact Or.inl (hi.pend_hist w k hw hr)
-  · have e : w ≠ w0 := by intro e; subst e; simp at hw
-    simp only [set_ne _ _ e] at hw ⊢
-    refine ⟨by have := (hi.scan_inv w hw).1; simp; omega, fun x hx hsc => ?_⟩
-    by_cases ex : x = w0
-    · subst ex; simp; left; have := (hi.scan_inv w hw).1; omega
-    · simp only [set_ne _ _ ex] at hx ⊢; exact (hi.scan_inv w hw).2 x hx hsc
+  · -- The new HLC, clock + 1, is above every commit wait's.
+    have e : w ≠ w0 := by intro e; subst e; simp at hw
+    simp only [set_ne _ _ e] at hw
+    obtain ⟨a, b, c⟩ := hi.scan_inv w hw
+    refine ⟨by simp only [set_ne _ _ e]; omega, fun x hx hsc => ?_, fun x hx ho hx' => ?_⟩
+    · by_cases ex : x = w0
+      · subst ex; simp only [set_ne _ _ e, set_same]; omega
+      · simp only [set_ne _ _ ex, set_ne _ _ e] at hx hsc ⊢; exact b x hx hsc
+    · by_cases ex : x = w0
+      · subst ex; simp only [set_ne _ _ e, set_same]; right; omega
+      · simp only [set_ne _ _ ex, set_ne _ _ e] at hx' ho ⊢; exact c x hx ho hx'
   · obtain ⟨a, b, c⟩ := hi.mem_hist g k h hm; exact ⟨Or.inl a, by simp; omega, c⟩
   · rcases hh with hh | ⟨hk, rfl⟩
     · rcases hi.hist_done k h hh with A | ⟨w, hw, hwh, hr⟩
@@ -570,16 +663,18 @@ theorem inv_wApply {s : St W R K Sh} (hi : Inv s) (w0 : W) (k0 : K)
     lower_none := fun k hl h' hin => hi.lower_none k hl h' ((inst_iff k h').1 hin)
     grace_cur := fun r hr he hg k h hm => ?_
     grace_all := fun r hr g k h hst hm => ?_
-    ready_v := fun r hr => ?_ }
+    ready_v := fun r hr => ?_
+    gone_ok := fun g k h hg => by
+      obtain ⟨h', a, b, c, d⟩ := hi.gone_ok g k h hg
+      exact ⟨h', Or.inl a, b, c, d⟩ }
   · simp only [ph] at hw; simp only [hh]
     by_cases e : w = w0
     · subst e; simp at hr; exact hi.pend_hist w k hw hr.2
     · simp only [set_ne _ _ e] at hr; exact hi.pend_hist w k hw hr
   · simp only [ph] at hw
     have e : w ≠ w0 := by intro e; subst e; rw [h1] at hw; cases hw
-    simp only [set_ne _ _ e]
-    refine ⟨(hi.scan_inv w hw).1, fun x hx hsc => ?_⟩
-    simp only [ph] at hx; simp only [hh]; exact (hi.scan_inv w hw).2 x hx hsc
+    exact scan_tr (hi.scan_inv w hw) (set_ne _ _ e) (Nat.le_refl _) fun x hx => by
+      simp only [ph] at hx; exact ⟨hx, hh x⟩
   · rcases hm with hm | ⟨rfl, rfl, rfl⟩
     · exact hi.mem_hist g k h hm
     · exact ⟨nhist, p0.2, Nat.le_refl _⟩
@@ -617,11 +712,50 @@ theorem inv_wApply {s : St W R K Sh} (hi : Inv s) (w0 : W) (k0 : K)
     · exact c g k h hg hm
     · have := (hi.snap_le r (by rw [hr]; trivial)).1; dsimp only at *; omega
 
+/-- The writer-record changes of a commit wait: they leave every other
+writer, and make no writer applying. -/
+theorem scan_other {s : St W R K Sh} {w0 : W} {v : Wr W K} (hv : v.ph ≠ .applying) :
+    ∀ x, (set s.w w0 v x).ph = .applying → (s.w x).ph = .applying ∧ (set s.w w0 v x).h = (s.w x).h := by
+  intro x hx; by_cases e : x = w0
+  · subst e; simp at hx; exact absurd hx hv
+  · simp only [set_ne _ _ e] at hx ⊢; exact ⟨hx, trivial⟩
+
+/-- The fields of `Inv` about writers, for a step that changes writer `w0`
+to `v`, which is not applying and holds no stripe, and whose own commit wait
+`hsc` checks; `Inv` checks every other. -/
+theorem inv_wself {s : St W R K Sh} (hi : Inv s) (w0 : W) (v : Wr W K)
+    (h0 : (s.w w0).ph ≠ .applying) (hv : v.ph ≠ .applying) (hvh : ¬ v.holds)
+    (hsc : v.ph = .scan → ScanOK { s with w := set s.w w0 v } w0) :
+    Inv { s with w := set s.w w0 v } := by
+  have ap := scan_other (s := s) (w0 := w0) hv
+  refine { hi with
+    pend_h := fun w hw => by
+      obtain ⟨hw', hh⟩ := ap w hw; rw [hh]; exact hi.pend_h w hw'
+    pend_hist := fun w k hw hr => by
+      have e : w ≠ w0 := by intro e; subst e; simp at hw; exact hv hw
+      simp only [set_ne _ _ e] at hw hr ⊢; exact hi.pend_hist w k hw hr
+    scan_inv := fun w hw => ?_
+    hist_done := fun k h hh => ?_
+    pend_newer := fun w hw => by
+      obtain ⟨hw', hh⟩ := ap w hw; rw [hh]; exact hi.pend_newer w hw'
+    rot_quiet := fun h w hw => ?_ }
+  · by_cases e : w = w0
+    · subst e; simp at hw; exact hsc hw
+    · simp only [set_ne _ _ e] at hw
+      exact scan_tr (hi.scan_inv w hw) (set_ne _ _ e) (Nat.le_refl _) ap
+  · rcases hi.hist_done k h hh with A | ⟨w, hw, hwh, hr⟩
+    · exact Or.inl A
+    · have e : w ≠ w0 := by intro e; subst e; exact h0 hw
+      exact Or.inr ⟨w, by simp only [set_ne _ _ e]; exact ⟨hw, hwh, hr⟩⟩
+  · by_cases e : w = w0
+    · subst e; simp at hw; exact hvh hw
+    · simp only [set_ne _ _ e] at hw; exact hi.rot_quiet h w hw
+
 theorem inv_wFinish {s : St W R K Sh} (hi : Inv s) (w0 : W)
     (h1 : (s.w w0).ph = .applying) (h2 : ∀ k, ¬ (s.w w0).rem k) :
     Inv { s with w := set s.w w0 { s.w w0 with
-        ph := .scan, wt := s.clock, wm := none, scanned := fun _ => False } } := by
-  have ap : ∀ w, (set s.w w0 { s.w w0 with ph := .scan, wt := s.clock, wm := none, scanned := fun _ => False } w).ph = .applying →
+        ph := .scan, wo := none, scanned := fun _ => False } } := by
+  have ap : ∀ w, (set s.w w0 { s.w w0 with ph := .scan, wo := none, scanned := fun _ => False } w).ph = .applying →
       w ≠ w0 ∧ (s.w w).ph = .applying := by
     intro w hw; by_cases e : w = w0
     · subst e; simp at hw
@@ -637,10 +771,11 @@ theorem inv_wFinish {s : St W R K Sh} (hi : Inv s) (w0 : W)
       obtain ⟨e, hw⟩ := ap w hw; simp only [set_ne _ _ e]; exact hi.pend_newer w hw
     rot_quiet := fun h w hw => ?_ }
   · by_cases e : w = w0
-    · subst e; simp
-    · simp only [set_ne _ _ e] at hw ⊢
-      refine ⟨(hi.scan_inv w hw).1, fun x hx hsc => ?_⟩
-      obtain ⟨ex, hx⟩ := ap x hx; simp only [set_ne _ _ ex]; exact (hi.scan_inv w hw).2 x hx hsc
+    · subst e
+      refine ⟨by simp; exact (hi.pend_h w h1).2, fun x _ hsc => by simp at hsc, fun x hx ho => by simp at ho⟩
+    · simp only [set_ne _ _ e] at hw
+      exact scan_tr (hi.scan_inv w hw) (set_ne _ _ e) (Nat.le_refl _) fun x hx => by
+        obtain ⟨ex, hx⟩ := ap x hx; simp only [set_ne _ _ ex]; exact ⟨hx, trivial⟩
   · rcases hi.hist_done k h hh with A | ⟨w, hw, hwh, hr⟩
     · exact Or.inl A
     · have e : w ≠ w0 := by intro e; subst e; exact h2 k hr
@@ -649,68 +784,68 @@ theorem inv_wFinish {s : St W R K Sh} (hi : Inv s) (w0 : W)
     · subst e; simp [Wr.holds] at hw
     · simp only [set_ne _ _ e] at hw; exact hi.rot_quiet h w hw
 
-theorem inv_wScan {s : St W R K Sh} (hi : Inv s) (w0 x0 : W)
-    (h1 : (s.w w0).ph = .scan) (_h2 : ¬ (s.w w0).scanned x0) :
+theorem inv_wSkip {s : St W R K Sh} (hi : Inv s) (w0 x0 : W)
+    (h1 : (s.w w0).ph = .scan) (_h2 : (s.w w0).wo = none)
+    (h3 : ¬ ((s.w x0).ph = .applying ∧ (s.w x0).h ≤ (s.w w0).h)) :
     Inv { s with w := set s.w w0 { s.w w0 with
-        wm := if (s.w x0).ph = .applying then minO (s.w w0).wm ((s.w x0).h - 1) else (s.w w0).wm,
         scanned := fun y => y = x0 ∨ (s.w w0).scanned y } } := by
-  have ph : ∀ w, (set s.w w0 { s.w w0 with
-        wm := if (s.w x0).ph = .applying then minO (s.w w0).wm ((s.w x0).h - 1) else (s.w w0).wm,
-        scanned := fun y => y = x0 ∨ (s.w w0).scanned y } w).ph = (s.w w).ph ∧
-      (set s.w w0 { s.w w0 with
-        wm := if (s.w x0).ph = .applying then minO (s.w w0).wm ((s.w x0).h - 1) else (s.w w0).wm,
-        scanned := fun y => y = x0 ∨ (s.w w0).scanned y } w).h = (s.w w).h ∧
-      (set s.w w0 { s.w w0 with
-        wm := if (s.w x0).ph = .applying then minO (s.w w0).wm ((s.w x0).h - 1) else (s.w w0).wm,
-        scanned := fun y => y = x0 ∨ (s.w w0).scanned y } w).rem = (s.w w).rem := by
-    intro w; by_cases e : w = w0
-    · subst e; simp
-    · simp only [set_ne _ _ e]; simp
-  refine { hi with
-    pend_h := fun w hw => by simp only [(ph w).1] at hw; simp only [(ph w).2.1]; exact hi.pend_h w hw
-    pend_hist := fun w k hw hr => by
-      simp only [(ph w).1] at hw; simp only [(ph w).2.2] at hr; simp only [(ph w).2.1]
-      exact hi.pend_hist w k hw hr
-    scan_inv := fun w hw => ?_
-    hist_done := fun k h hh => ?_
-    pend_newer := fun w hw => by
-      simp only [(ph w).1] at hw; simp only [(ph w).2.1]; exact hi.pend_newer w hw
-    rot_quiet := fun h w => by simp only [Wr.holds, (ph w).1]; exact hi.rot_quiet h w }
-  · simp only [(ph w).1] at hw
-    by_cases e : w = w0
-    · subst e
-      simp only [set_same]
-      refine ⟨(hi.scan_inv w h1).1, fun x hx hsc => ?_⟩
-      simp only [(ph x).1] at hx; simp only [(ph x).2.1]
-      have hx0 := (hi.pend_h x hx).1
-      rcases hsc with rfl | hsc
-      · simp only [hx, ite_true]
-        obtain ⟨m, hm, hle⟩ := minO_le (s.w w).wm ((s.w x).h - 1)
-        exact Or.inr ⟨m, hm, by omega⟩
-      · rcases (hi.scan_inv w h1).2 x hx hsc with h | ⟨m, hm, hlt⟩
-        · exact Or.inl h
-        · right
-          split
-          · rw [hm]; obtain ⟨m', h', hle⟩ := minO_le_old m ((s.w x0).h - 1); exact ⟨m', h', by omega⟩
-          · exact ⟨m, hm, hlt⟩
-    · simp only [set_ne _ _ e]
-      refine ⟨(hi.scan_inv w hw).1, fun x hx hsc => ?_⟩
-      simp only [(ph x).1] at hx; simp only [(ph x).2.1]; exact (hi.scan_inv w hw).2 x hx hsc
-  · rcases hi.hist_done k h hh with A | ⟨w, hw, hwh, hr⟩
-    · exact Or.inl A
-    · exact Or.inr ⟨w, by simp only [(ph w).1, (ph w).2.1, (ph w).2.2]; exact ⟨hw, hwh, hr⟩⟩
+  obtain ⟨a, b, c⟩ := hi.scan_inv w0 h1
+  refine inv_wself hi w0 _ (by rw [h1]; simp) (by simp [h1]) (by simp [Wr.holds, h1]) fun _ => ?_
+  refine ⟨by simp; exact a, fun x hx hsc => ?_, fun x hx ho hx' => ?_⟩
+  · have ex : x ≠ w0 := by intro e; subst e; simp [h1] at hx
+    simp only [set_ne _ _ ex, set_same] at hx hsc ⊢
+    rcases hsc with rfl | hsc
+    · have : ¬ (s.w x).h ≤ (s.w w0).h := fun h => h3 ⟨hx, h⟩
+      omega
+    · exact b x hx hsc
+  · have ex : x ≠ w0 := by intro e; subst e; simp [h1] at hx'
+    simp only [set_ne _ _ ex, set_same] at hx' ho ⊢; exact c x hx ho hx'
+
+theorem inv_wFound {s : St W R K Sh} (hi : Inv s) (w0 x0 : W)
+    (h1 : (s.w w0).ph = .scan) (_h2 : (s.w w0).wo = none)
+    (_h3 : (s.w x0).ph = .applying) (_h4 : (s.w x0).h ≤ (s.w w0).h) :
+    Inv { s with w := set s.w w0 { s.w w0 with wo := some (x0, (s.w x0).h) } } := by
+  obtain ⟨a, b, _⟩ := hi.scan_inv w0 h1
+  have ex0 : x0 ≠ w0 := by intro e; subst e; rw [h1] at _h3; cases _h3
+  refine inv_wself hi w0 _ (by rw [h1]; simp) (by simp [h1]) (by simp [Wr.holds, h1]) fun _ => ?_
+  refine ⟨by simp; exact a, fun x hx hsc => ?_, fun x hx ho hx' => ?_⟩
+  · have ex : x ≠ w0 := by intro e; subst e; simp [h1] at hx
+    simp only [set_ne _ _ ex, set_same] at hx hsc ⊢; exact b x hx hsc
+  · simp only [set_same] at ho
+    obtain ⟨rfl, rfl⟩ := ho
+    simp only [set_ne _ _ ex0, set_same]; exact Or.inl trivial
+
+theorem inv_wChanged {s : St W R K Sh} (hi : Inv s) (w0 x0 : W) (hx0 : Nat)
+    (h1 : (s.w w0).ph = .scan) (h2 : (s.w w0).wo = some (x0, hx0))
+    (h3 : ¬ ((s.w x0).ph = .applying ∧ (s.w x0).h = hx0)) :
+    Inv { s with w := set s.w w0 { s.w w0 with
+        wo := none, scanned := fun y => y = x0 ∨ (s.w w0).scanned y } } := by
+  obtain ⟨a, b, c⟩ := hi.scan_inv w0 h1
+  refine inv_wself hi w0 _ (by rw [h1]; simp) (by simp [h1]) (by simp [Wr.holds, h1]) fun _ => ?_
+  refine ⟨by simp; exact a, fun x hx hsc => ?_, fun x hx ho _ => by simp at ho⟩
+  have ex : x ≠ w0 := by intro e; subst e; simp [h1] at hx
+  simp only [set_ne _ _ ex, set_same] at hx hsc ⊢
+  rcases hsc with rfl | hsc
+  · rcases c x hx0 h2 hx with h | h
+    · exact absurd ⟨hx, h⟩ h3
+    · exact h
+  · exact b x hx hsc
+
+theorem inv_wEarly {s : St W R K Sh} (hi : Inv s) (w0 : W)
+    (h1 : (s.w w0).ph = .scan) (_h2 : (s.w w0).h ≤ s.visible) :
+    Inv { s with w := set s.w w0 { s.w w0 with ph := .wait } } :=
+  inv_wself hi w0 _ (by rw [h1]; simp) (by simp) (by simp [Wr.holds]) fun h => by simp at h
 
 theorem inv_wPub {s : St W R K Sh} (hi : Inv s) (w0 : W)
-    (h1 : (s.w w0).ph = .scan) (h2 : ∀ x, (s.w w0).scanned x) :
+    (h1 : (s.w w0).ph = .scan) (_h2 : (s.w w0).wo = none) (h3 : ∀ x, (s.w w0).scanned x) :
     Inv { s with w := set s.w w0 { s.w w0 with ph := .wait },
-                 visible := max s.visible (minv (s.w w0).wt (s.w w0).wm) } := by
+                 visible := max s.visible (s.w w0).h } := by
   have ap : ∀ w, (set s.w w0 { s.w w0 with ph := .wait } w).ph = .applying →
       w ≠ w0 ∧ (s.w w).ph = .applying := by
     intro w hw; by_cases e : w = w0
     · subst e; simp at hw
     · simp only [set_ne _ _ e] at hw; exact ⟨e, hw⟩
-  have wt0 := (hi.scan_inv w0 h1).1
-  have mle := minv_le_wt (s.w w0).wt (s.w w0).wm
+  obtain ⟨hc, b, _⟩ := hi.scan_inv w0 h1
   have vc := hi.vis_clock
   refine { hi with
     vis_clock := by (try dsimp only); omega
@@ -726,16 +861,22 @@ theorem inv_wPub {s : St W R K Sh} (hi : Inv s) (w0 : W)
     swap_clock := fun h => by have := hi.swap_clock h; (try dsimp only); omega
     frozen_vis := fun g k h hg hm => by have := hi.frozen_vis g k h hg hm; (try dsimp only); omega
     grace_cur := fun r hr he hg k h hm => hi.grace_cur r hr he hg k h hm
-    snap_le := fun r hr => by have := hi.snap_le r hr; (try dsimp only); omega }
-  · obtain ⟨e, hw⟩ := ap w hw; simp only [set_ne _ _ e]
+    snap_le := fun r hr => by have := hi.snap_le r hr; (try dsimp only); omega
+    gone_ok := fun g k h hg => by
+      obtain ⟨h', a, b, c, d1, d2⟩ := hi.gone_ok g k h hg
+      exact ⟨h', a, b, c, by (try dsimp only); omega, d2⟩
+    floor_ok := ⟨by have := hi.floor_ok.1; (try dsimp only); omega, hi.floor_ok.2⟩
+    cand_vis := by have := hi.cand_vis; (try dsimp only); omega }
+  · -- Every writer still applying is newer than this one: the watermark
+    -- passes none of them.
+    obtain ⟨e, hw⟩ := ap w hw; simp only [set_ne _ _ e]
     have := hi.pend_h w hw
-    rcases (hi.scan_inv w0 h1).2 w hw (h2 w) with h | ⟨m, hm, hlt⟩
-    · (try dsimp only); omega
-    · have := minv_le_m (s.w w0).wt m; rw [← hm] at this; (try dsimp only); omega
+    have := b w hw (h3 w)
+    (try dsimp only); omega
   · have e : w ≠ w0 := by intro e; subst e; simp at hw
-    simp only [set_ne _ _ e] at hw ⊢
-    refine ⟨(hi.scan_inv w hw).1, fun x hx hsc => ?_⟩
-    obtain ⟨ex, hx⟩ := ap x hx; simp only [set_ne _ _ ex]; exact (hi.scan_inv w hw).2 x hx hsc
+    simp only [set_ne _ _ e] at hw
+    exact scan_tr (hi.scan_inv w hw) (set_ne _ _ e) (Nat.le_refl _) fun x hx => by
+      obtain ⟨ex, hx⟩ := ap x hx; simp only [set_ne _ _ ex]; exact ⟨hx, trivial⟩
   · rcases hi.hist_done k h hh with A | ⟨w, hw, hwh, hr⟩
     · exact Or.inl A
     · have e : w ≠ w0 := by intro e; subst e; rw [h1] at hw; cases hw
@@ -765,9 +906,9 @@ theorem inv_wRet {s : St W R K Sh} (hi : Inv s) (w0 : W)
     rot_quiet := fun h w hw => ?_
     snap_le := fun r hr => hi.snap_le r hr }
   · have e : w ≠ w0 := by intro e; subst e; simp at hw
-    simp only [set_ne _ _ e] at hw ⊢
-    refine ⟨(hi.scan_inv w hw).1, fun x hx hsc => ?_⟩
-    obtain ⟨ex, hx⟩ := ap x hx; simp only [set_ne _ _ ex]; exact (hi.scan_inv w hw).2 x hx hsc
+    simp only [set_ne _ _ e] at hw
+    exact scan_tr (hi.scan_inv w hw) (set_ne _ _ e) (Nat.le_refl _) fun x hx => by
+      obtain ⟨ex, hx⟩ := ap x hx; simp only [set_ne _ _ ex]; exact ⟨hx, trivial⟩
   · rcases hi.hist_done k h hh with A | ⟨w, hw, hwh, hr⟩
     · exact Or.inl A
     · have e : w ≠ w0 := by intro e; subst e; rw [h1] at hw; cases hw
@@ -782,16 +923,48 @@ theorem inv_wRet {s : St W R K Sh} (hi : Inv s) (w0 : W)
 `r0`: reader `r0` is checked by `h0`; every other reader by `hi`. -/
 theorem inv_reader {s : St W R K Sh} (hi : Inv s) (r0 : R) (v : Rd K Sh)
     (he : (v.ph.isCounted ∨ v.ph = .loaded) → v.e ≤ s.epoch)
-    (hp : v.ph.isPassed → v.e = s.epoch ∨ (v.e + 1 = s.epoch ∧ ∃ F, s.fl = .wait F ∧ F v.sh))
+    (hp : v.ph.isPassed → v.e = s.epoch ∨ (v.e + 1 = s.epoch ∧ ∃ F, s.fl.waits F ∧ F v.sh))
     (hgc : v.ph.hasS → v.e = s.epoch → s.fl.grace → ∀ k h, s.mem s.lo k h → h ≤ v.S)
     (hga : v.ph.hasS → ∀ g k h, s.Started g → s.mem g k h → h ≤ v.S)
     (hs : v.ph.hasS → v.S ≤ s.visible ∧ v.rmin ≤ v.S)
     (hr : v.ph = .ready → v.vlo ≤ s.lo ∧ v.vlo ≤ v.vact ∧
       ∀ g k h, v.vact < g → s.mem g k h → v.S < h)
-    (hl : ∀ k res, v.ph = .ready → v.lk = some (k, res) → s.Newest k v.S res) :
+    (hl : ∀ k res, v.ph = .ready → v.lk = some (k, res) → s.Newest k v.S res)
+    (hfl : v.ph.hasS → s.visible ≤ v.S ∨ ((s.r r0).ph.hasS ∧ v.S = (s.r r0).S ∧ v.e = (s.r r0).e)) :
     Inv { s with r := set s.r r0 v } := by
   have pick : ∀ r, set s.r r0 v r = (if r = r0 then v else s.r r) := fun _ => rfl
+  have gok : ∀ g k h, s.gone g k h → ∃ h', s.mem g k h' ∧ ¬ s.gone g k h' ∧ h < h' ∧
+      ({ s with r := set s.r r0 v } : St W R K Sh).Floor h' := by
+    intro g k h hg
+    obtain ⟨h', a, b, c, d1, d2⟩ := hi.gone_ok g k h hg
+    refine ⟨h', a, b, c, d1, fun r hr => ?_⟩
+    by_cases e : r = r0
+    · subst e; simp only [set_same] at hr ⊢
+      rcases hfl hr with x | ⟨y, z, _⟩
+      · omega
+      · rw [z]; exact d2 r y
+    · simp only [set_ne _ _ e] at hr ⊢; exact d2 r hr
+  have fok : ({ s with r := set s.r r0 v } : St W R K Sh).Floor s.floor := by
+    refine ⟨hi.floor_ok.1, fun r hr => ?_⟩
+    by_cases e : r = r0
+    · subst e; simp only [set_same] at hr ⊢
+      rcases hfl hr with x | ⟨y, z, _⟩
+      · have := hi.floor_ok.1; omega
+      · rw [z]; exact hi.floor_ok.2 r y
+    · simp only [set_ne _ _ e] at hr ⊢; exact hi.floor_ok.2 r hr
+  have cc : ∀ r, (set s.r r0 v r).ph.hasS → (set s.r r0 v r).e = s.epoch →
+      s.fcand ≤ (set s.r r0 v r).S := by
+    intro r hr he
+    by_cases e : r = r0
+    · subst e; simp only [set_same] at hr he ⊢
+      rcases hfl hr with x | ⟨y, z, ze⟩
+      · have := hi.cand_vis; omega
+      · rw [z]; exact hi.cand_cur r y (by rw [← ze]; exact he)
+    · simp only [set_ne _ _ e] at hr he ⊢; exact hi.cand_cur r hr he
   refine { hi with
+    floor_ok := fok
+    cand_cur := cc
+    gone_ok := gok
     epoch_le := fun r h => ?_
     passed_e := fun r h => ?_
     grace_cur := fun r h => ?_
@@ -813,26 +986,26 @@ theorem inv_rLoad {s : St W R K Sh} (hi : Inv s) (r0 : R) (_h1 : (s.r r0).ph = .
     Inv { s with r := set s.r r0 { s.r r0 with ph := .loaded, e := s.epoch } } :=
   inv_reader hi r0 _ (fun _ => Nat.le_refl _)
     (by simp [RPh.isPassed]) (by simp [RPh.hasS]) (by simp [RPh.hasS]) (by simp [RPh.hasS])
-    (by simp) (by simp)
+    (by simp) (by simp) (by simp [RPh.hasS])
 
 theorem inv_rInc {s : St W R K Sh} (hi : Inv s) (r0 : R) (sh : Sh) (h1 : (s.r r0).ph = .loaded) :
     Inv { s with r := set s.r r0 { s.r r0 with ph := .counted, sh := sh } } :=
   inv_reader hi r0 _ (fun _ => hi.epoch_le r0 (Or.inr h1))
     (by simp [RPh.isPassed]) (by simp [RPh.hasS]) (by simp [RPh.hasS]) (by simp [RPh.hasS])
-    (by simp) (by simp)
+    (by simp) (by simp) (by simp [RPh.hasS])
 
 theorem inv_rOk {s : St W R K Sh} (hi : Inv s) (r0 : R) (h1 : (s.r r0).ph = .counted)
     (h2 : (s.r r0).e = s.epoch) :
     Inv { s with r := set s.r r0 { s.r r0 with ph := .passed } } :=
   inv_reader hi r0 _ (fun _ => hi.epoch_le r0 (Or.inl (by rw [h1]; trivial)))
     (fun _ => Or.inl h2) (by simp [RPh.hasS]) (by simp [RPh.hasS]) (by simp [RPh.hasS])
-    (by simp) (by simp)
+    (by simp) (by simp) (by simp [RPh.hasS])
 
 theorem inv_rFail {s : St W R K Sh} (hi : Inv s) (r0 : R) :
     Inv { s with r := set s.r r0 { s.r r0 with ph := .idle } } :=
   inv_reader hi r0 _ (by simp [RPh.isCounted])
     (by simp [RPh.isPassed]) (by simp [RPh.hasS]) (by simp [RPh.hasS]) (by simp [RPh.hasS])
-    (by simp) (by simp)
+    (by simp) (by simp) (by simp [RPh.hasS])
 
 theorem inv_rSnap {s : St W R K Sh} (hi : Inv s) (r0 : R) (h1 : (s.r r0).ph = .passed) :
     Inv { s with r := set s.r r0 { s.r r0 with ph := .snapped, S := s.visible, rmin := s.retMax } } := by
@@ -842,7 +1015,7 @@ theorem inv_rSnap {s : St W R K Sh} (hi : Inv s) (r0 : R) (h1 : (s.r r0).ph = .p
     (fun _ => hi.passed_e r0 hp)
     (fun _ _ hg k h hm => hi.frozen_vis s.lo k h (hi.lo_act.2 (FPh.grace_busy hg)) hm)
     (fun _ g k h hst hm => hi.frozen_vis g k h (hi.started_lt hst) hm)
-    (fun _ => ⟨Nat.le_refl _, hi.ret_vis⟩) (by simp) (by simp)
+    (fun _ => ⟨Nat.le_refl _, hi.ret_vis⟩) (by simp) (by simp) (fun _ => Or.inl (Nat.le_refl _))
 
 theorem inv_rVer {s : St W R K Sh} (hi : Inv s) (r0 : R) (h1 : (s.r r0).ph = .snapped) :
     Inv { s with r := set s.r r0 { s.r r0 with ph := .ready, vact := s.act, vlo := s.lo, lk := none } } := by
@@ -853,7 +1026,7 @@ theorem inv_rVer {s : St W R K Sh} (hi : Inv s) (r0 : R) (h1 : (s.r r0).ph = .sn
     (fun _ => hi.grace_cur r0 hs) (fun _ => hi.grace_all r0 hs) (fun _ => hi.snap_le r0 hs)
     (fun _ => ⟨Nat.le_refl _, hi.lo_act.1, fun g k h hg hm => by
       have := (hi.mem_hist g k h hm).2.2; simp at hg; omega⟩)
-    (by simp)
+    (by simp) (fun _ => Or.inr ⟨hs, rfl, rfl⟩)
 
 theorem inv_rLook {s : St W R K Sh} (hi : Inv s) (r0 : R) (k0 : K) (res0 : Option Nat)
     (h1 : (s.r r0).ph = .ready) (h2 : s.Lookup (s.r r0).vlo (s.r r0).vact (s.r r0).S k0 res0) :
@@ -866,12 +1039,13 @@ theorem inv_rLook {s : St W R K Sh} (hi : Inv s) (r0 : R) (k0 : K) (res0 : Optio
     (fun _ => hi.ready_v r0 h1)
     (fun k res _ hl => by
       simp at hl; obtain ⟨rfl, rfl⟩ := hl; exact lookup_newest hi h1 h2)
+    (fun _ => Or.inr ⟨hs, rfl, rfl⟩)
 
 theorem inv_rUnreg {s : St W R K Sh} (hi : Inv s) (r0 : R) :
     Inv { s with r := set s.r r0 { s.r r0 with ph := .idle, lk := none } } :=
   inv_reader hi r0 _ (by simp [RPh.isCounted])
     (by simp [RPh.isPassed]) (by simp [RPh.hasS]) (by simp [RPh.hasS]) (by simp [RPh.hasS])
-    (by simp) (by simp)
+    (by simp) (by simp) (by simp [RPh.hasS])
 
 /-! ### The rotator -/
 
@@ -898,7 +1072,12 @@ theorem inv_rtVis {s : St W R K Sh} (hi : Inv s) (h1 : s.rot = .vis) :
     rot_quiet := fun _ => quiet
     swap_clock := fun _ => by dsimp only; omega
     frozen_vis := fun g k h hg hm => by have := hi.frozen_vis g k h hg hm; dsimp only; omega
-    snap_le := fun r hr => by have := hi.snap_le r hr; dsimp only; omega }
+    snap_le := fun r hr => by have := hi.snap_le r hr; dsimp only; omega
+    gone_ok := fun g k h hg => by
+      obtain ⟨h', a, b, c, d1, d2⟩ := hi.gone_ok g k h hg
+      exact ⟨h', a, b, c, by dsimp only; omega, d2⟩
+    floor_ok := ⟨by have := hi.floor_ok.1; dsimp only; omega, hi.floor_ok.2⟩
+    cand_vis := by have := hi.cand_vis; dsimp only; omega }
 
 theorem inv_rtSwap {s : St W R K Sh} (hi : Inv s) (h1 : s.rot = .swap) :
     Inv { s with rot := .rel, act := s.act + 1 } := by
@@ -935,20 +1114,32 @@ theorem started_congr {s s' : St W R K Sh} (hlo : s'.lo = s.lo)
     (hd : s'.fl.installing ↔ s.fl.installing) (g : Nat) : s'.Started g ↔ s.Started g := by
   unfold St.Started; rw [hlo, hd]
 
-/-- A flusher step that changes only `fl` (and maybe the epoch) and keeps
-`done`. -/
-theorem inv_fl {s : St W R K Sh} (hi : Inv s) (fl' : FPh K Sh) (ep : Nat)
+theorem FPh.waits_wait {F G : Sh → Prop} : (FPh.wait F : FPh K Sh).waits G ↔ F = G := by
+  simp [FPh.waits]
+theorem FPh.waits_rwait {F G : Sh → Prop} : (FPh.rwait F : FPh K Sh).waits G ↔ F = G := by
+  simp [FPh.waits]
+
+/-- A flusher step that changes only `fl` and maybe the epoch, the floor
+candidate and the floor, and keeps `done`. -/
+theorem inv_fl {s : St W R K Sh} (hi : Inv s) (fl' : FPh K Sh) (ep fc fo : Nat)
     (hep : s.epoch ≤ ep)
     (hd : ∀ k, fl'.done k ↔ s.fl.done k)
     (hb : fl'.busy → s.lo < s.act)
     (hp : ∀ r, (s.r r).ph.isPassed →
-      (s.r r).e = ep ∨ ((s.r r).e + 1 = ep ∧ ∃ F, fl' = .wait F ∧ F (s.r r).sh))
+      (s.r r).e = ep ∨ ((s.r r).e + 1 = ep ∧ ∃ F, fl'.waits F ∧ F (s.r r).sh))
     (hgc : ∀ r, (s.r r).ph.hasS → (s.r r).e = ep → fl'.grace → ∀ k h, s.mem s.lo k h → h ≤ (s.r r).S)
     (hga : ∀ r, (s.r r).ph.hasS → ∀ g k h,
-      (g < s.lo ∨ (g = s.lo ∧ fl'.installing)) → s.mem g k h → h ≤ (s.r r).S) :
-    Inv { s with fl := fl', epoch := ep } := by
-  have ii := inst_congr (s := s) (s' := { s with fl := fl', epoch := ep }) rfl rfl hd
+      (g < s.lo ∨ (g = s.lo ∧ fl'.installing)) → s.mem g k h → h ≤ (s.r r).S)
+    (hcv : fc ≤ s.visible)
+    (hcc : ∀ r, (s.r r).ph.hasS → (s.r r).e = ep → fc ≤ (s.r r).S)
+    (hfo : s.Floor fo) :
+    Inv { s with fl := fl', epoch := ep, fcand := fc, floor := fo } := by
+  have ii := inst_congr (s := s) (s' := { s with fl := fl', epoch := ep, fcand := fc, floor := fo })
+    rfl rfl hd
   exact { hi with
+    floor_ok := hfo
+    cand_vis := hcv
+    cand_cur := hcc
     lo_act := ⟨hi.lo_act.1, hb⟩
     lower_some := fun k h hl => by
       obtain ⟨a, b⟩ := hi.lower_some k h hl
@@ -961,66 +1152,84 @@ theorem inv_fl {s : St W R K Sh} (hi : Inv s) (fl' : FPh K Sh) (ep : Nat)
 
 theorem inv_fStart {s : St W R K Sh} (hi : Inv s) (h1 : s.fl = .idle) (h2 : s.lo < s.act) :
     Inv { s with fl := .flip } := by
-  have := inv_fl hi .flip s.epoch (Nat.le_refl _) (by rw [h1]; simp [FPh.done]) (fun _ => h2)
+  have := inv_fl hi .flip s.epoch s.fcand s.floor (Nat.le_refl _) (by rw [h1]; simp [FPh.done])
+    (fun _ => h2)
     (fun r hr => by
       rcases hi.passed_e r hr with h | ⟨_, F, hF, _⟩
       · exact Or.inl h
-      · rw [h1] at hF; cases hF)
+      · rw [h1] at hF; simp [FPh.waits] at hF)
     (by simp [FPh.grace])
     (fun r hr g k h hg hm => hi.grace_all r hr g k h (by simp [FPh.installing] at hg; exact Or.inl hg) hm)
+    hi.cand_vis (fun r hr he => hi.cand_cur r hr he) hi.floor_ok
   exact this
 
+/-- No reader holding a snapshot has registered in an epoch not yet begun. -/
+theorem Inv.no_next {s : St W R K Sh} (hi : Inv s) {r : R} (hr : (s.r r).ph.hasS)
+    (he : (s.r r).e = s.epoch + 1) : False := by
+  have := hi.epoch_le r (Or.inl (RPh.passed_counted (RPh.hasS_passed hr))); omega
+
 theorem inv_fFlip {s : St W R K Sh} (hi : Inv s) (h1 : s.fl = .flip) :
-    Inv { s with fl := .wait (fun _ => True), epoch := s.epoch + 1 } :=
-  inv_fl hi _ _ (by omega) (by rw [h1]; simp [FPh.done])
+    Inv { s with fl := .wait (fun _ => True), epoch := s.epoch + 1, fcand := s.visible } := by
+  have := inv_fl hi (.wait (fun _ => True)) (s.epoch + 1) s.visible s.floor (by omega)
+    (by rw [h1]; simp [FPh.done])
     (fun _ => hi.lo_act.2 (by rw [h1]; trivial))
     (fun r hr => by
       rcases hi.passed_e r hr with h | ⟨_, F, hF, _⟩
-      · exact Or.inr ⟨by omega, _, rfl, trivial⟩
-      · rw [h1] at hF; cases hF)
-    (fun r hr he _ => by
-      have := hi.epoch_le r (Or.inl (RPh.passed_counted (RPh.hasS_passed hr))); omega)
+      · exact Or.inr ⟨by omega, _, Or.inl rfl, trivial⟩
+      · rw [h1] at hF; simp [FPh.waits] at hF)
+    (fun r hr he _ => absurd (hi.no_next hr he) id)
     (fun r hr g k h hg hm => hi.grace_all r hr g k h (by simp [FPh.installing] at hg; exact Or.inl hg) hm)
+    (Nat.le_refl _) (fun r hr he => absurd (hi.no_next hr he) id) hi.floor_ok
+  exact this
 
 theorem inv_fScan {s : St W R K Sh} (hi : Inv s) (F : Sh → Prop) (sh : Sh) (h1 : s.fl = .wait F)
     (h2 : ∀ r, (s.r r).ph.isCounted → par (s.r r).e = par (s.epoch - 1) → (s.r r).sh ≠ sh) :
     Inv { s with fl := .wait (fun x => x ≠ sh ∧ F x) } := by
-  have := inv_fl hi (.wait (fun x => x ≠ sh ∧ F x)) s.epoch (Nat.le_refl _)
+  have := inv_fl hi (.wait (fun x => x ≠ sh ∧ F x)) s.epoch s.fcand s.floor (Nat.le_refl _)
     (by rw [h1]; simp [FPh.done])
     (fun _ => hi.lo_act.2 (by rw [h1]; trivial))
     (fun r hr => by
       rcases hi.passed_e r hr with h | ⟨he, F', hF, hs⟩
       · exact Or.inl h
-      · rw [h1] at hF; cases hF
-        refine Or.inr ⟨he, _, rfl, h2 r (RPh.passed_counted hr) ?_, hs⟩
+      · rw [h1, FPh.waits_wait] at hF; subst hF
+        refine Or.inr ⟨he, _, Or.inl rfl, h2 r (RPh.passed_counted hr) ?_, hs⟩
         unfold par; rw [← he]; simp)
     (fun r hr he _ => hi.grace_cur r hr he (by rw [h1]; trivial))
     (fun r hr g k h hg hm => hi.grace_all r hr g k h (by simp [FPh.installing] at hg; exact Or.inl hg) hm)
+    hi.cand_vis (fun r hr he => hi.cand_cur r hr he) hi.floor_ok
   exact this
 
 theorem inv_fRestart {s : St W R K Sh} (hi : Inv s) (F : Sh → Prop) (h1 : s.fl = .wait F) :
     Inv { s with fl := .wait (fun _ => True) } := by
-  have := inv_fl hi (.wait (fun _ => True)) s.epoch (Nat.le_refl _)
+  have := inv_fl hi (.wait (fun _ => True)) s.epoch s.fcand s.floor (Nat.le_refl _)
     (by rw [h1]; simp [FPh.done])
     (fun _ => hi.lo_act.2 (by rw [h1]; trivial))
     (fun r hr => by
       rcases hi.passed_e r hr with h | ⟨he, _, _, _⟩
       · exact Or.inl h
-      · exact Or.inr ⟨he, _, rfl, trivial⟩)
+      · exact Or.inr ⟨he, _, Or.inl rfl, trivial⟩)
     (fun r hr he _ => hi.grace_cur r hr he (by rw [h1]; trivial))
     (fun r hr g k h hg hm => hi.grace_all r hr g k h (by simp [FPh.installing] at hg; exact Or.inl hg) hm)
+    hi.cand_vis (fun r hr he => hi.cand_cur r hr he) hi.floor_ok
   exact this
+
+/-- At the end of a grace period every reader holding a snapshot registered
+after the flip, so the candidate is a floor. -/
+theorem floor_up {s : St W R K Sh} (hi : Inv s)
+    (cur : ∀ r, (s.r r).ph.hasS → (s.r r).e = s.epoch) : s.Floor (max s.floor s.fcand) := by
+  refine ⟨by have := hi.floor_ok.1; have := hi.cand_vis; omega, fun r hr => ?_⟩
+  have := hi.floor_ok.2 r hr; have := hi.cand_cur r hr (cur r hr); omega
 
 /-- The grace period is over: every reader past its check registered after
 the flip, so its snapshot covers the generation about to be installed. -/
 theorem inv_fWaitDone {s : St W R K Sh} (hi : Inv s) (F : Sh → Prop) (h1 : s.fl = .wait F)
     (h2 : ∀ x, ¬ F x) :
-    Inv { s with fl := .inst (fun _ => False) } := by
+    Inv { s with fl := .inst (fun _ => False), floor := max s.floor s.fcand } := by
   have cur : ∀ r, (s.r r).ph.isPassed → (s.r r).e = s.epoch := fun r hr => by
     rcases hi.passed_e r hr with h | ⟨_, F', hF, hs⟩
     · exact h
-    · rw [h1] at hF; cases hF; exact absurd hs (h2 _)
-  have := inv_fl hi (.inst (fun _ => False)) s.epoch (Nat.le_refl _)
+    · rw [h1, FPh.waits_wait] at hF; subst hF; exact absurd hs (h2 _)
+  have := inv_fl hi (.inst (fun _ => False)) s.epoch s.fcand (max s.floor s.fcand) (Nat.le_refl _)
     (by rw [h1]; simp [FPh.done])
     (fun _ => hi.lo_act.2 (by rw [h1]; trivial))
     (fun r hr => Or.inl (cur r hr))
@@ -1029,6 +1238,8 @@ theorem inv_fWaitDone {s : St W R K Sh} (hi : Inv s) (F : Sh → Prop) (h1 : s.f
       rcases hg with hg | ⟨rfl, _⟩
       · exact hi.grace_all r hr g k h (Or.inl hg) hm
       · exact hi.grace_cur r hr (cur r (RPh.hasS_passed hr)) (by rw [h1]; trivial) k h hm)
+    hi.cand_vis (fun r hr he => hi.cand_cur r hr he)
+    (floor_up hi (fun r hr => cur r (RPh.hasS_passed hr)))
   exact this
 
 theorem inv_fInst {s : St W R K Sh} (hi : Inv s) (D : K → Prop) (k0 : K) (lw : K → Option Nat)
@@ -1037,7 +1248,7 @@ theorem inv_fInst {s : St W R K Sh} (hi : Inv s) (D : K → Prop) (k0 : K) (lw :
   have notwait : ∀ r, (s.r r).ph.isPassed → (s.r r).e = s.epoch := fun r hr => by
     rcases hi.passed_e r hr with h | ⟨_, F', hF, _⟩
     · exact h
-    · rw [h1] at hF; cases hF
+    · rw [h1] at hF; simp [FPh.waits] at hF
   -- the Inst of the new state, against the old
   have inst' : ∀ k h, ({ s with fl := .inst (fun x => x = k0 ∨ D x), lower := lw } : St W R K Sh).Inst k h ↔
       ((∃ g, g < s.lo ∧ s.mem g k h) ∨ ((k = k0 ∨ D k) ∧ s.mem s.lo k h)) := by
@@ -1094,18 +1305,19 @@ theorem inv_fInst {s : St W R K Sh} (hi : Inv s) (D : K → Prop) (k0 : K) (lw :
 
 theorem inv_fDone {s : St W R K Sh} (hi : Inv s) (D : K → Prop) (h1 : s.fl = .inst D)
     (h2 : ∀ k, D k) : Inv { s with fl := .drop } := by
-  have := inv_fl hi .drop s.epoch (Nat.le_refl _)
+  have := inv_fl hi .drop s.epoch s.fcand s.floor (Nat.le_refl _)
     (by rw [h1]; simp [FPh.done, h2])
     (fun _ => hi.lo_act.2 (by rw [h1]; trivial))
     (fun r hr => by
       rcases hi.passed_e r hr with h | ⟨_, F, hF, _⟩
       · exact Or.inl h
-      · rw [h1] at hF; cases hF)
+      · rw [h1] at hF; simp [FPh.waits] at hF)
     (fun r hr he _ => hi.grace_cur r hr he (by rw [h1]; trivial))
     (fun r hr g k h hg hm => hi.grace_all r hr g k h (by
       rcases hg with hg | ⟨hg, _⟩
       · exact Or.inl hg
       · exact Or.inr ⟨hg, by rw [h1]; trivial⟩) hm)
+    hi.cand_vis (fun r hr he => hi.cand_cur r hr he) hi.floor_ok
   exact this
 
 theorem inv_fDrop {s : St W R K Sh} (hi : Inv s) (h1 : s.fl = .drop) :
@@ -1131,7 +1343,7 @@ theorem inv_fDrop {s : St W R K Sh} (hi : Inv s) (h1 : s.fl = .drop) :
     passed_e := fun r hr => by
       rcases hi.passed_e r hr with h | ⟨_, F, hF, _⟩
       · exact Or.inl h
-      · rw [h1] at hF; cases hF
+      · rw [h1] at hF; simp [FPh.waits] at hF
     grace_cur := fun r hr he hg => by simp [FPh.grace] at hg
     grace_all := fun r hr g k h hg hm => hi.grace_all r hr g k h (by
       rcases hg with hg | ⟨_, hg⟩
@@ -1144,14 +1356,108 @@ theorem inv_fDrop {s : St W R K Sh} (hi : Inv s) (h1 : s.fl = .drop) :
 
 /-! ## The invariant holds in every reachable state -/
 
+/-! ### Reclaim grace periods -/
+
+theorem inv_fRStart {s : St W R K Sh} (hi : Inv s) (h1 : s.fl = .idle) :
+    Inv { s with fl := .rwait (fun _ => True), epoch := s.epoch + 1, fcand := s.visible } := by
+  have := inv_fl hi (.rwait (fun _ => True)) (s.epoch + 1) s.visible s.floor (by omega)
+    (by rw [h1]; simp [FPh.done]) (by simp [FPh.busy])
+    (fun r hr => by
+      rcases hi.passed_e r hr with h | ⟨_, F, hF, _⟩
+      · exact Or.inr ⟨by omega, _, Or.inr rfl, trivial⟩
+      · rw [h1] at hF; simp [FPh.waits] at hF)
+    (by simp [FPh.grace])
+    (fun r hr g k h hg hm => hi.grace_all r hr g k h (by simp [FPh.installing] at hg; exact Or.inl hg) hm)
+    (Nat.le_refl _) (fun r hr he => absurd (hi.no_next hr he) id) hi.floor_ok
+  exact this
+
+theorem inv_fRScan {s : St W R K Sh} (hi : Inv s) (F : Sh → Prop) (sh : Sh) (h1 : s.fl = .rwait F)
+    (h2 : ∀ r, (s.r r).ph.isCounted → par (s.r r).e = par (s.epoch - 1) → (s.r r).sh ≠ sh) :
+    Inv { s with fl := .rwait (fun x => x ≠ sh ∧ F x) } := by
+  have := inv_fl hi (.rwait (fun x => x ≠ sh ∧ F x)) s.epoch s.fcand s.floor (Nat.le_refl _)
+    (by rw [h1]; simp [FPh.done]) (by simp [FPh.busy])
+    (fun r hr => by
+      rcases hi.passed_e r hr with h | ⟨he, F', hF, hs⟩
+      · exact Or.inl h
+      · rw [h1, FPh.waits_rwait] at hF; subst hF
+        refine Or.inr ⟨he, _, Or.inr rfl, h2 r (RPh.passed_counted hr) ?_, hs⟩
+        unfold par; rw [← he]; simp)
+    (by simp [FPh.grace])
+    (fun r hr g k h hg hm => hi.grace_all r hr g k h (by
+      simp [FPh.installing] at hg; exact Or.inl hg) hm)
+    hi.cand_vis (fun r hr he => hi.cand_cur r hr he) hi.floor_ok
+  exact this
+
+theorem inv_fRRestart {s : St W R K Sh} (hi : Inv s) (F : Sh → Prop) (h1 : s.fl = .rwait F) :
+    Inv { s with fl := .rwait (fun _ => True) } := by
+  have := inv_fl hi (.rwait (fun _ => True)) s.epoch s.fcand s.floor (Nat.le_refl _)
+    (by rw [h1]; simp [FPh.done]) (by simp [FPh.busy])
+    (fun r hr => by
+      rcases hi.passed_e r hr with h | ⟨he, _, _, _⟩
+      · exact Or.inl h
+      · exact Or.inr ⟨he, _, Or.inr rfl, trivial⟩)
+    (by simp [FPh.grace])
+    (fun r hr g k h hg hm => hi.grace_all r hr g k h (by
+      simp [FPh.installing] at hg; exact Or.inl hg) hm)
+    hi.cand_vis (fun r hr he => hi.cand_cur r hr he) hi.floor_ok
+  exact this
+
+/-- A reclaim grace period is over: the floor moves up to the candidate. -/
+theorem inv_fRDone {s : St W R K Sh} (hi : Inv s) (F : Sh → Prop) (h1 : s.fl = .rwait F)
+    (h2 : ∀ x, ¬ F x) :
+    Inv { s with fl := .idle, floor := max s.floor s.fcand } := by
+  have cur : ∀ r, (s.r r).ph.isPassed → (s.r r).e = s.epoch := fun r hr => by
+    rcases hi.passed_e r hr with h | ⟨_, F', hF, hs⟩
+    · exact h
+    · rw [h1, FPh.waits_rwait] at hF; subst hF; exact absurd hs (h2 _)
+  have := inv_fl hi .idle s.epoch s.fcand (max s.floor s.fcand) (Nat.le_refl _)
+    (by rw [h1]; simp [FPh.done]) (by simp [FPh.busy])
+    (fun r hr => Or.inl (cur r hr))
+    (by simp [FPh.grace])
+    (fun r hr g k h hg hm => hi.grace_all r hr g k h (by
+      simp [FPh.installing] at hg; exact Or.inl hg) hm)
+    hi.cand_vis (fun r hr he => hi.cand_cur r hr he)
+    (floor_up hi (fun r hr => cur r (RPh.hasS_passed hr)))
+  exact this
+
+/-! ### Dropping a version -/
+
+theorem inv_vDrop {s : St W R K Sh} (hi : Inv s) (g : Nat) (k : K) (h h' : Nat)
+    (_h1 : s.mem g k h) (h2 : s.mem g k h') (h3 : ¬ s.gone g k h') (h4 : h < h')
+    (h5' : h' ≤ s.floor) :
+    Inv { s with gone := fun g0 k0 h0 => s.gone g0 k0 h0 ∨ (g0 = g ∧ k0 = k ∧ h0 = h) } := by
+  have h5 : s.Floor h' := ⟨by have := hi.floor_ok.1; omega,
+    fun r hr => by have := hi.floor_ok.2 r hr; omega⟩
+  -- `h'` is kept after the drop
+  have keep : ¬ (s.gone g k h' ∨ (g = g ∧ k = k ∧ h' = h)) := by
+    rintro (x | ⟨_, _, e⟩)
+    · exact h3 x
+    · omega
+  refine { hi with gone_ok := fun g0 k0 h0 hg => ?_ }
+  rcases hg with hg | ⟨rfl, rfl, rfl⟩
+  · obtain ⟨w, a, b, c, d⟩ := hi.gone_ok g0 k0 h0 hg
+    by_cases e : g0 = g ∧ k0 = k ∧ w = h
+    · -- its witness is the version dropped now: `h'` is newer still
+      obtain ⟨rfl, rfl, rfl⟩ := e
+      exact ⟨h', h2, keep, by omega, h5⟩
+    · refine ⟨w, a, ?_, c, d⟩
+      rintro (x | x)
+      · exact b x
+      · exact e x
+  · exact ⟨h', h2, keep, h4, h5⟩
+
 theorem inv_step {s s' : St W R K Sh} (hi : Inv s) (hs : Step s s') : Inv s' := by
   cases hs with
+  | vDrop g k h h' h1 h2 h3 h4 h5 => exact inv_vDrop hi g k h h' h1 h2 h3 h4 h5
   | wStart w ks h1 h2 => exact inv_wStart hi w ks h1 h2
   | wReserve w h1 => exact inv_wReserve hi w h1
   | wApply w k h1 h2 => exact inv_wApply hi w k h1 h2
   | wFinish w h1 h2 => exact inv_wFinish hi w h1 h2
-  | wScan w x h1 h2 => exact inv_wScan hi w x h1 h2
-  | wPub w h1 h2 => exact inv_wPub hi w h1 h2
+  | wSkip w x h1 h2 h3 => exact inv_wSkip hi w x h1 h2 h3
+  | wFound w x h1 h2 h3 h4 => exact inv_wFound hi w x h1 h2 h3 h4
+  | wChanged w x hx h1 h2 h3 => exact inv_wChanged hi w x hx h1 h2 h3
+  | wEarly w h1 h2 => exact inv_wEarly hi w h1 h2
+  | wPub w h1 h2 h3 => exact inv_wPub hi w h1 h2 h3
   | wRet w h1 h2 => exact inv_wRet hi w h1 h2
   | rLoad r h1 => exact inv_rLoad hi r h1
   | rInc r sh h1 => exact inv_rInc hi r sh h1
@@ -1174,9 +1480,13 @@ theorem inv_step {s s' : St W R K Sh} (hi : Inv s) (hs : Step s s') : Inv s' := 
   | fInst D k lw h1 h2 h3 => exact inv_fInst hi D k lw h1 h2 h3
   | fDone D h1 h2 => exact inv_fDone hi D h1 h2
   | fDrop h1 => exact inv_fDrop hi h1
+  | fRStart h1 => exact inv_fRStart hi h1
+  | fRScan F sh h1 h2 => exact inv_fRScan hi F sh h1 h2
+  | fRRestart F h1 => exact inv_fRRestart hi F h1
+  | fRDone F h1 h2 => exact inv_fRDone hi F h1 h2
 
 theorem inv_init {s : St W R K Sh} (h : Init s) : Inv s := by
-  obtain ⟨hw, hr, hrot, hfl, hc, hv, hret, _, hact, hlo, hmem, hlow, hhist⟩ := h
+  obtain ⟨hw, hr, hrot, hfl, hc, hv, hret, _, hact, hlo, hfloor, hfc, hmem, hgone, hlow, hhist⟩ := h
   have nomem : ∀ k h, ¬ s.Inst k h := by
     rintro k h (⟨g, _, hm⟩ | ⟨_, hm⟩) <;> exact hmem _ _ _ hm
   exact {
@@ -1196,6 +1506,10 @@ theorem inv_init {s : St W R K Sh} (h : Init s) : Inv s := by
     lo_act := ⟨by omega, fun h => by rw [hfl] at h; cases h⟩
     lower_some := fun k h hl => by rw [hlow k] at hl; cases hl
     lower_none := fun k _ h' => nomem k h'
+    gone_ok := fun g k h hg => absurd hg (hgone g k h)
+    floor_ok := ⟨by omega, fun r h => by rw [hr r] at h; cases h⟩
+    cand_vis := by omega
+    cand_cur := fun r h => by rw [hr r] at h; cases h
     epoch_le := fun r h => by rw [hr r] at h; simp [RPh.isCounted] at h
     passed_e := fun r h => by rw [hr r] at h; cases h
     grace_cur := fun r h => by rw [hr r] at h; cases h
@@ -1228,19 +1542,41 @@ theorem visible_complete {s : St W R K Sh} (h : Reach s) {w : W} (hw : (s.w w).p
     s.visible < (s.w w).h :=
   ((reach_inv h).pend_h w hw).1
 
-/-- The memtable part of a lookup may be read over many steps: the versions
-at or below a snapshot never change while the reader holds it. -/
+/-- The memtable part of a lookup may be read over many steps, as a walk
+down a version chain does. While a reader holds its snapshot, no version at
+or below it appears in any memtable... -/
 theorem vis_stable {s s' : St W R K Sh} (hi : Inv s) (hs : Step s s') {r : R}
-    (hr : (s.r r).ph.hasS) (g : Nat) (k : K) {h : Nat} (hle : h ≤ (s.r r).S) :
-    s'.mem g k h ↔ s.mem g k h := by
+    (hr : (s.r r).ph.hasS) {g : Nat} {k : K} {h : Nat} (hv : s'.Vis g k (s.r r).S h) :
+    s.Vis g k (s.r r).S h := by
   cases hs with
   | wApply w0 k0 h1 _ =>
-    constructor
-    · rintro (hm | ⟨_, _, rfl⟩)
-      · exact hm
-      · have := (hi.pend_h w0 h1).1; have := (hi.snap_le r hr).1; omega
-    · exact Or.inl
-  | _ => exact Iff.rfl
+    obtain ⟨hm | ⟨_, _, rfl⟩, hg, hle⟩ := hv
+    · exact ⟨hm, hg, hle⟩
+    · have := (hi.pend_h w0 h1).1; have := (hi.snap_le r hr).1; omega
+  | vDrop g0 k0 h0 h0' _ _ _ _ _ =>
+    obtain ⟨hm, hg, hle⟩ := hv
+    exact ⟨hm, fun x => hg (Or.inl x), hle⟩
+  | _ => exact hv
+
+/-- ...and the newest one at or below it in each memtable is never dropped.
+So a chain walk that stops at the first version at or below its snapshot
+always finds the same one. -/
+theorem newest_kept {s s' : St W R K Sh} (hi : Inv s) (hs : Step s s') {r : R}
+    (hr : (s.r r).ph.hasS) {g : Nat} {k : K} {h : Nat} (hv : s.Vis g k (s.r r).S h)
+    (hmax : ∀ h', s.Vis g k (s.r r).S h' → h' ≤ h) :
+    s'.Vis g k (s.r r).S h := by
+  cases hs with
+  | wApply w0 k0 _ _ =>
+    obtain ⟨hm, hg, hle⟩ := hv; exact ⟨Or.inl hm, hg, hle⟩
+  | vDrop g0 k0 h0 h0' _ h2 h3 h4 h5 =>
+    obtain ⟨hm, hg, hle⟩ := hv
+    refine ⟨hm, ?_, hle⟩
+    rintro (x | ⟨rfl, rfl, rfl⟩)
+    · exact hg x
+    · -- the newer version kept, at or below the snapshot, would be newer
+      have := hi.floor_ok.2 r hr
+      have := hmax h0' ⟨h2, h3, by omega⟩; omega
+  | _ => exact hv
 
 /-! ## Readers never wait -/
 
@@ -1270,8 +1606,8 @@ theorem lookup_exists (s : St W R K Sh) (vlo vact S : Nat) (k : K) :
   by_cases hany : ∃ g, g ≤ vact ∧ (vlo ≤ g ∧ ∃ h, s.Vis g k S h)
   · obtain ⟨g, hg, ⟨hlo, hex⟩, gmax⟩ := exists_max _ vact hany
     obtain ⟨h0, hv0⟩ := hex
-    obtain ⟨h, _, hv, hmax⟩ := exists_max (fun h => s.Vis g k S h) S ⟨h0, hv0.2, hv0⟩
-    refine ⟨some h, Or.inl ⟨g, h, hlo, hg, hv, fun h' hv' => hmax h' hv'.2 hv', ?_, rfl⟩⟩
+    obtain ⟨h, _, hv, hmax⟩ := exists_max (fun h => s.Vis g k S h) S ⟨h0, hv0.2.2, hv0⟩
+    refine ⟨some h, Or.inl ⟨g, h, hlo, hg, hv, fun h' hv' => hmax h' hv'.2.2 hv', ?_, rfl⟩⟩
     intro g' h' hlt hle hv'
     have := gmax g' hle ⟨by omega, h', hv'⟩
     omega
@@ -1296,5 +1632,6 @@ theorem readers_never_wait (s : St W R K Sh) (r : R) :
 #print axioms readers_never_wait
 #print axioms lookup_exists
 #print axioms vis_stable
+#print axioms newest_kept
 
 end NewLocking.MVCC

@@ -80,12 +80,36 @@ be half applied. It takes `visible` instead:
   applied (**VisibleComplete**).
 
 A writer reserves before it takes its HLC: `pend[i] = hlc.Load()`, then
-`h = hlc.Next()`. So the reservation is below `h`. A reader of
-`min(hlc.Load(), every pend[i] != 0)` that reads the slots one at a time,
-with writers coming and going, still gets a value below every write in
-flight. Either it read that writer's slot, or the writer reserved after the
-reader read the clock, so its HLC is above it. `scan_inv` in the Lean proof
-is the precise form of that argument.
+`h = hlc.Next()`. So the reservation is below `h`, and a reservation made
+after some HLC `h` was taken is at or above `h`.
+
+**Raising the watermark: the targeted commit wait.** A writer that has
+applied its write at `h` and cleared its own reservation reads each slot
+once. For each slot it finds holding a reservation `p < h`, it waits until
+that slot changes. Then it raises `visible` to `h` (CAS-max). That is
+sound:
+
+- a writer with an HLC at or below `h` reserved before `h` was taken, so
+  the read of its slot found its reservation, below `h`, unless it had
+  already finished;
+- a slot that held `p < h` and has changed was cleared, or holds a
+  reservation made after `h` was taken (so at or above `h`), and either way
+  the writer of `p` is done.
+
+So when the wait ends, every write at or below `h` is applied. The wait
+reads only the slots of the writers it waits for, each written by one
+writer, and nothing that every writer writes. A writer whose HLC another
+writer's raise has already covered stops early. `ScanOK` in the Lean proof
+is the precise form of the argument.
+
+A stripe's slot is reused by successive writers. Comparing the slot's value,
+not its writer, is what makes that safe: the next writer's reservation is
+at or above `h`, so it never equals the `p` being waited on.
+
+(The first version computed `min(clock, every reservation)` in each
+writer, and every writer then contended on one publish flag and rescanned
+every slot. That was about a third of a Put's CPU. The targeted wait is 4
+to 9% faster, as measured with `TestLockingConvoyTable`.)
 
 ### 3.2 The multi-version memtable
 
@@ -112,8 +136,59 @@ place. Two readers that both find it stale both build; the second build is
 discarded (`ordMu` becomes a reader-reader leaf: one builds, the other
 uses the old index plus its own merge of the new keys, never waiting).
 
-Memory: a memtable keeps every version until it is dropped. The memtable's
-size counts versions, so an overwrite-heavy workload rotates sooner.
+**Dropping versions: the floor.** Keeping every version until the memtable
+is flushed made Puts on an overwrite-heavy workload (the convoy table) 40%
+slower: the memtable filled and rotated far sooner. Almost none of those
+versions can ever be read. The rule:
+
+- The **floor** `F` is at or below the watermark and at or below the
+  snapshot of every reader holding one. Every snapshot taken from then on
+  is too, since a snapshot is the watermark when taken, and the watermark
+  only rises.
+- A version `v` of a key may be dropped from its memtable when a newer
+  version `v'` of that key in the same memtable, still kept, has
+  `v'.hlc <= F`. Every snapshot is at or above `v'`, so every reader stops
+  at `v'` or an even newer version, and none can want `v`.
+
+So an overwrite keeps one old version per key, not all of them, as long
+as no reader is old. (`vDrop` in the Lean model; `newest_kept` proves that
+the version a reader's chain walk stops at is never dropped.)
+
+**Moving the floor: grace periods.** Readers' snapshots are not recorded
+one by one. The epoch counters (3.4) give the floor instead:
+
+1. A grace period records `cand = visible` and flips the epoch, in that
+   order.
+2. A reader that registers in the new epoch takes its snapshot after
+   seeing the flip, so its snapshot is at or above `cand`.
+3. When the old parity's counters drain, every reader holding a snapshot
+   registered in the new epoch. Then `floor = max(floor, cand)`.
+
+The flush's grace period (4.7) does this. So does a **reclaim grace
+period**: the same flip and drain with no install after it, run when the
+floor lags (for instance, when writers find versions they cannot drop).
+Grace periods run one at a time: the reclaimer and the flusher take turns
+under `flushMu`, which readers never take. A reader that keeps its
+snapshot for a long time holds the floor back, and so keeps versions in
+memory. That is MVCC's usual cost of a long reader, and nothing else waits
+for it. (`floor_ok`, `cand_cur`, `fRStart` .. `fRDone` in the Lean model.)
+
+**What dropping means for lock-free readers.** Section 3.2's chain walk
+reads versions with no lock. A dropped version's storage must therefore not
+be overwritten while a reader might be on it. A writer unlinks a dropped
+version (the newer version's `prev` skips it) and puts its storage on a
+free list, which is reused only after a grace period (section 7).
+
+**Status of the code (step 2a).** The versions are in place: `kvs[slot]`
+holds the newest, and `olds` holds the replaced ones as a chain (`prevOf`,
+`ksOld.prev`). The floor is the watermark itself (`memtable.verFloor`),
+which is a valid floor only while readers take no snapshots. Gets still
+take the sub-table's `ks.mu` (now held only for the in-memory insert; the
+writers order themselves on `keyMu`). An overwrite whose old version is at
+or below the floor reuses the slot's old entry in place. That is safe only
+because readers hold `ks.mu`. Step 3 replaces the floor with the
+grace-period floor above, and step 2b, with lock-free readers, replaces the
+in-place reuse with unlink and deferred reuse.
 
 ### 3.3 The published version
 
@@ -166,13 +241,14 @@ single-version. What changes is how an install becomes visible:
 7. Append the version; publish `head`.
 8. Unlock the shard. **Clear the reservation** (`pend[i] = 0`). Release
    the stripe.
-9. **Publish the watermark:** read `t = hlc.Load()`, then every `pend[j]`;
-   `v = min(t, every nonzero pend[j])`; CAS-max `visible` up to `v`.
-10. **Commit wait:** until `visible >= h` (spin, then yield). Then return.
+9. **Commit wait** (section 3.1): unless `visible >= h` already, read each
+   `pend[j]` once, and wait (spin, then yield) for each one found below `h`
+   to change, stopping early if `visible` reaches `h`.
+10. **Publish:** CAS-max `visible` up to `h`. Return.
 
-Step 10 is what makes a write that has returned visible to every reader
-that starts afterwards (**read-after-return**). It waits for writers only:
-the ones that took an HLC below `h` and are still applying.
+Steps 9 and 10 are what make a write that has returned visible to every
+reader that starts afterwards (**read-after-return**). They wait for
+writers only: the ones that reserved below `h` and are still applying.
 
 ### 4.2 Batch commit
 
@@ -300,8 +376,8 @@ grace period instead.
 |---|---|---|
 | V1 | reserve (`pend = clock`) before taking the HLC | `visible_complete`; `MVCC_Bug_reserve` |
 | V2 | clear the reservation only after the last version is published | `hist_done`, `pend_h` |
-| V3 | the watermark is `min(clock read first, every reservation)`, CAS-maxed | `scan_inv`; `inv_wPub` |
-| V4 | a write returns only once `visible >= h` | `read_after_return`; `MVCC_Bug_commitwait` |
+| V3 | a writer raises the watermark to its own HLC only after every slot it read below its HLC has changed | `ScanOK`, `inv_wPub`; `MVCC_Bug_commitwait` |
+| V4 | a write returns only once `visible >= h` | `read_after_return` |
 | M1 | versions are appended and never changed | `vis_stable`; `MVCC_Bug_inplace` |
 | O1 | one key's writers hold its `shardMu` from HLC to publication (unchanged) | `PerKeyOrder` (TLA), `Order.lean` |
 | R1 | a reader registers, re-reads the epoch, then takes `S`, then loads `V` | `passed_e`, `ready_v`; `MVCC_Bug_norecheck`, `MVCC_Bug_versionfirst` |
@@ -343,6 +419,7 @@ things are reused rather than freed, and those wait for a grace period
 
 - a dropped memtable's arrays, before they are recycled for the next
   rotation (or don't recycle them);
+- a dropped version's entry (section 3.2), before it holds another version;
 - FlexSpace blocks freed by its GC, before they are written again;
 - the FlexSpace log buffer, before it is reused;
 - FlexTree arena slots, before reuse (Tier 2);
@@ -400,11 +477,13 @@ installed and dropped, and maintenance finishes (section 12).
   `TryLock` and `Unlock` plus a `shardMu` lock and unlock. Expected about
   the same, and no reader-writer cache-line sharing.
 - **Put:** a reservation store and clear on the writer's own stripe slot,
-  plus the watermark computation: read the clock, read `W` slots, one CAS.
-  To keep that off the common path, a writer may skip step 9 when
-  `visible >= h` already. When it is behind, the watermark can be
-  computed by the last writer to clear, found with a count of reservations
-  held. The commit wait is microseconds unless a large Batch is applying.
+  one read of each of the `W` slots, a wait for the writers still applying
+  below it, and one CAS. Measured (convoy table, 8 writers): Puts 3.2M/s
+  against 4.2M/s before MVCC. The profile puts most of the remaining cost in
+  the wait itself, that is, in writers below still applying; the CAS is
+  about 5%. A count of reservations held, letting the last writer to clear
+  publish without a scan, was tried and was slower: the count is one more
+  line every writer writes, and under load it rarely reaches zero.
 - **Memory:** versions until the memtable is flushed; old intervals until
   readers let go of them.
 - **Long readers:** memory, as above. Nothing else.
@@ -435,18 +514,28 @@ Two tools, as for NEW_LOCKING.md:
 
 ### 12.1 What the Lean proof covers
 
-The state machine has 27 steps:
+The state machine has 36 steps:
 
-- **Writers:** start, reserve-and-HLC, apply one key, finish, read one
-  reservation slot, publish the watermark, return.
+- **Writers:** start, reserve-and-HLC, apply one key, finish, read a slot
+  with nothing to wait for, read a slot to wait for, see that slot change,
+  stop early (watermark already past), raise the watermark, return.
 - **Readers:** load the epoch, count, re-check pass or fail, snapshot, load
   the version, look up one key, unregister.
 - **Rotator:** stop the writers, wait, publish the watermark, swap, release.
-- **Flusher:** start, flip, read one counter shard as zero, restart the
-  scan, end the grace period, install one key, finish installing, drop.
+- **Flusher:** start, flip (recording the floor candidate), read one
+  counter shard as zero, restart the scan, end the grace period (raising
+  the floor), install one key, finish installing, drop.
+- **Reclaim grace period:** flip (recording the candidate), read one shard
+  as zero, restart, end (raising the floor).
+- **Any writer:** drop a version below the floor.
 
-`Inv` is a 23-part inductive invariant. `inv_init` and `inv_step` show
-that it holds initially and that every one of the 27 steps keeps it.
+`Inv` is a 27-part inductive invariant. `inv_init` and `inv_step` show
+that it holds initially and that every one of the 36 steps keeps it. The
+parts for version dropping: `gone_ok` (every dropped version has a newer,
+kept version in the same memtable at or below the floor), `floor_ok` (the
+floor is at or below the watermark and every snapshot held), and
+`cand_vis`/`cand_cur` (the candidate recorded at the flip is at or below
+the watermark and the snapshot of every reader registered since).
 `reach_inv` then gives it in every reachable state.
 
 | Theorem | Statement |
@@ -455,7 +544,8 @@ that it holds initially and that every one of the 27 steps keeps it.
 | `lookup_newest` | from the invariant, a lookup (memtables newest first, then the lower layer as it is now) returns exactly that |
 | `read_after_return` | a snapshot includes every write that returned before it was taken |
 | `visible_complete` | no write at or below `visible` is still being applied |
-| `vis_stable` | the versions at or below a held snapshot never change, so a lookup may read the memtables over many steps |
+| `vis_stable` | while a reader holds its snapshot, no version at or below it appears in any memtable |
+| `newest_kept` | ...and the newest version at or below it in each memtable is never dropped; with `vis_stable`, a chain walk may take many steps and still find the same version |
 | `readers_never_wait` | from every state, each reader has a step that changes only its own state |
 | `lookup_exists` | every lookup has an answer |
 
@@ -477,14 +567,21 @@ configs cannot.
 
 | Config | Instance | Distinct states | Result |
 |---|---|---|---|
-| `MVCC_Commit` | 2 writers, 1 reader, 3 writes (Puts and Batches), no rotation | 7,767,179 | pass |
-| `MVCC_Grace` | 1 writer, 1 reader, 3 writes, 2 rotations | 17,079,717 | pass |
+| `MVCC_Commit` | 2 writers, 1 reader, 3 writes (Puts and Batches), no rotation | 2,446,978 | pass |
+| `MVCC_Grace` | 1 writer, 1 reader, 3 writes, 2 rotations | 15,063,699 | pass |
 | `MVCC_Live` | 2 writers, 1 looping reader, 2 writes, 2 rotations | see README | liveness |
 | `MVCC_Live_readers` | 1 writer, 2 looping readers, 2 rotations | see README | liveness |
-| `MVCC_Live_maint` | 1 writer, 1 looping reader, 1 maintenance | 41,634 | pass, including `MaintDone` |
+| `MVCC_Live_maint` | 1 writer, 1 looping reader, 1 maintenance | 35,770 | pass, including `WritesReturn` and `MaintDone` |
 
 Liveness properties: `WritesReturn`, `ReadsFinish`, `FlushDrains` (every
 frozen memtable is eventually dropped), `MaintDone`.
+
+The TLA+ model does not model version dropping or reclaim grace periods:
+its memtables keep every version. Their safety is proved in Lean only
+(`gone_ok`, `floor_ok`, `newest_kept`). They add no waiting: a writer
+drops a version or doesn't, and a reclaim grace period waits only on
+readers' counters, as the flush's does, so the liveness argument is the
+flush's.
 
 ### 12.3 Seeded bugs
 
@@ -493,7 +590,7 @@ Each switch turns one rule off. Every one is caught.
 | Config | Rule off | TLC reports |
 |---|---|---|
 | `MVCC_Bug_reserve` | V1 | `VisibleComplete`: the watermark passes a write still being applied |
-| `MVCC_Bug_commitwait` | V4 | `ReadAfterReturn`: a returned write is not in a later snapshot |
+| `MVCC_Bug_commitwait` | V3 | `VisibleComplete`: a writer raises the watermark to its HLC without waiting, past a write below it still being applied |
 | `MVCC_Bug_inplace` | M1 | `SnapshotReads`: a reader loses the version its snapshot needs |
 | `MVCC_Bug_versionfirst` | R1, order of `S` and `V` | `SnapshotReads`: a write in a memtable the reader never loaded |
 | `MVCC_Bug_norecheck` | R1, the epoch re-check | `SnapshotReads`, after two rotations: a reader counted in the wrong parity is not waited for |
