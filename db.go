@@ -4744,16 +4744,7 @@ func (db *FlexDB) Get(key string) (value []byte, found bool, vtyp uint64, hlc HL
 	rs := &db.topMutRW.stripes[stripe]
 	kv, ok := db.memGet(key, x)
 	if ok && kv.Hlc > rs.vis {
-		// Written lately: register, then take the snapshot, and read
-		// at it (MVCC.md, section 4.4).
-		e := db.mvcc.register(stripe)
-		defer db.mvcc.unregister(stripe, e)
-		S := db.visibleHLC()
-		rs.vis = S
-		if db.testHookGetSnap != nil {
-			db.testHookGetSnap()
-		}
-		kv, ok = db.memGetAt(key, S, x)
+		kv, ok = db.memGetRecent(key, stripe, rs)
 	}
 
 	// Check the memtables
@@ -4773,6 +4764,21 @@ func (db *FlexDB) Get(key string) (value []byte, found bool, vtyp uint64, hlc HL
 
 	// Check FlexSpace via sparse index
 	return db.getPassthrough(key, x)
+}
+
+// memGetRecent is Get's read of a key written lately: register, then
+// take the snapshot, and read at it (MVCC.md, section 4.4). It is a
+// function of its own so that Get keeps few enough defers for the
+// compiler to open-code them.
+func (db *FlexDB) memGetRecent(key string, stripe uint32, rs *readStripe) (KV, bool) {
+	e := db.mvcc.register(stripe)
+	defer db.mvcc.unregister(stripe, e)
+	S := db.visibleHLC()
+	rs.vis = S
+	if db.testHookGetSnap != nil {
+		db.testHookGetSnap()
+	}
+	return db.memGetAt(key, S, false)
 }
 
 // getAtSnapshot is Get for a reader that holds a snapshot S and the
