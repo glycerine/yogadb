@@ -9,3 +9,4 @@ import NewLocking.MVCC
 import NewLocking.Chain
 import NewLocking.Split
 import NewLocking.Cow
+import NewLocking.Seq
