@@ -297,6 +297,22 @@ func (m *memtable) get(key string, x bool) (KV, bool) {
 	}
 }
 
+// getVis is get for Get, as keyStable.getVisH: the newest version if at
+// or below vis, else, after snap, the newest at or below the snapshot S it
+// returns. S is 0 if snap was not called.
+func (m *memtable) getVis(key string, vis HLC, snap func() HLC, x bool) (kv KV, ok bool, S HLC) {
+	if m.snapshot != nil || m.kind != MemtableKeyStable || m.bulk.count != 0 {
+		if kv, ok = m.get(key, x); ok && kv.Hlc > vis {
+			S = snap()
+			kv, ok = m.getAt(key, S, x)
+		}
+		return kv, ok, S
+	}
+	h := xxhash.Sum64String(key)
+	// Nobody writes an immutable memtable, so its readers need no lock.
+	return m.shards[memShardOf(h)].ks.getVisH(key, h, vis, snap, x || m.immutable.Load())
+}
+
 // getAt is get for a reader with snapshot S: key's newest version at or
 // below S. Only the key-stable memtable keeps versions; the others return
 // their one version (MVCC.md, section 11: the wormhole memtable is not

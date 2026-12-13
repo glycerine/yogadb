@@ -16,10 +16,12 @@ import (
 // Reader snapshots and the version floor (MVCC.md, sections 3.2 and 3.4).
 
 // TestGetReadsAtItsSnapshot: a Get that has taken its snapshot returns the
-// version at that snapshot, however many times the key is overwritten
-// before it looks. The overwrites would drop that version if the floor
-// were the watermark rather than a floor kept below every registered
-// reader's snapshot (the scenario of MVCC.md, section 3.2).
+// version at that snapshot, though the key is overwritten again and again
+// from then on. The Get takes its snapshot inside the sub-table lock of
+// its lookup and walks the chain under the same hold (keyStable.getVisH),
+// so the overwrites wait for it; were they to come between, the floor,
+// kept below every registered reader's snapshot, would keep the version
+// (the scenario of MVCC.md, section 3.2).
 func TestGetReadsAtItsSnapshot(t *testing.T) {
 	db, err := OpenFlexDB(t.TempDir(), &Config{OmitMemWalFsync: true})
 	panicOn(err)
@@ -47,11 +49,17 @@ func TestGetReadsAtItsSnapshot(t *testing.T) {
 		got <- res{val, found}
 	}()
 	<-taken
-	for i := 1; i <= 5; i++ {
-		_, err = db.Put("k", []byte(fmt.Sprintf("v%d", i)), 0)
-		panicOn(err)
-	}
+	wrote := make(chan struct{})
+	go func() {
+		for i := 1; i <= 5; i++ {
+			_, err := db.Put("k", []byte(fmt.Sprintf("v%d", i)), 0)
+			panicOn(err)
+		}
+		close(wrote)
+	}()
+	time.Sleep(20 * time.Millisecond) // the overwrites start, and wait
 	close(release)
+	<-wrote
 	r := <-got
 	if !r.found || string(r.val) != "v0" {
 		t.Fatalf("Get with its snapshot before the overwrites: got %q found=%v, want \"v0\"", r.val, r.found)
@@ -248,5 +256,46 @@ func TestReadStripeOneCacheLine(t *testing.T) {
 	defer db.Close()
 	if p := uintptr(unsafe.Pointer(&db.topMutRW.stripes[0])); p%64 != 0 {
 		t.Fatalf("read stripes at %#x, not on a 64-byte boundary", p)
+	}
+}
+
+// TestGetSkipsAppliedUnpublished: a Put applied to the memtable but not
+// yet below the watermark is invisible to a Get, which returns the
+// version before it; once the Put returns, a Get sees it.
+func TestGetSkipsAppliedUnpublished(t *testing.T) {
+	db, err := OpenFlexDB(t.TempDir(), &Config{OmitMemWalFsync: true})
+	panicOn(err)
+	defer db.Close()
+	db.AllowReads()
+	_, err = db.Put("k", []byte("v0"), 0)
+	panicOn(err)
+
+	applied, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	db.testHookApplied = func(HLC) {
+		once.Do(func() {
+			close(applied)
+			<-release
+		})
+	}
+	done := make(chan struct{})
+	go func() {
+		_, err := db.Put("k", []byte("v1"), 0)
+		panicOn(err)
+		close(done)
+	}()
+	<-applied
+	val, found, _, _, err := db.Get("k")
+	panicOn(err)
+	close(release)
+	<-done
+	db.testHookApplied = nil
+	if !found || string(val) != "v0" {
+		t.Fatalf("a Get during an unpublished Put read %q found=%v, want \"v0\"", val, found)
+	}
+	val, found, _, _, err = db.Get("k")
+	panicOn(err)
+	if !found || string(val) != "v1" {
+		t.Fatalf("a Get after the Put returned read %q found=%v, want \"v1\"", val, found)
 	}
 }

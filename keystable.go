@@ -684,6 +684,39 @@ func (s *keyStable) getH(key string, h uint64, x bool) (kv KV, found bool) {
 	return s.kvAt(slotIdx), true
 }
 
+// getVisH is Get's read of a sub-table. If key's newest version is at or
+// below vis, a watermark the reader has seen, it is the answer at any
+// snapshot the reader could take now (MVCC.md, section 4.4, the fast
+// path). Otherwise snap registers the reader and takes its snapshot S, and
+// the answer is the newest version at or below S, if any. A hot key is
+// always newer than vis, and so the lookup and the walk share one hold of
+// mu. S is 0 if snap was not called.
+func (s *keyStable) getVisH(key string, h uint64, vis HLC, snap func() HLC, x bool) (kv KV, found bool, S HLC) {
+	if !x {
+		spinLock(&s.mu)
+		defer s.mu.Unlock()
+	}
+	slotIdx, found := s.findSlotByString(key, h)
+	if !found {
+		return KV{}, false, 0
+	}
+	if kv = s.kvs[slotIdx]; kv.Hlc <= vis {
+		return kv, true, 0
+	}
+	S = snap()
+	if kv.Hlc <= S {
+		return kv, true, S
+	}
+	for p := s.prevOf[slotIdx]; p > 0; {
+		o := &s.olds[p-1]
+		if o.kv.Hlc <= S {
+			return o.kv, true, S
+		}
+		p = o.prev
+	}
+	return KV{}, false, S
+}
+
 // getAt returns key's newest version with an HLC at or below S.
 func (s *keyStable) getAt(key string, S HLC, x bool) (kv KV, found bool) {
 	return s.getAtH(key, xxhash.Sum64String(key), S, x)

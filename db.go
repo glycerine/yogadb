@@ -4741,11 +4741,7 @@ func (db *FlexDB) Get(key string) (value []byte, found bool, vtyp uint64, hlc HL
 	// could take now: so it takes none, and walks no version chain
 	// (MVCC.md, section 4.4, the fast path). Not in a memtable, the key
 	// is read from the lower layer, all of it below the watermark.
-	rs := &db.topMutRW.stripes[stripe]
-	kv, ok := db.memGet(key, x)
-	if ok && kv.Hlc > rs.vis {
-		kv, ok = db.memGetRecent(key, stripe, rs)
-	}
+	kv, ok := db.memGetVis(key, stripe)
 
 	// Check the memtables
 	if ok {
@@ -4766,19 +4762,53 @@ func (db *FlexDB) Get(key string) (value []byte, found bool, vtyp uint64, hlc HL
 	return db.getPassthrough(key, x)
 }
 
-// memGetRecent is Get's read of a key written lately: register, then
-// take the snapshot, and read at it (MVCC.md, section 4.4). It is a
-// function of its own so that Get keeps few enough defers for the
-// compiler to open-code them.
-func (db *FlexDB) memGetRecent(key string, stripe uint32, rs *readStripe) (KV, bool) {
-	e := db.mvcc.register(stripe)
-	defer db.mvcc.unregister(stripe, e)
-	S := db.visibleHLC()
-	rs.vis = S
-	if db.testHookGetSnap != nil {
-		db.testHookGetSnap()
+// memGetVis is Get's read of the memtables. A key's newest version, if it
+// is at or below a watermark this stripe's readers have seen (rs.vis), is
+// the answer at any snapshot this Get could take now: so it takes none,
+// and walks no version chain (MVCC.md, section 4.4, the fast path).
+// Written lately, the key is read at a snapshot: register, then take the
+// snapshot, then read at it (snap, which the memtable calls under the
+// sub-table lock of its lookup). It is a function of its own so that Get
+// keeps few enough defers for the compiler to open-code them.
+func (db *FlexDB) memGetVis(key string, stripe uint32) (KV, bool) {
+	rs := &db.topMutRW.stripes[stripe]
+	var e uint64
+	registered := false
+	defer func() {
+		if registered {
+			db.mvcc.unregister(stripe, e)
+		}
+	}()
+	snap := func() HLC {
+		e = db.mvcc.register(stripe)
+		registered = true
+		S := db.visibleHLC()
+		rs.vis = S
+		if db.testHookGetSnap != nil {
+			db.testHookGetSnap()
+		}
+		return S
 	}
-	return db.memGetAt(key, S, false)
+	const x = false
+	var S HLC
+	if !db.mt.empty.Load() {
+		var kv KV
+		var ok bool
+		if kv, ok, S = db.mt.getVis(key, rs.vis, snap, x); ok {
+			return kv, true
+		}
+	}
+	fz := db.frozen
+	if fz == nil {
+		return KV{}, false
+	}
+	if S != 0 {
+		// A version newer than the snapshot is all the active memtable
+		// has: read the frozen one at the same snapshot.
+		return fz.getAt(key, S, x)
+	}
+	kv, ok, _ := fz.getVis(key, rs.vis, snap, x)
+	return kv, ok
 }
 
 // getAtSnapshot is Get for a reader that holds a snapshot S and the
