@@ -674,8 +674,15 @@ installed and dropped, and maintenance finishes (section 12).
   and every other caller of `nextBlock` write it first, and its place on
   disk is not handed out again until it is written. The worst Get during
   the 500,000-key flush is now 0.75 to 1.1ms; p999 is one chunk, 520us.
-  This is the first part of Tier 1 (section 8): the flusher does no I/O
-  with the readers stopped, apart from GC.
+  When an install fills FlexSpace's in-memory redo log (8 MB), the sync
+  this calls for (fsyncs, and a FlexTree checkpoint once the log file
+  reaches 2 GB) was run inside the chunk too. It held the readers for
+  up to 319ms. It is now put off the same way (`syncLogFull`,
+  `finishDeferred`); the log buffer has eight times that room. This is
+  the first part of Tier 1 (section 8): the flusher does no I/O with the
+  readers stopped, apart from GC. With the Go GC off, the worst Get
+  during a 2,000,000-key flush is 1.2 to 1.5ms (the chunks run past
+  their 500us budget by up to that); with it on, 3ms.
 - With auto-vacuum on (`AutoVacuumPct > 0`), Puts, Deletes, Merges, Batch
   commits and Sync take the shared paths too; they used to take the
   database to themselves, so every write stopped every reader (Get p99

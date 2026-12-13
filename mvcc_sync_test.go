@@ -253,3 +253,88 @@ func evictCleanIntervals(db *FlexDB) {
 		p.mu.Unlock()
 	}
 }
+
+// TestFlushLogSyncDoesNotStopReaders: when an install fills FlexSpace's
+// in-memory redo log, its sync (fsyncs, maybe a checkpoint) is put off
+// until the flusher lets the readers go (FlexSpace.syncLogFull). Held at
+// that sync by a test hook, Gets and a View run.
+func TestFlushLogSyncDoesNotStopReaders(t *testing.T) {
+	defer func(c uint32) { logMemCap = c }(logMemCap)
+	logMemCap = 4 << 10 // fills in any chunk
+	db, _ := openTestDB(t, &Config{DisableBackgroundFlush: true})
+	const n = 20_000
+	val := bytes.Repeat([]byte("w"), 40)
+	key := func(i int) string { return fmt.Sprintf("k%06d", i) }
+	put := func(odd int) {
+		b := db.NewBatch()
+		for i := odd; i < 2*n; i += 2 {
+			panicOn(b.Set(key(i), val, 0))
+		}
+		_, err := b.Commit(false)
+		panicOn(err)
+	}
+	put(0)
+	panicOn(db.Sync())
+	put(1)
+	held, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	testHookDeferredSync = func() {
+		once.Do(func() {
+			close(held)
+			<-release
+		})
+	}
+	defer func() { testHookDeferredSync = nil }()
+	synced := make(chan error, 1)
+	go func() { synced <- db.Sync() }()
+	select {
+	case <-held:
+	case err := <-synced:
+		t.Fatalf("Sync (err %v) put off no log sync", err)
+	}
+	read := make(chan error, 1)
+	go func() {
+		var err error
+		for i := 0; i < 2*n && err == nil; i += 7 {
+			v, ok, _, _, gerr := db.Get(key(i))
+			if gerr == nil && (!ok || !bytes.Equal(v, val)) {
+				gerr = fmt.Errorf("a Get of %q during the log sync read %q %v", key(i), v, ok)
+			}
+			err = gerr
+		}
+		if err == nil {
+			err = db.View(func(ro *ReadOnlyTx) error {
+				cnt := 0
+				ro.Ascend("", func(string, []byte, uint64, HLC) bool {
+					cnt++
+					return true
+				})
+				if cnt != 2*n {
+					return fmt.Errorf("a View during the log sync saw %d keys, want %d", cnt, 2*n)
+				}
+				return nil
+			})
+		}
+		read <- err
+	}()
+	select {
+	case err := <-read:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Error("a reader waited for the flusher's log sync")
+	}
+	close(release)
+	panicOn(<-synced)
+	// Recover from the redo log: every key is there.
+	path, cfgFS := db.Path, db.cfg.FS
+	db.Close()
+	db2, err := OpenFlexDB(path, &Config{FS: cfgFS})
+	panicOn(err)
+	defer db2.Close()
+	db2.AllowReads()
+	for i := 0; i < 2*n; i += 101 {
+		mustGet(t, db2, key(i), string(val))
+	}
+}

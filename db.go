@@ -6663,7 +6663,7 @@ flush:
 		done, err := db.installChunkDeferred(fz)
 		pause := L.flusherMayPause(sawReaders)
 		L.unsweepR()
-		db.ff.bm.writePending() // with the readers going
+		db.ff.finishDeferred() // with the readers going
 		if err != nil {
 			L.unlockFlush()
 			return fmt.Errorf("doFlush flush memtable: %w", err)

@@ -478,6 +478,7 @@ type FlexSpace struct {
 	fdKV128blocks vfs.File // data file, "FLEXSPACE.KV.SLOT_BLOCKS"
 	redoLogFD     vfs.File // redo log file, "FLEXSPACE.REDO.LOG".
 	logBuf        []byte   // in-memory log buffer (cap = FLEXSPACE_LOG_MEM_CAP)
+	syncDue       bool     // syncLogFull put off a sync (finishDeferred)
 	logBufSize    uint32
 	logTotalSize  uint32 // bytes persisted to the log file (including header)
 	bm            *blockManager
@@ -508,14 +509,22 @@ type flexSpaceReadCursor struct {
 
 // ======================== Log helpers ========================
 
+// logMemCap is FLEXSPACE_LOG_MEM_CAP; tests lower it to fill the log.
+var logMemCap uint32 = FLEXSPACE_LOG_MEM_CAP
+
 // logFull returns true if the in-memory log buffer is full.
 func (ff *FlexSpace) logFull() bool {
-	return ff.logBufSize >= FLEXSPACE_LOG_MEM_CAP
+	return ff.logBufSize >= logMemCap
 }
 
 // logWrite appends a 20-byte log entry to the in-memory buffer.
 // Caller guarantees the buffer is not full.
 func (ff *FlexSpace) logWrite(op flexOp, p1, p2, p3 uint64) {
+	if int(ff.logBufSize)+flexLogEntrySize > len(ff.logBuf) {
+		// Only while a full log's sync is put off (syncLogFull), and
+		// the buffer has 8 times its cap for that: grow it all the same.
+		ff.logBuf = append(ff.logBuf, make([]byte, len(ff.logBuf))...)
+	}
 	encodeLogEntry(ff.logBuf[ff.logBufSize:], op, p1, p2, p3)
 	ff.logBufSize += flexLogEntrySize
 }
@@ -871,6 +880,37 @@ func (ff *FlexSpace) syncIO(isGC bool, forceCheckpoint bool) {
 	}
 }
 
+// syncLogFull is Sync for an operation that has filled the in-memory log.
+// While the flusher installs with the readers stopped (bm.deferWrite), the
+// sync is put off to finishDeferred, which the flusher calls once it lets
+// them go: it fsyncs, and may checkpoint the FlexTree.
+func (ff *FlexSpace) syncLogFull() {
+	if ff.bm.deferWrite {
+		ff.syncDue = true
+		return
+	}
+	ff.Sync()
+}
+
+// finishDeferred does what an install with bm.deferWrite left to do: it
+// writes the pending block, and the sync syncLogFull put off. The flusher
+// calls it with the readers going (syncIO's comment says why it may).
+// truncateTrailingBlocks, which may not, waits for the next Sync.
+func (ff *FlexSpace) finishDeferred() {
+	ff.bm.writePending()
+	if ff.syncDue {
+		ff.syncDue = false
+		if testHookDeferredSync != nil {
+			testHookDeferredSync()
+		}
+		ff.syncIO(false, false)
+	}
+}
+
+// testHookDeferredSync, if set, runs as finishDeferred starts a put-off
+// sync.
+var testHookDeferredSync func()
+
 // Sync flushes all in-memory state to disk.
 func (ff *FlexSpace) Sync() {
 	ff.syncR(false)
@@ -1007,7 +1047,7 @@ func (ff *FlexSpace) insertWithTagR(buf []byte, loff, length uint64, tag uint16,
 		b = b[tlen:]
 	}
 	if !ff.omitRedoLog && commit && ff.logFull() {
-		ff.Sync()
+		ff.syncLogFull()
 	}
 	return int(length), nil
 }
@@ -1070,7 +1110,7 @@ func (ff *FlexSpace) collapseR(loff, length uint64, commit bool) error {
 	}
 
 	if !ff.omitRedoLog && commit && ff.logFull() {
-		ff.Sync()
+		ff.syncLogFull()
 	}
 	return nil
 }
@@ -1113,7 +1153,7 @@ func (ff *FlexSpace) setTagR(loff uint64, tag uint16, commit bool) error {
 		ff.logWrite(flexOpSetTag, loff, uint64(tag), 0)
 	}
 	if !ff.omitRedoLog && commit && ff.logFull() {
-		ff.Sync()
+		ff.syncLogFull()
 	}
 	if r != 0 {
 		return fmt.Errorf("flexspace: SetTag loff=%d: not found", loff)
@@ -1152,7 +1192,7 @@ func (ff *FlexSpace) updateR(buf []byte, loff, length, olen uint64, tag uint16) 
 		return -1, err
 	}
 	if !ff.omitRedoLog && ff.logFull() {
-		ff.Sync()
+		ff.syncLogFull()
 	}
 	return n, nil
 }

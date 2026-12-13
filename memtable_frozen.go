@@ -338,20 +338,21 @@ func (db *FlexDB) finishFrozenFlush() error {
 		db.ff.bm.deferWrite = false
 		if err != nil {
 			L.unsweepR()
-			db.ff.bm.writePending()
+			db.ff.finishDeferred()
 			return fmt.Errorf("flush dirty pages: %w", err)
 		}
 		if pos == nil {
-			break // still swept; syncIO writes a pending block
+			break // still swept; syncIO below does what was put off
 		}
 		L.unsweepR()
-		db.ff.bm.writePending()
+		db.ff.finishDeferred()
 	}
 	db.persistCounters()
 	L.unsweepR()
 	// The fsyncs run with the readers going (FlexSpace.syncIO); the
 	// frozen memtable stays until they are done, as its entries are
 	// durable only then.
+	db.ff.syncDue = false // this is that sync
 	db.ff.syncIO(false, false)
 	L.sweepR()
 	db.ff.truncateTrailingBlocks()
