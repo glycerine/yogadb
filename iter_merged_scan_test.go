@@ -113,3 +113,61 @@ func TestScanWithUnflushedWritesReadsAheadInParallel(t *testing.T) {
 		t.Fatalf("with unflushed writes, the scan read FlexSpace's scattered VLOG values one at a time (at most %d in flight); want them read ahead in parallel", m)
 	}
 }
+
+// Unflushed large values, written in random key order, are read in the
+// parallel batches along with FlexSpace's, in the order the scan merges
+// them, rather than one at a time on the scanning goroutine.
+func TestScanReadsUnflushedVLOGValuesInBatches(t *testing.T) {
+	const n, unflushed = 20_000, 5_000
+	db, keys := loadScanTestDB(t, n)
+	defer db.Close()
+	model := make(map[string]string, n+unflushed)
+	for _, k := range keys {
+		model[string(k)] = string(scanTestValue(string(k), 0))
+	}
+	// New keys and overwrites, in random key order, in one batch each
+	// thousand: their VLOG entries are scattered in key order.
+	newKeys := generateBenchKeysNseed(unflushed, 77)
+	b := db.NewBatch()
+	for i, k := range newKeys {
+		key := string(k)
+		if i%4 == 0 {
+			key = string(keys[i]) // an overwrite
+		}
+		v := scanTestValue(key, 3)
+		panicOn(b.SetBytes([]byte(key), v, 0))
+		model[key] = string(v)
+		if (i+1)%1000 == 0 {
+			if _, err := b.Commit(false); err != nil {
+				t.Fatal(err)
+			}
+			b = db.NewBatch()
+		}
+	}
+	if db.memEmpty() {
+		t.Fatal("precondition: the writes were flushed")
+	}
+	db.View(func(ro *ReadOnlyTx) error {
+		it := ro.NewIter()
+		defer it.Close()
+		rows := 0
+		for it.SeekFirst(); it.Valid(); it.Next() {
+			v, _, _, err := it.FetchV()
+			if err != nil || string(v) != model[it.Key()] {
+				t.Fatalf("row %d %q: value %q err=%v, want %q", rows, it.Key(), v, err, model[it.Key()])
+			}
+			rows++
+		}
+		if rows != len(model) {
+			t.Fatalf("scanned %d rows, want %d", rows, len(model))
+		}
+		if it.singleReads > rows/50 {
+			t.Fatalf("%d of %d values were read one at a time on the scanning goroutine; want the unflushed ones read in the batches too", it.singleReads, rows)
+		}
+		t.Logf("%d rows, %d values read one at a time, %d batches started", rows, it.singleReads, it.scatterStarts)
+		if it.scatterStarts > 2 {
+			t.Fatalf("%d batches were started only when the scan got to them; want the batches after the first read ahead", it.scatterStarts)
+		}
+		return nil
+	})
+}

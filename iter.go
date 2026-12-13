@@ -140,6 +140,9 @@ type Iter struct {
 	// smallest of their entries not yet served.
 	memMerge bool
 	mc       memCursors
+	// gmc is where the gathering of a memMerge scan's batches has got to
+	// in the memtables (gatherVPtrs).
+	gmc memCursors
 
 	// Reusable buffers for key/value copies to avoid allocation per Next().
 	keyBuf []byte
@@ -194,8 +197,10 @@ type Iter struct {
 	sc  *vlogScatter
 	sc2 *vlogScatter
 	// scatterStarts counts the batches started for a value the scan
-	// already wanted: those not read ahead.
+	// already wanted: those not read ahead. singleReads counts the values
+	// a forward scan read on its own goroutine, outside any batch.
 	scatterStarts int
+	singleReads   int
 }
 
 // PathCounts returns diagnostic counters showing which Next() code paths were taken.
@@ -212,6 +217,7 @@ func (it *Iter) releaseIterState() {
 	it.snapshotHLC = 0
 	it.memMerge = false
 	it.mc.reset()
+	it.gmc.reset()
 	// Nil out span kvs slices so the GC can collect evicted cache entries
 	// that these spans may be the sole remaining reference to.
 	for i := it.pfSpanIdx; i < it.pfSpanCount; i++ {
@@ -1863,24 +1869,35 @@ func (it *Iter) vlogValueAppend(dst []byte, vp VPtr) ([]byte, error) {
 			return append(dst, v...), nil
 		}
 	}
+	if it.dir > 0 {
+		it.singleReads++
+	}
 	return vl.readAheadAppend(dst, vp, &it.ra, it.dir < 0)
 }
 
 // scatterAhead reads, in parallel, the VLOG values of the current row and
-// of the rows after it in the prefetch spans: up to iterPreFetchKeyCount
-// of them, stopping where they run in order in the VLOG (the readahead's
-// large reads do better there). It reports whether it read a batch that
-// starts with the current row's value.
+// of the rows after it in the prefetch spans (and, in a memMerge scan, in
+// the memtables, in the order the scan serves them): up to
+// vlogScatterMaxBatch of them, stopping where they run in order in the
+// VLOG (the readahead's large reads do better there). It reports whether
+// it read a batch that starts with the current row's value.
 func (it *Iter) scatterAhead(gen int64) bool {
-	if it.pfSpanIdx >= it.pfSpanCount {
-		return false // not serving from the spans (a merged scan)
+	var gmc *memCursors
+	if it.memMerge {
+		it.gmc = it.mc
+		gmc = &it.gmc
 	}
-	span := &it.pfSpans[it.pfSpanIdx]
-	if span.pos == 0 || span.pos > len(span.kvs) || &span.kvs[span.pos-1] != it.pKV {
-		return false
+	if it.pKV != &it.mergedKV || !it.memMerge {
+		if it.pfSpanIdx >= it.pfSpanCount {
+			return false // not serving from the spans (a merged seek)
+		}
+		span := &it.pfSpans[it.pfSpanIdx]
+		if span.pos == 0 || span.pos > len(span.kvs) || &span.kvs[span.pos-1] != it.pKV {
+			return false
+		}
 	}
 	limit := it.db.vlog.wbufOff.Load()
-	vps, toEnd := it.gatherVPtrs(it.sc.vpsAhead[:0], limit, it.pKV, it.pfSpanIdx)
+	vps, toEnd := it.gatherVPtrs(it.sc.vpsAhead[:0], limit, it.pKV, it.pfSpanIdx, gmc)
 	it.sc.vpsAhead = vps
 	if len(vps) < vlogScatterMin || vps[0] != it.pKV.Vptr {
 		return false
@@ -1897,7 +1914,9 @@ func (it *Iter) scatterAhead(gen int64) bool {
 // reading their values into sc2: the readers then have them read by the
 // time the scan gets there, rather than starting only when it does (a
 // reader takes longer to wake than the scan takes over a batch whose
-// values are read).
+// values are read). In a memMerge scan the batch also has the memtable
+// rows among the new spans' rows: the gather goes on from where sc's
+// stopped (gmc).
 func (it *Iter) scatterExtend(gen int64) {
 	it.sc.toEnd = false // once per batch
 	db := it.db
@@ -1905,9 +1924,13 @@ func (it *Iter) scatterExtend(gen int64) {
 		!it.fc.positioned || it.fc.fce == nil {
 		return // the spans are not to be extended (see Next)
 	}
+	var gmc *memCursors
+	if it.memMerge {
+		gmc = &it.gmc
+	}
 	from := it.prefetchExtend()
 	limit := db.vlog.wbufOff.Load()
-	vps, toEnd := it.gatherVPtrs(it.sc2.vpsAhead[:0], limit, nil, from)
+	vps, toEnd := it.gatherVPtrs(it.sc2.vpsAhead[:0], limit, nil, from, gmc)
 	it.sc2.vpsAhead = vps
 	if len(vps) < vlogScatterMin {
 		return
@@ -1917,10 +1940,13 @@ func (it *Iter) scatterExtend(gen int64) {
 }
 
 // gatherVPtrs appends to vps the VLOG pointers of first (if not nil) and
-// of the unserved rows of the spans from index fromSpan on: up to
-// iterPreFetchKeyCount, stopping where they run in order in the VLOG.
-// toEnd reports that it got to the end of the spans.
-func (it *Iter) gatherVPtrs(vps []VPtr, limit int64, first *KV, fromSpan int) (_ []VPtr, toEnd bool) {
+// of the rows after it, in the order the scan serves them: the unserved
+// rows of the spans from index fromSpan on, and, if mc is not nil, the
+// memtable rows mc is at whose keys come before the spans run out, which
+// it moves mc past (a FlexSpace row with the same key as one of them is
+// not served). Up to vlogScatterMaxBatch, stopping where they run in
+// order in the VLOG. toEnd reports that it got to the end of the spans.
+func (it *Iter) gatherVPtrs(vps []VPtr, limit int64, first *KV, fromSpan int, mc *memCursors) (_ []VPtr, toEnd bool) {
 	run := 0 // values in a row that each follow the one before in the VLOG
 	add := func(kv *KV) bool {
 		if kv.isTombstone() || !kv.HasVPtr() {
@@ -1944,23 +1970,56 @@ func (it *Iter) gatherVPtrs(vps []VPtr, limit int64, first *KV, fromSpan int) (_
 			vps = vps[:len(vps)-inOrderRun]
 			return false
 		}
-		return len(vps) < iterPreFetchKeyCount
+		return len(vps) < vlogScatterMaxBatch
 	}
 	more := true
 	if first != nil {
 		more = add(first) && len(vps) == 1
 	}
 	i, j := fromSpan, 0
-	for ; more && i < it.pfSpanCount; i++ {
-		sp := &it.pfSpans[i]
-		for j = sp.pos; more && j < sp.end; j++ {
-			more = add(&sp.kvs[j])
+	if i < it.pfSpanCount {
+		j = it.pfSpans[i].pos
+	}
+	for more {
+		// The next span row.
+		for i < it.pfSpanCount && j >= it.pfSpans[i].end {
+			if i++; i < it.pfSpanCount {
+				j = it.pfSpans[i].pos
+			}
 		}
-		if !more && j == sp.end {
-			i++ // stopped at the span's last row
+		if i >= it.pfSpanCount {
+			break
+		}
+		s := &it.pfSpans[i].kvs[j]
+		shadowed := false
+		if mc != nil {
+			for mp := mc.peek(); more && mp != nil && mp.Key <= s.Key; mp = mc.peek() {
+				shadowed = shadowed || mp.Key == s.Key
+				more = add(mp)
+				mc.next(mp.Key)
+			}
+			if !more {
+				if shadowed {
+					j++
+				}
+				break
+			}
+		}
+		j++
+		if !shadowed {
+			more = add(s)
 		}
 	}
-	return vps, i >= it.pfSpanCount && (more || j == it.pfSpans[it.pfSpanCount-1].end || it.pfSpanCount == fromSpan)
+	// At the end of the spans if no row of them is left.
+	for ; i < it.pfSpanCount; i++ {
+		if j < it.pfSpans[i].end {
+			return vps, false
+		}
+		if i+1 < it.pfSpanCount {
+			j = it.pfSpans[i+1].pos
+		}
+	}
+	return vps, true
 }
 
 // GetAnySizeAppend is GetAnySize that appends the value to dst, with

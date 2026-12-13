@@ -28,9 +28,12 @@ const (
 	// so that the scan waits little before it can go on.
 	vlogScatterFirstChunk = 8
 	vlogScatterChunk      = 32
-	// vlogScatterMaxChunks is the most chunks a batch of
-	// iterPreFetchKeyCount values is split into.
-	vlogScatterMaxChunks = 1 + (iterPreFetchKeyCount-vlogScatterFirstChunk+vlogScatterChunk-1)/vlogScatterChunk
+	// vlogScatterMaxBatch is the most values a batch has: the rows of the
+	// prefetch spans (iterPreFetchKeyCount), and as many again of a
+	// merged scan's memtable rows among them.
+	vlogScatterMaxBatch = 2 * iterPreFetchKeyCount
+	// vlogScatterMaxChunks is the most chunks a batch is split into.
+	vlogScatterMaxChunks = 1 + (vlogScatterMaxBatch-vlogScatterFirstChunk+vlogScatterChunk-1)/vlogScatterChunk
 	// vlogScatterMaxReaders is the most long-lived readers a database has.
 	vlogScatterMaxReaders = 8
 	// vlogScatterMaxValue is the largest value read ahead this way; a
