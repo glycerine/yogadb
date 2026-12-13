@@ -552,6 +552,24 @@ installed and dropped, and maintenance finishes (section 12).
   about 5%. A count of reservations held, letting the last writer to clear
   publish without a scan, was tried and was slower: the count is one more
   line every writer writes, and under load it rarely reaches zero.
+
+  After step 3c (convoy table, means of 3 to 5 runs of 2s, against
+  master): one writer 2.22M/s against 2.87M/s, 8 writers 2.98M/s against
+  4.15M/s, 47 writers 3.18M/s against 3.44M/s. With one writer, about
+  45ns of the gap was a `time.Now` per Put in `advanceGrace`, now timed by
+  the Put's HLC; the rest is the version kept on each overwrite. With 8
+  writers, `commitWait` is 29% of the CPU: the scan's loads of slots
+  other writers have just written, the CAS on `visible`, and the wait for
+  writers below. Three changes were tried and gave nothing: packing the
+  slots into 4 cache lines instead of one each; raising `visible` past
+  `h`, to the least of the clock and the reservations at or above `h`, so
+  that later writers find themselves covered; and one scanner at a time,
+  the others spinning on `visible`, which was slower (2.69M/s).
+
+  End to end the gap is small. `yogabench ycsb`, 16 threads, 1M keys,
+  zipf, single runs (Mops, mvcc against master): fill 1.38 / 1.62,
+  A 0.86 / 0.92, B 1.30 / 1.34, C 1.60 / 1.61, D 2.00 / 2.10,
+  E 0.114 / 0.103, F 0.61 / 0.66.
 - **Memory:** versions until the memtable is flushed; old intervals until
   readers let go of them.
 - **Long readers:** memory, as above. Nothing else.
@@ -773,7 +791,7 @@ latency while a flush installs.
    writers are as before (20-39M rows/s), except while the flusher works
    off a backlog: a View waits for `flushMu` (3c).
 
-   **3c. Views stop holding `flushMu`.** A View no longer keeps the
+   **3c (done). Views stop holding `flushMu`.** A View no longer keeps the
    flusher out: rotations, installs and drops run while it is open. What
    it reads, and why that stays right:
 
