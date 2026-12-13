@@ -1539,6 +1539,12 @@ type FlexDB struct {
 	// wscratch[w] belongs to the holder of write stripe w.
 	wscratch []writeScratch
 
+	// mvcc is the visibility watermark (mvcc.go, MVCC.md section 3.1).
+	mvcc mvccState
+	// testHookApplied, if set, runs in a concurrent write after its
+	// version is in the memtable and before its reservation is cleared.
+	testHookApplied func(h HLC)
+
 	allowReads atomic.Bool
 
 	keyBloom         *keyBloom
@@ -1994,16 +2000,22 @@ func openFlexEngine(path string, cfg Config, fs vfs.FS, passive bool) (*FlexDB, 
 	}
 	db.topMutRW.init()
 	db.wscratch = make([]writeScratch, len(db.topMutRW.wstripes))
+	db.mvcc.init(len(db.topMutRW.wstripes))
 	db.topMutRW.onWritersStopped = func() {
 		if m := db.mt; m != nil {
 			m.gatherWriteSlots()
 			m.walSync()
 		}
+		// No writer is applying anything: every HLC taken so far is
+		// in (rule G1: before a rotation publishes its new version).
+		db.publishAllVisible()
 	}
 	db.topMutRW.beforeWritersResume = func() {
 		if m := db.mt; m != nil {
 			m.walResume()
 		}
+		// What the holder of the sweep wrote is in.
+		db.publishAllVisible()
 	}
 	db.topMutRW.beforeUnlock = func() {
 		db.refreshBelowMaybe()
@@ -3990,7 +4002,7 @@ func (db *FlexDB) Put(key string, value []byte, vtyp uint64) (hlc HLC, err error
 	} else if ok {
 		var spilled bool
 		hlc, spilled, err = db.sharedPut(w, key, value, vtyp, false, ahead)
-		db.endWrite(w)
+		db.endWrite(w, hlc)
 		if spilled && err == nil {
 			err = db.makeWalRoom()
 		}
@@ -4657,8 +4669,9 @@ func (db *FlexDB) Delete(key string) error {
 		return err
 	} else if ok {
 		var spilled bool
-		_, spilled, err = db.sharedPut(w, key, nil, 0, true, valueAhead{})
-		db.endWrite(w)
+		var h HLC
+		h, spilled, err = db.sharedPut(w, key, nil, 0, true, valueAhead{})
+		db.endWrite(w, h)
 		if spilled && err == nil {
 			err = db.makeWalRoom()
 		}
@@ -5406,8 +5419,8 @@ func (db *FlexDB) Merge(key string, fn func(oldVal []byte, exists bool, oldVtyp 
 	if w, ok, err := db.beginWrite(); err != nil {
 		return err
 	} else if ok {
-		spilled, err := db.sharedMerge(w, key, fn)
-		db.endWrite(w)
+		h, spilled, err := db.sharedMerge(w, key, fn)
+		db.endWrite(w, h)
 		if spilled && err == nil {
 			err = db.makeWalRoom()
 		}

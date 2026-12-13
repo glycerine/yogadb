@@ -319,8 +319,15 @@ func (db *FlexDB) beginWrite() (w uint32, ok bool, err error) {
 	}
 }
 
-func (db *FlexDB) endWrite(w uint32) {
+// endWrite clears the stripe's reservation (rule V2), releases the stripe,
+// and, if the caller wrote at HLC h (h != 0), waits until the watermark
+// covers it (rule V4).
+func (db *FlexDB) endWrite(w uint32, h HLC) {
+	db.mvcc.clear(w)
 	db.topMutRW.unlockWrite(w)
+	if h != 0 {
+		db.commitWait(h)
+	}
 }
 
 // makeRoom flushes a full active memtable into FlexSpace. It waits for a
@@ -439,7 +446,12 @@ func (db *FlexDB) putValueAhead(key string, value []byte) (valueAhead, error) {
 // stripe w and the key lock. spilled is as for logAppendRecord.
 func (db *FlexDB) sharedCommitKeyLocked(w uint32, m *memtable, kv *KV, h uint64) (spilled bool, err error) {
 	newState := kvToState(*kv)
+	// Rule V1: reserve below the HLC before taking it.
+	db.mvcc.reserve(w, db.hlc.Aload())
 	kv.Hlc = db.hlc.CreateSendOrLocalEvent()
+	if db.testHookApplied != nil {
+		defer db.testHookApplied(kv.Hlc)
+	}
 
 	// WAL stores VPtr metadata for large values. The VLOG entry reaches
 	// the OS before the WAL record does (beforeWALWrite).
@@ -473,10 +485,10 @@ func (db *FlexDB) sharedCommitKeyLocked(w uint32, m *memtable, kv *KV, h uint64)
 // a read stripe and the key lock from the read of the old value to the
 // insert of the new one, so no other write to the key and no flush install
 // comes between them.
-func (db *FlexDB) sharedMerge(w uint32, key string, fn func(oldVal []byte, exists bool, oldVtyp uint64) (newVal []byte, write bool, doDelete bool, newVtyp uint64)) (spilled bool, err error) {
+func (db *FlexDB) sharedMerge(w uint32, key string, fn func(oldVal []byte, exists bool, oldVtyp uint64) (newVal []byte, write bool, doDelete bool, newVtyp uint64)) (hlc HLC, spilled bool, err error) {
 	const x = false
 	if err := validateUserKey(key); err != nil {
-		return false, err
+		return 0, false, err
 	}
 	r := db.topMutRW.lockRead()
 	defer db.topMutRW.unlockRead(r)
@@ -504,14 +516,14 @@ func (db *FlexDB) sharedMerge(w uint32, key string, fn func(oldVal []byte, exist
 		if !kv.isTombstone() {
 			val, vtyp, _, err := db.resolveVPtr(kv, x)
 			if err != nil {
-				return false, err
+				return 0, false, err
 			}
 			oldVal, exists, oldVtyp = val, true, vtyp
 		}
 	} else {
 		val, found, vtyp, _, err := db.getPassthrough(key, x)
 		if err != nil {
-			return false, fmt.Errorf("flexdb: merge getPassthrough: %w", err)
+			return 0, false, fmt.Errorf("flexdb: merge getPassthrough: %w", err)
 		}
 		if found {
 			oldVal, exists, oldVtyp = val, true, vtyp
@@ -520,17 +532,18 @@ func (db *FlexDB) sharedMerge(w uint32, key string, fn func(oldVal []byte, exist
 
 	newVal, write, doDelete, newVtyp := fn(oldVal, exists, oldVtyp)
 	if write && doDelete {
-		return false, fmt.Errorf("flexdb: Merge callback returned both doWrite=true and doDelete=true; these are mutually exclusive")
+		return 0, false, fmt.Errorf("flexdb: Merge callback returned both doWrite=true and doDelete=true; these are mutually exclusive")
 	}
 	if !write && !doDelete {
-		return false, nil
+		return 0, false, nil
 	}
 	if doDelete {
 		newVal, newVtyp = nil, 0
 	}
 	nkv, err := db.sharedBuildKV(m, key, h, newVal, newVtyp, doDelete, true, valueAhead{})
 	if err != nil {
-		return false, err
+		return 0, false, err
 	}
-	return db.sharedCommitKeyLocked(w, m, &nkv, h)
+	spilled, err = db.sharedCommitKeyLocked(w, m, &nkv, h)
+	return nkv.Hlc, spilled, err
 }
