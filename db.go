@@ -462,6 +462,10 @@ func (s *Batch) CommitGetMetrics(doFsync bool) (HLCInterval, *Metrics, error) {
 	return s.commitMaybeMetrics(doFsync, true)
 }
 
+// testHookBetweenChunks, if set, is called by the flusher between two
+// install chunks, holding flushMu only.
+var testHookBetweenChunks func()
+
 // testHookBatchApplied, if set, is called by a Batch commit once its
 // keys are in the memtable, before it lets the writers and readers go on.
 var testHookBatchApplied func()
@@ -1632,6 +1636,9 @@ type FlexDB struct {
 	// section 4.3): the lock-held write paths then take the memtable's
 	// and caches' locks (x false). Only that WriteTx runs them meanwhile.
 	sharedTx bool
+	// rotations counts rotations of the active memtable. Under flushMu.
+	rotations uint64
+
 	// exclusiveTx makes every WriteTx take the database to itself (tests).
 	exclusiveTx bool
 
@@ -3815,6 +3822,9 @@ func (db *FlexDB) CheckIntegrity() []IntegrityError {
 // disk in FLEXSPACE.KV128.BLOCKS and fsyncs it.
 // Users must call Sync after Puts for them to be durable.
 func (db *FlexDB) Sync() (err error) {
+	if ok, err := db.syncShared(); ok {
+		return err
+	}
 	db.lockMaint()
 	autoVacuumHandoff := false
 	defer func() {
@@ -6588,6 +6598,9 @@ flush:
 		}
 		if done {
 			break
+		}
+		if testHookBetweenChunks != nil {
+			testHookBetweenChunks()
 		}
 		if L.flushAwaited.Load() > 0 {
 			// A View or a maintenance operation waits for flushMu: it

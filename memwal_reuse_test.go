@@ -57,7 +57,11 @@ func memwalReuseCheckAfterCrash(t *testing.T, fs *vfs.MemFS, dir, want string) {
 // After a checkpoint (Sync), the MEMWAL is not truncated: the next
 // generation overwrites it in place, so its fdatasyncs need not allocate.
 // Its records after a crash are replayed, and the earlier generation's,
-// still in the file after them, are not.
+// still in the file after them, are not. A Sync that runs with readers
+// going on rotates the memtable, and with it the MEMWAL: the active file
+// becomes the frozen one, and the new memtable takes the file retired by
+// the rotation before (a new one on the first rotation). So the file
+// written in place after the second Sync is the one of the first.
 func TestMEMWAL_ReusedInPlaceAfterCheckpoint(t *testing.T) {
 	fs := vfs.NewCrashableMem()
 	dir := "test_memwal_reuse_inplace"
@@ -69,6 +73,11 @@ func TestMEMWAL_ReusedInPlaceAfterCheckpoint(t *testing.T) {
 	memwalReuseSetA(t, db, "v1")
 	memwalReuseSetA(t, db, "v2")
 	before := memwalReuseSize(t, fs, walPath)
+	if err := db.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	memwalReuseSetA(t, db, "v1b")
+	memwalReuseSetA(t, db, "v2b")
 	if err := db.Sync(); err != nil {
 		t.Fatal(err)
 	}

@@ -611,6 +611,14 @@ installed and dropped, and maintenance finishes (section 12).
   that runs with readers going on, `Clear(true)` and a DeleteRange over
   every key tombstone each key and report `allGone` false, rather than
   reinitialize the database.
+- `Sync` flushes as the flusher does, with readers going on between its
+  install chunks: it waits for the rotation of the memtable it started
+  with and that memtable's install. FlexSpace's fsyncs at the end of an
+  install run outside the read sweep (`FlexSpace.syncIO`), which only
+  covers `truncateTrailingBlocks`. A state that needs the database to
+  itself (as for a WriteTx, and with `PiggybackGC_on_SyncOrFlush`) keeps
+  the exclusive Sync. After a rotating Sync the MEMWAL file in use is the
+  one retired by the rotation before; it is written over in place.
 - `Len` inside a View stops the writers for its count, so it waits for a
   WriteTx in progress.
 - `Close` waits for registered readers; a leaked iterator makes it wait

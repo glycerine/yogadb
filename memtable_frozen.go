@@ -285,6 +285,7 @@ func (db *FlexDB) rotateSwap(nm *memtable) {
 	db.frozen = old
 	db.frozenGraced = false
 	db.mt = nm
+	db.rotations++
 	db.belowMaybe.Store(true)
 }
 
@@ -327,7 +328,13 @@ func (db *FlexDB) finishFrozenFlush() error {
 		return fmt.Errorf("flush dirty pages: %w", err)
 	}
 	db.persistCounters()
-	db.ff.Sync()
+	L.unsweepR()
+	// The fsyncs run with the readers going (FlexSpace.syncIO); the
+	// frozen memtable stays until they are done, as its entries are
+	// durable only then.
+	db.ff.syncIO(false, false)
+	L.sweepR()
+	db.ff.truncateTrailingBlocks()
 	fz := db.frozen
 	db.frozen = nil
 	db.flushSeq++

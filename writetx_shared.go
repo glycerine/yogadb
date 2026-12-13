@@ -195,3 +195,59 @@ func (tx *WriteTx) rollbackShared() error {
 	}
 	return nil
 }
+
+// syncShared is Sync with readers going on: the memtable it starts with is
+// rotated and installed as the flusher does it, and then FlexSpace, the
+// VLOG and the directory are synced. It reports false, holding nothing,
+// for a state that needs the database to itself; Sync then takes the
+// exclusive path.
+func (db *FlexDB) syncShared() (ok bool, err error) {
+	L := &db.topMutRW
+	L.lockFlush()
+	if !db.sharedTxOK() || db.cfg.PiggybackGC_on_SyncOrFlush {
+		L.unlockFlush()
+		return false, nil
+	}
+	// The writes before this call are in the active memtable or the
+	// frozen one: wait for the next rotation and the install after it.
+	target := db.rotations + 1
+	needRot := !db.mt.empty.Load()
+	L.unlockFlush()
+	for {
+		L.lockFlush()
+		done := db.frozen == nil && (!needRot || db.rotations >= target)
+		L.unlockFlush()
+		if done {
+			break
+		}
+		if err := db.doFlush(); err != nil {
+			return true, err
+		}
+	}
+	L.lockFlush()
+	defer L.unlockFlush()
+	if !needRot && db.cache != nil && db.cache.hasDirtyPages() {
+		L.sweepR()
+		err := db.cache.flushDirtyPages()
+		if err == nil {
+			db.persistCounters()
+			db.ff.Sync()
+		}
+		L.unsweepR()
+		if err != nil {
+			return true, fmt.Errorf("flexdb: Sync flush dirty pages: %w", err)
+		}
+	}
+	if db.cfg.OmitMemWalFsync {
+		if err := db.vlog.sync(); err != nil {
+			return true, fmt.Errorf("flexdb: Sync VLOG: %w", err)
+		}
+	}
+	if db.dirSyncNeeded {
+		if err := syncDir(db.vfs, db.Path); err != nil {
+			return true, fmt.Errorf("flexdb: sync dir: %w", err)
+		}
+		db.dirSyncNeeded = false
+	}
+	return true, nil
+}

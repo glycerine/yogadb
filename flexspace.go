@@ -754,6 +754,17 @@ func (ff *FlexSpace) syncR(isGC bool) {
 }
 
 func (ff *FlexSpace) syncRWithCheckpoint(isGC bool, forceCheckpoint bool) {
+	ff.syncIO(isGC, forceCheckpoint)
+	ff.truncateTrailingBlocks()
+}
+
+// syncIO is Sync without truncateTrailingBlocks: it writes and fsyncs the
+// current block's unflushed bytes, the redo log and, when due, the CoW
+// checkpoint. Of what readers use (the FlexTree's extents and links, the
+// block buffer, the block bytes in place) it changes nothing, so it may
+// run while they read. truncateTrailingBlocks may move the current block,
+// which bm.read consults, and so may not.
+func (ff *FlexSpace) syncIO(isGC bool, forceCheckpoint bool) {
 	if ff.beforeSync != nil {
 		ff.beforeSync()
 	}
@@ -783,7 +794,6 @@ func (ff *FlexSpace) syncRWithCheckpoint(isGC bool, forceCheckpoint bool) {
 			ff.redoLogSync()
 		}
 	}
-	ff.truncateTrailingBlocks()
 }
 
 // Sync flushes all in-memory state to disk.
