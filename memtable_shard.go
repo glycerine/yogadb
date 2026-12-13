@@ -68,6 +68,7 @@ func (m *memtable) initShards() {
 	m.shards = make([]*memShard, memShardCount)
 	for i := range m.shards {
 		m.shards[i] = &memShard{ks: makeKeyStable(64)}
+		m.shards[i].ks.mv = m.mv
 	}
 	m.ord = nil
 	m.ordSorted = 0
@@ -90,7 +91,7 @@ func (m *memtable) clearShards(x bool) {
 
 func (m *memtable) shardsLen() (n int64) {
 	for _, sh := range m.shards {
-		n += int64(len(sh.ks.kvs))
+		n += int64(sh.ks.nslots)
 	}
 	return n
 }
@@ -109,7 +110,7 @@ func (m *memtable) shardsPut(kv KV, x bool) (old KV, replaced bool, freed int) {
 	// access (a Batch commit, most of all) adds a key that comes after
 	// them all to the end of ord, so that a load of ascending keys leaves
 	// nothing to put in order. No ordered reader runs meanwhile.
-	slot := len(sh.ks.kvs) - 1
+	slot := sh.ks.nslots - 1
 	if x && sh.merged == slot && (len(m.ord) == 0 || m.ord[len(m.ord)-1].key < kv.Key) {
 		m.ord = append(m.ord, memOrdEnt{pfx: keyStablePrefix(kv.Key), sh: uint32(i), slot: uint32(slot), key: kv.Key})
 		sh.merged = slot + 1
@@ -187,7 +188,7 @@ func (m *memtable) putBatchX(puts []KV, x bool) []memPutResult {
 				old, replaced, freed := ks.setHV(&puts[i], hs[i], x, floor)
 				res[i] = memPutResult{old: old, replaced: replaced}
 				m.keptAbove(replaced, old, floor)
-				slots[i] = uint32(len(ks.kvs) - 1) // only this worker writes ks
+				slots[i] = uint32(ks.nslots - 1) // only this worker writes ks
 				// The replaced version is kept (keyStable.olds).
 				d += int64(kvSizeApprox(&puts[i]) - freed)
 			}
@@ -296,7 +297,7 @@ func (m *memtable) ensureOrdered(x bool) []memOrdEnt {
 		if locked {
 			ks.mu.Lock()
 		}
-		ends[i] = len(ks.kvs)
+		ends[i] = ks.nslots
 		if locked {
 			ks.mu.Unlock()
 		}
@@ -323,9 +324,9 @@ func (m *memtable) ensureOrdered(x bool) []memOrdEnt {
 		}
 		end := ends[i]
 		for slot := sh.merged; slot < end; slot++ {
-			kv := &ks.kvs[slot]
-			ents = append(ents, memOrdEnt{pfx: keyStablePrefix(kv.Key), sh: uint32(i), slot: uint32(slot), key: kv.Key})
-			hlcs = append(hlcs, kv.Hlc)
+			key := ks.at(slot)
+			ents = append(ents, memOrdEnt{pfx: keyStablePrefix(key), sh: uint32(i), slot: uint32(slot), key: key})
+			hlcs = append(hlcs, ks.newestHLC(slot))
 		}
 		if locked {
 			ks.mu.Unlock()

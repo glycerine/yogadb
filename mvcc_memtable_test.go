@@ -96,30 +96,39 @@ func TestKeyStableVersionsFloor(t *testing.T) {
 	}
 	put("a10", 10, 0)
 	put("a20", 20, 0) // floor 0 keeps everything
-	if len(s.olds) != 1 {
-		t.Fatalf("olds = %d", len(s.olds))
+	if s.liveVers() != 2 {
+		t.Fatalf("versions = %d", s.liveVers())
 	}
 	// A reader below 20 may exist (floor 15): keep a10 too.
 	put("a30", 30, 15)
-	if len(s.olds) != 2 {
-		t.Fatalf("olds = %d", len(s.olds))
+	if s.liveVers() != 3 {
+		t.Fatalf("versions = %d", s.liveVers())
 	}
 	if kv, ok := s.getAt("a", 12, true); !ok || string(kv.Value) != "a10" {
 		t.Fatalf("getAt(12) = %q %v", kv.Value, ok)
 	}
 	// Every snapshot is now at or above 30: a40 replaces a30, which is
 	// all any reader can want besides a40.
-	if freed := put("a40", 40, 30); freed == 0 {
-		t.Fatal("nothing freed")
+	// a20 and a10 go, 24+1+3 bytes each.
+	if freed := put("a40", 40, 30); freed != 56 {
+		t.Fatalf("freed %d, want 56", freed)
 	}
-	if len(s.olds) != 2 {
-		t.Fatalf("olds grew to %d", len(s.olds))
+	if s.liveVers() != 2 || s.nvers > 4 { // a record is taken before the drop frees one
+		t.Fatalf("versions grew to %d (records %d)", s.liveVers(), s.nvers)
 	}
 	for i := 0; i < 100; i++ {
-		put("ax", HLC(50+i), HLC(49+i))
+		// Each drops the version two back: a30 and a40 (28 bytes), then
+		// ax (27).
+		want := 27
+		if i < 2 {
+			want = 28
+		}
+		if freed := put("ax", HLC(50+i), HLC(49+i)); freed != want {
+			t.Fatalf("put %d freed %d, want %d", i, freed, want)
+		}
 	}
-	if len(s.olds) != 2 {
-		t.Fatalf("olds grew to %d", len(s.olds))
+	if s.liveVers() != 2 || s.nvers > 4 { // a record is taken before the drop frees one
+		t.Fatalf("versions grew to %d (records %d)", s.liveVers(), s.nvers)
 	}
 	if kv, ok := s.getAt("a", 148, true); !ok || string(kv.Value) != "ax" || kv.Hlc != 148 {
 		t.Fatalf("getAt(148) = %q %v %v", kv.Value, kv.Hlc, ok)

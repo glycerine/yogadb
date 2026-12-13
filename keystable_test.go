@@ -35,14 +35,14 @@ func TestKeyStableAddFindAndSortedOrder(t *testing.T) {
 	}
 	assertKeyStableMatchesModel(t, s, model)
 
-	kvsBefore, sortedBefore := len(s.kvs), len(s.sorted)
+	kvsBefore, sortedBefore := s.nslots, len(s.sorted)
 	dup := s.addKey([]byte("charlie"))
 	if dup != model["charlie"] {
 		t.Fatalf("duplicate add returned kv index %d, want %d", dup, model["charlie"])
 	}
-	if len(s.kvs) != kvsBefore || len(s.sorted) != sortedBefore {
+	if s.nslots != kvsBefore || len(s.sorted) != sortedBefore {
 		t.Fatalf("duplicate add changed lengths: kvs=%d/%d sorted=%d/%d",
-			len(s.kvs), kvsBefore, len(s.sorted), sortedBefore)
+			s.nslots, kvsBefore, len(s.sorted), sortedBefore)
 	}
 	assertKeyStableMatchesModel(t, s, model)
 
@@ -66,17 +66,13 @@ func TestKeyStableConstructorsAndCapHints(t *testing.T) {
 	if s.Len() != 0 {
 		t.Fatalf("fresh makeKeyStable Len = %d, want 0", s.Len())
 	}
-	if cap(s.sorted) < 3 || cap(s.kvs) < 3 || cap(s.nextSameHash) < 3 {
-		t.Fatalf("makeKeyStable(3) capacities sorted=%d kvs=%d nextSameHash=%d, want at least 3",
-			cap(s.sorted), cap(s.kvs), cap(s.nextSameHash))
-	}
-	if s.headmap == nil {
-		t.Fatal("makeKeyStable should initialize headmap")
+	if cap(s.sorted) < 3 {
+		t.Fatalf("makeKeyStable(3) capacity sorted=%d, want at least 3", cap(s.sorted))
 	}
 
 	defaultSized := makeKeyStable(0)
-	if got, want := cap(defaultSized.kvs), 256<<10; got < want {
-		t.Fatalf("makeKeyStable(0) kvs cap = %d, want at least %d", got, want)
+	if got, want := cap(defaultSized.sorted), 256<<10; got < want {
+		t.Fatalf("makeKeyStable(0) sorted cap = %d, want at least %d", got, want)
 	}
 
 	sp := newKeyStable(2)
@@ -110,7 +106,7 @@ func TestKeyStableCopiesInputBytes(t *testing.T) {
 func TestKeyStableAppendHelpersAndHashChains(t *testing.T) {
 	s := newKeyStable(8)
 
-	s.headmap = nil
+	s.ix.Store(nil)
 	h := xxhash.Sum64String("nil-map")
 	nilMapIdx := s.appendKeyString("nil-map", h)
 	if got, found := s.findSlotByString("nil-map", h); !found || got != nilMapIdx {
@@ -137,19 +133,21 @@ func TestKeyStableAppendHelpersAndHashChains(t *testing.T) {
 		t.Fatalf("findSlotByString(string) = (%d, %v), want (%d, true)", got, found, stringIdx)
 	}
 
+	// Two slots of one key (only a test makes them): the index probes
+	// past a removed one to the other.
 	h = xxhash.Sum64String("dup")
-	tail := s.appendKeyString("dup", h)
-	head := s.appendKeyString("dup", h)
-	if got, found := s.findSlotByString("dup", h); !found || got != head {
-		t.Fatalf("findSlotByString(dup) = (%d, %v), want newest head %d", got, found, head)
+	first := s.appendKeyString("dup", h)
+	second := s.appendKeyString("dup", h)
+	if got, found := s.findSlotByString("dup", h); !found || got != first {
+		t.Fatalf("findSlotByString(dup) = (%d, %v), want first %d", got, found, first)
 	}
 
-	s.removeSlotFromHeadmap(tail)
-	if got, found := s.findSlotByString("dup", h); !found || got != head {
-		t.Fatalf("after tail removal findSlotByString(dup) = (%d, %v), want head %d", got, found, head)
+	s.removeSlotFromHeadmap(first)
+	if got, found := s.findSlotByString("dup", h); !found || got != second {
+		t.Fatalf("after first's removal findSlotByString(dup) = (%d, %v), want second %d", got, found, second)
 	}
 
-	s.removeSlotFromHeadmap(head)
+	s.removeSlotFromHeadmap(second)
 	if _, found := s.findSlotByString("dup", h); found {
 		t.Fatal("after removing both duplicate chain entries, dup should not be found")
 	}
@@ -163,8 +161,7 @@ func TestKeyStableEnsureHeadmapRebuildSkipsDeletedKeys(t *testing.T) {
 		t.Fatal("delKey(a) = false, want true")
 	}
 
-	s.headmap = nil
-	s.nextSameHash = s.nextSameHash[:0]
+	s.rebuildIndex(s.nslots)
 	ha := xxhash.Sum64String("a")
 	hb := xxhash.Sum64String("b")
 	if got, found := s.findSlotByBytes([]byte("a"), ha); found {
@@ -396,9 +393,9 @@ func TestKeyStableClearReusesTable(t *testing.T) {
 	s.delKey([]byte("a"))
 	const x = true
 	s.clear(x)
-	if len(s.kvs) != 0 || len(s.sorted) != 0 {
+	if s.nslots != 0 || len(s.sorted) != 0 {
 		t.Fatalf("clear left lengths kvs=%d sorted=%v",
-			len(s.kvs), len(s.sorted))
+			s.nslots, len(s.sorted))
 	}
 
 	idx := s.addKey([]byte("fresh"))
@@ -415,16 +412,19 @@ func TestKeyStableClearZerosRetainedKVSlots(t *testing.T) {
 	const x = true
 
 	s.set(KV{Key: "a", Value: []byte("value"), Vptr: VPtr{Length: 5, Offset: 9}, Hlc: 11}, x)
-	retained := s.kvs[:len(s.kvs)]
+	sl := s.slot(0)
+	rec := s.vkv(1)
+	keys := s.keys[:1]
 	s.clear(x)
 
-	if retained[0].Key != "" || retained[0].Value != nil || retained[0].Vptr != (VPtr{}) || retained[0].Hlc != 0 {
-		t.Fatalf("clear retained stale KV slot: %#v", retained[0])
+	if keys[0] != "" || sl.hash != 0 || sl.head.Load() != 0 {
+		t.Fatalf("clear retained stale slot: %q hash %x head %d", keys[0], sl.hash, sl.head.Load())
 	}
-	for i, head := range s.headmap {
-		if head != 0 {
-			t.Fatalf("clear left headmap[%d] = %d, want 0", i, head)
-		}
+	if r := *rec; r.Key != "" || r.Value != nil || r.Vptr != (VPtr{}) || r.Hlc != 0 {
+		t.Fatalf("clear retained stale KV record: %#v", r)
+	}
+	if s.ix.Load() != nil {
+		t.Fatal("clear left the index")
 	}
 	if s.sortedDirty {
 		t.Fatal("clear left sortedDirty=true")
@@ -866,7 +866,7 @@ func TestKeyStable_set_then_set(t *testing.T) {
 	if n3 != 1 {
 		t.Fatalf("expected len of 1, got %v", n3)
 	}
-	nkvs := len(s.kvs)
+	nkvs := s.nslots
 	if nkvs != 1 {
 		t.Fatalf("expected nkvs = 1; got %v", nkvs)
 	}

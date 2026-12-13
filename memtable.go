@@ -212,6 +212,15 @@ func (m *memtable) put(kv KV, x bool) (KV, bool) {
 	return old, replaced
 }
 
+// setMV gives m, and its sub-tables, the database's MVCC state: then a
+// sub-table's unlinked versions wait out a grace period before reuse.
+func (m *memtable) setMV(mv *mvccState) {
+	m.mv = mv
+	for _, sh := range m.shards {
+		sh.ks.mv = mv
+	}
+}
+
 func (m *memtable) floorHLC() HLC {
 	if m.mv == nil {
 		return 0

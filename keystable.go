@@ -2,10 +2,12 @@ package yogadb
 
 import (
 	"fmt"
+	"math/bits"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/cespare/xxhash/v2"
 )
@@ -118,15 +120,22 @@ import (
 // for deletes or tombstones here. memtable.go only does
 // set(), get(), and clear(); and ascend/descend ranges.
 type keyStable struct {
+	// The slots, one per key, in arrival order, and the versions, in
+	// arenas of chunks that never move (ksLoc): a reader that holds an
+	// index into either reads the same place for as long as it likes.
+	// slotsP and versP publish the chunk directories to the readers;
+	// slotDir and verDir are the writers' copies.
+	slotsP  atomic.Pointer[[][]ksSlot]
+	versP   atomic.Pointer[[]ksVerChunk]
+	slotDir [][]ksSlot
+	verDir  []ksVerChunk
+	nslots  int      // slots in use
+	keys    []string // slot -> key; under mu
+	nvers   int      // version records ever handed out
 
-	// kvs is only appended to or overwritten, never moved.
-	kvs          []KV     // stable slot storage.
-	hashes       []uint64 // parallel to kvs. hashes[i] holds the hash of kvs[i].Key
-	nextSameHash []int    // collision chain for headmap; parallel to kvs.
-
-	// headmap is a hashmap. We Hash bucket -> index into kvs.
-	// Stored as slot+1 so zero means empty.
-	headmap []int // we manage the growth of this hashmap ourselves.
+	// ix is the hash index, published to the readers. A writer adds a
+	// slot to it in place; a bigger one is built whole and published.
+	ix atomic.Pointer[ksIndex]
 
 	sorted []int // indexes of kvs in ascending key order.
 
@@ -138,36 +147,97 @@ type keyStable struct {
 	sortScratch []keyStableSortEnt
 	mergeBuf    []int
 
-	// get() calls can force sorts which are mutation, and
-	// get() can be concurrent from multiple readers at once. so protect
-	// the sorting when the call argument x is false. An x == true means
-	// exclusive db access; that the db.topMutRW is already write locked
-	// by the caller. In this case, we can skip locking mu.
+	// mu: writers hold it, and the readers that read more than one key
+	// (ordered scans, sorting). A point read (getVisH) takes no lock
+	// (MVCC.md, step 4): it reads only what a writer publishes with an
+	// atomic store, and records a writer does not change until no reader
+	// can be on them. x == true means the caller has the database to
+	// itself, and then mu is not taken.
 	mu sync.Mutex
 
-	// The versions a write replaced (MVCC.md, section 3.2). kvs[i] is
-	// slot i's newest version; prevOf[i]-1 indexes olds for the one before
-	// it (0: none), and each old version links to the one before it in
-	// turn, newest first, so a reader at snapshot S finds the newest
-	// version at or below S by walking back (getAt). The entries of
-	// dropped versions are on oldFree (index+1) for reuse: readers hold
-	// mu, so no reader is on one (MVCC.md, step 4 changes this).
-	olds    []ksOld
-	prevOf  []int32 // parallel to kvs
-	oldFree []int32
+	// The records of versions unlinked from their chains (dropBelowFloor):
+	// in limbo, tagged with the epoch when unlinked, until a grace period
+	// has ended after it (chain.lean: reclaim); then free for reuse. mv is
+	// nil for a sub-table no lock-free reader reads; its records are freed
+	// at once.
+	mv    *mvccState
+	limbo []ksLimbo
+	free  []int32
 
 	// does the sorted slice need sorting?
 	sortedDirty bool // at end to avoid messing with other member's alignment
 }
 
-// ksOld is a replaced version of a slot's key.
-type ksOld struct {
-	kv   KV
-	prev int32 // index+1 in olds of the version before this one; 0: none
-	// trimF, in a chain's newest old version: the chain was trimmed at
-	// this floor, so at most one version in it (the oldest) is at or
-	// below trimF.
+const (
+	// ksChunk0Bits: an arena's first two chunks hold 1<<ksChunk0Bits
+	// entries each, and each one after twice as many as the one before,
+	// so a small sub-table stays small and a big one has few chunks.
+	ksChunk0Bits = 6
+	// ksLimboKick: with this many records in limbo and none free, a
+	// writer runs what it can of a grace period, without waiting.
+	ksLimboKick = 256
+)
+
+// ksSlot is a key's place in a sub-table. hash does not change once the
+// slot is in the index; head names its newest version.
+// The key itself is in keyStable.keys, for the writers and the ordered
+// readers: a lookup compares the key of the head's record.
+type ksSlot struct {
+	hash uint64
+	head atomic.Int32 // index+1 of the newest version's record
+}
+
+// A record of the version arena is one version of a slot's key: its KV,
+// and its ksVer. Nothing in a record changes while it is in a chain or in
+// limbo, except prev, which an unlink sets (atomically). The KVs are an
+// array of their own, 64 bytes each, so a reader's KV is one cache line.
+type ksVerChunk struct {
+	kv []KV
+	m  []ksVer
+}
+
+// ksVer is the rest of a version's record.
+type ksVer struct {
+	prev atomic.Int32 // index+1 of the version before this one; 0: none
+	// pinfo is for a writer that drops the version before this one: its
+	// size+1 (kvSizeApprox; 0: not known) in the low 31 bits, and in the
+	// top bit whether it had a version before it when this one was
+	// written (prev only ever goes to none, so with the bit clear it
+	// still has none). So a drop of one version reads only this record.
+	pinfo uint32
+	// trimF, in a chain's head: the versions behind the head were
+	// trimmed at this floor, so at most one of them (the oldest) is at or
+	// below trimF. On the head, a writer reads it with the head's
+	// version, without a load of the next record.
 	trimF HLC
+}
+
+// ksIndex is the hash index, open addressing with linear probing, at
+// most half full. An entry holds its slot's head too, so that a lookup
+// is two dependent loads, the entry and the head's KV, and not three.
+// Entries are only added (and marked dead, in tests), never moved: a
+// bigger index is built whole and published, and the old one keeps its
+// entries but no longer gets new heads, so a reader that read a head
+// from it looks again (lookup).
+type ksIndex struct {
+	ents []ksEnt
+	n    int // entries in use
+}
+
+// ksEnt is an entry of the index. slot1 is slot+1, 0 for an empty
+// entry, -1 for a dead one; it is stored last, publishing the entry.
+type ksEnt struct {
+	tag   uint32 // the hash's top 32 bits
+	slot1 atomic.Int32
+	head  atomic.Int32 // the slot's head, as in ksSlot
+	_     int32
+}
+
+func ksTag(h uint64) uint32 { return uint32(h >> 32) }
+
+type ksLimbo struct {
+	rec int32 // index+1
+	ep  uint64
 }
 
 // A sync.Mutex must not be copied after first use, but we
@@ -178,11 +248,7 @@ func makeKeyStable(n int) keyStable {
 		n = 256 << 10
 	}
 	return keyStable{
-		nextSameHash: make([]int, 0, n),
-		hashes:       make([]uint64, 0, n),
-		sorted:       make([]int, 0, n),
-		kvs:          make([]KV, 0, n),
-		headmap:      make([]int, keyStableBucketCount(n)),
+		sorted: make([]int, 0, n),
 	}
 }
 
@@ -203,25 +269,81 @@ func newKeyStable(n int) *keyStable {
 	return &s
 }
 
+// ksLoc is where entry i of an arena is: chunk c, at off.
+func ksLoc(i int) (c, off int) {
+	c = bits.Len(uint(i) >> ksChunk0Bits)
+	if c == 0 {
+		return 0, i
+	}
+	return c, i - 1<<(ksChunk0Bits+c-1)
+}
+
+// ksChunkSize is the number of entries in chunk c.
+func ksChunkSize(c int) int {
+	if c == 0 {
+		return 1 << ksChunk0Bits
+	}
+	return 1 << (ksChunk0Bits + c - 1)
+}
+
+// slot returns slot i, for a writer (or a reader holding mu).
+func (s *keyStable) slot(i int) *ksSlot {
+	return ksSlotIn(s.slotDir, i)
+}
+
+// ver returns record e (index+1), for a writer.
+func (s *keyStable) ver(e int32) *ksVer {
+	return ksVerIn(s.verDir, e)
+}
+
+// vkv returns record e's KV, for a writer.
+func (s *keyStable) vkv(e int32) *KV {
+	return ksKVIn(s.verDir, e)
+}
+
+func ksVerIn(d []ksVerChunk, e int32) *ksVer {
+	c, off := ksLoc(int(e - 1))
+	return &d[c].m[off]
+}
+
+func ksKVIn(d []ksVerChunk, e int32) *KV {
+	c, off := ksLoc(int(e - 1))
+	return &d[c].kv[off]
+}
+
+func ksSlotIn(d [][]ksSlot, i int) *ksSlot {
+	c, off := ksLoc(i)
+	return &d[c][off]
+}
+
 func (s *keyStable) clear(x bool) {
 	if !x {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 	}
-
-	for i := range s.kvs {
-		s.kvs[i] = KV{}
+	// The memtable is reused only after a grace period (reuse_safe): no
+	// reader is on any of this.
+	for i := 0; i < s.nslots; i++ {
+		sl := s.slot(i)
+		sl.hash = 0
+		sl.head.Store(0)
 	}
-	clear(s.olds)
-	s.olds = s.olds[:0]
-	s.prevOf = s.prevOf[:0]
-	s.oldFree = s.oldFree[:0]
+	for e := int32(1); int(e) <= s.nvers; e++ {
+		*s.vkv(e) = KV{}
+		v := s.ver(e)
+		v.prev.Store(0)
+		v.trimF = 0
+		v.pinfo = 0
+	}
+	clear(s.keys)
+	s.keys = s.keys[:0]
+	s.nslots = 0
+	s.nvers = 0
+	s.limbo = s.limbo[:0]
+	s.free = s.free[:0]
 	s.sorted = s.sorted[:0]
 	s.sortedLen = 0
-	s.kvs = s.kvs[:0]
-	s.hashes = s.hashes[:0]
-	s.nextSameHash = s.nextSameHash[:0]
-	clear(s.headmap)
+	s.ix.Store(nil)
 	s.sortedDirty = false
 }
 
@@ -232,73 +354,126 @@ func (s *keyStable) addKey(key []byte) (slotIdx int) {
 	if found {
 		return slotIdx
 	}
-	return s.appendKeyBytes(key, h)
+	return s.appendKeyString(string(key), h)
 }
 
-// test-only, no mu lock needed.
+// appendKeyBytes is appendKeyString for a key in bytes.
 func (s *keyStable) appendKeyBytes(key []byte, h uint64) (slotIdx int) {
-	slotIdx = s.appendKeyCommon(h)
-	s.kvs[slotIdx].Key = string(key)
-	return slotIdx
+	return s.appendKeyString(string(key), h)
 }
 
-// internal: called by set(), mu or x must hold already.
+// appendKeyString adds a slot for key, with no version, and returns it.
 func (s *keyStable) appendKeyString(key string, h uint64) (slotIdx int) {
-	slotIdx = s.appendKeyCommon(h)
-	s.kvs[slotIdx].Key = key
-	return slotIdx
+	return s.appendSlot(key, h, 0)
 }
 
-// internal: called by appendKeyString() which is called by set(), mu or x must hold already.
-func (s *keyStable) appendKeyCommon(h uint64) (slotIdx int) {
-	if len(s.headmap) == 0 {
-		s.ensureHeadmap()
+// appendSlot adds a slot for key whose newest version is record head,
+// publishes it to the readers, and returns it. Caller holds mu (or x).
+func (s *keyStable) appendSlot(key string, h uint64, head int32) (slotIdx int) {
+	slotIdx = s.nslots
+	if c, _ := ksLoc(slotIdx); c == len(s.slotDir) {
+		d := append(s.slotDir, make([]ksSlot, ksChunkSize(c)))
+		s.slotDir = d
+		s.slotsP.Store(&d)
 	}
-	slotIdx = len(s.kvs)
-	if slotIdx == cap(s.kvs) || slotIdx == cap(s.hashes) ||
-		slotIdx == cap(s.nextSameHash) || len(s.sorted) == cap(s.sorted) {
-		s.growSlots()
-	}
-	s.kvs = append(s.kvs, KV{})
-	s.prevOf = append(s.prevOf, 0)
-	s.hashes = append(s.hashes, h)
-	s.nextSameHash = append(s.nextSameHash, -1)
-	if len(s.kvs)*2 > len(s.headmap) {
-		s.rebuildHeadmap(keyStableBucketCount(len(s.kvs)))
-	}
-	bucket := s.bucket(h)
-	s.nextSameHash[slotIdx] = s.headmap[bucket] - 1
-	// so nextSameHash of -1 means: end of chain; no earlier value,
-	// since headmap[bucket] gives 0 for no h present.
-	//
-	// but if there was an earlier headmap[bucket], we overwrite it now in headmap:
-	s.headmap[bucket] = slotIdx + 1
-
+	sl := s.slot(slotIdx)
+	s.keys = append(s.keys, key)
+	sl.hash = h
+	sl.head.Store(head)
+	s.nslots++
 	s.sorted = append(s.sorted, slotIdx)
 	s.sortedDirty = true
+	s.publishSlot(slotIdx)
 	return slotIdx
 }
 
-// growSlots doubles the capacity of the per-slot slices. append would add
-// only a quarter at a time at these sizes, and copy everything each time:
-// filling a sub-table allocated five times what it holds.
-func (s *keyStable) growSlots() {
-	c := max(2*cap(s.kvs), 64)
-	kvs := make([]KV, len(s.kvs), c)
-	copy(kvs, s.kvs)
-	s.kvs = kvs
-	hashes := make([]uint64, len(s.hashes), c)
-	copy(hashes, s.hashes)
-	s.hashes = hashes
-	prevOf := make([]int32, len(s.prevOf), c)
-	copy(prevOf, s.prevOf)
-	s.prevOf = prevOf
-	next := make([]int, len(s.nextSameHash), c)
-	copy(next, s.nextSameHash)
-	s.nextSameHash = next
-	sorted := make([]int, len(s.sorted), max(c, 2*cap(s.sorted)))
-	copy(sorted, s.sorted)
-	s.sorted = sorted
+// publishSlot adds slot to the index.
+func (s *keyStable) publishSlot(slot int) {
+	ix := s.ix.Load()
+	if ix == nil || (ix.n+1)*2 > len(ix.ents) {
+		s.rebuildIndex(slot + 1)
+		return
+	}
+	ksIndexAdd(ix, s.slot(slot), slot)
+}
+
+// ksIndexAdd puts slot sl, slot, in ix.
+func ksIndexAdd(ix *ksIndex, sl *ksSlot, slot int) {
+	mask := len(ix.ents) - 1
+	i := int(sl.hash) & mask
+	for ix.ents[i].slot1.Load() != 0 {
+		i = (i + 1) & mask
+	}
+	en := &ix.ents[i]
+	en.tag = ksTag(sl.hash)
+	en.head.Store(sl.head.Load())
+	en.slot1.Store(int32(slot + 1))
+	ix.n++
+}
+
+// rebuildIndex builds an index of the slots in s.sorted below n, with
+// room to grow, and publishes it. Readers holding the old one go on with
+// it, and look again (lookup).
+func (s *keyStable) rebuildIndex(n int) {
+	c := keyStableBucketCount(max(n, 16)) // at least 4n entries
+	ix := &ksIndex{ents: make([]ksEnt, c)}
+	for _, slot := range s.sorted {
+		if slot < n {
+			ksIndexAdd(ix, s.slot(slot), slot)
+		}
+	}
+	s.ix.Store(ix)
+}
+
+// newVer returns a record for a new version, as index+1: a free one, one
+// whose grace period is over, or a new one.
+func (s *keyStable) newVer() int32 {
+	if len(s.free) == 0 && len(s.limbo) > 0 {
+		s.reclaim()
+	}
+	if n := len(s.free); n > 0 {
+		e := s.free[n-1]
+		s.free = s.free[:n-1]
+		return e
+	}
+	i := s.nvers
+	if c, _ := ksLoc(i); c == len(s.verDir) {
+		n := ksChunkSize(c)
+		d := append(s.verDir, ksVerChunk{kv: make([]KV, n), m: make([]ksVer, n)})
+		s.verDir = d
+		s.versP.Store(&d)
+	}
+	s.nvers++
+	return int32(i + 1)
+}
+
+// reclaim frees the records in limbo since before the last grace period
+// ended. With many waiting, it runs what it can of a grace period first.
+func (s *keyStable) reclaim() {
+	ok := s.mv.doneE.Load() > s.limbo[0].ep
+	if !ok && len(s.limbo) >= ksLimboKick {
+		ok = s.mv.graceEndedSince(s.limbo[0].ep)
+	}
+	if !ok {
+		return
+	}
+	done := s.mv.doneE.Load()
+	n := 0
+	for n < len(s.limbo) && s.limbo[n].ep < done {
+		s.free = append(s.free, s.limbo[n].rec)
+		n++
+	}
+	s.limbo = s.limbo[:copy(s.limbo, s.limbo[n:])]
+}
+
+// retire is for a record just unlinked: free at once if no lock-free
+// reader can be on it, else in limbo.
+func (s *keyStable) retire(e int32, x bool) {
+	if s.mv == nil || x {
+		s.free = append(s.free, e)
+		return
+	}
+	s.limbo = append(s.limbo, ksLimbo{rec: e, ep: s.mv.epoch.Load()})
 }
 
 // internal: mu or x hold is already handled by our caller.
@@ -311,7 +486,7 @@ func (s *keyStable) Less(i, j int) bool {
 
 // internal
 func (s *keyStable) at(i int) string {
-	return s.kvs[i].Key
+	return s.keys[i]
 }
 
 // internal
@@ -361,7 +536,7 @@ func (s *keyStable) ensureSorted() {
 	}
 	ents := s.sortScratch[:len(tail)]
 	for i, slot := range tail {
-		ents[i] = keyStableSortEnt{pfx: keyStablePrefix(s.kvs[slot].Key), slot: slot}
+		ents[i] = keyStableSortEnt{pfx: keyStablePrefix(s.at(slot)), slot: slot}
 	}
 	slices.SortFunc(ents, func(a, b keyStableSortEnt) int {
 		if a.pfx != b.pfx {
@@ -370,7 +545,7 @@ func (s *keyStable) ensureSorted() {
 			}
 			return 1
 		}
-		return strings.Compare(s.kvs[a.slot].Key, s.kvs[b.slot].Key)
+		return strings.Compare(s.at(a.slot), s.at(b.slot))
 	})
 	for i := range ents {
 		tail[i] = ents[i].slot
@@ -378,7 +553,7 @@ func (s *keyStable) ensureSorted() {
 	s.sortScratch = ents[:0]
 
 	// Merge the sorted tail into the sorted head (keys are distinct).
-	if head > 0 && len(tail) > 0 && s.kvs[s.sorted[head-1]].Key > s.kvs[tail[0]].Key {
+	if head > 0 && len(tail) > 0 && s.at(s.sorted[head-1]) > s.at(tail[0]) {
 		if cap(s.mergeBuf) < len(s.sorted) {
 			s.mergeBuf = make([]int, 0, len(s.sorted))
 		}
@@ -386,7 +561,7 @@ func (s *keyStable) ensureSorted() {
 		h, t := s.sorted[:head], tail
 		i, j := 0, 0
 		for i < len(h) && j < len(t) {
-			if s.kvs[h[i]].Key < s.kvs[t[j]].Key {
+			if s.at(h[i]) < s.at(t[j]) {
 				out = append(out, h[i])
 				i++
 			} else {
@@ -424,75 +599,104 @@ func keyStablePrefix(key string) uint64 {
 	return p
 }
 
-// internal
-func (s *keyStable) ensureHeadmap() {
-	if len(s.headmap) != 0 {
-		return
+// lookup finds key's newest version with no lock, and returns its
+// record (0: not found). The caller is registered, so no record it
+// reaches is reused under it. The key is compared in the head's KV:
+// every version of a slot has its key. If the index was replaced
+// meanwhile, the head read may be out of date, and it looks again: the
+// head was current after the caller registered, so its record is still
+// safe to read.
+func (s *keyStable) lookup(key string, h uint64) int32 {
+	tag := ksTag(h)
+	for {
+		ix := s.ix.Load()
+		if ix == nil {
+			return 0
+		}
+		vd := *s.versP.Load() // after the index: it has every head's record
+		mask := len(ix.ents) - 1
+		var e int32
+		for i := int(h) & mask; ; i = (i + 1) & mask {
+			en := &ix.ents[i]
+			s1 := en.slot1.Load()
+			if s1 == 0 {
+				break
+			}
+			if s1 < 0 || en.tag != tag {
+				continue
+			}
+			if hd := en.head.Load(); hd > 0 && ksKVIn(vd, hd).Key == key {
+				e = hd
+				break
+			}
+		}
+		if ksTestHookLookup != nil {
+			ksTestHookLookup()
+		}
+		if s.ix.Load() == ix {
+			return e
+		}
 	}
-	s.rebuildHeadmap(keyStableBucketCount(len(s.kvs)))
 }
 
-func (s *keyStable) rebuildHeadmap(bucketCount int) {
-	if bucketCount < keyStableBucketCount(len(s.kvs)) {
-		bucketCount = keyStableBucketCount(len(s.kvs))
-	}
-	s.headmap = make([]int, bucketCount)
-	s.nextSameHash = s.nextSameHash[:0]
-	for range s.kvs {
-		s.nextSameHash = append(s.nextSameHash, -1)
-	}
-	for _, slotIdx := range s.sorted {
-		h := s.hashes[slotIdx]
-		bucket := s.bucket(h)
-		// because the value 0 back from headmap means not present, we undo the +1 bump
-		// (below) by subtracting 1 after pulling from headmap
-		s.nextSameHash[slotIdx] = s.headmap[bucket] - 1
-		s.headmap[bucket] = slotIdx + 1
-	}
-}
+// ksTestHookLookup, in tests, runs in lookup between the probe and its
+// check that the index is still the one probed.
+var ksTestHookLookup func()
 
-func (s *keyStable) bucket(h uint64) int {
-	return int(h & uint64(len(s.headmap)-1))
+// findEnt is lookup for a writer (holding mu, or x): key's entry and
+// slot.
+func (s *keyStable) findEnt(key string, h uint64) (*ksEnt, int) {
+	ix := s.ix.Load()
+	if ix == nil {
+		return nil, 0
+	}
+	tag := ksTag(h)
+	mask := len(ix.ents) - 1
+	for i := int(h) & mask; ; i = (i + 1) & mask {
+		en := &ix.ents[i]
+		s1 := en.slot1.Load()
+		if s1 == 0 {
+			return nil, 0
+		}
+		if s1 < 0 || en.tag != tag {
+			continue
+		}
+		// The key, from the head's KV, which the writer reads next
+		// anyway.
+		if hd := en.head.Load(); hd > 0 {
+			if s.vkv(hd).Key == key {
+				return en, int(s1 - 1)
+			}
+		} else if s.keys[s1-1] == key {
+			return en, int(s1 - 1)
+		}
+	}
 }
 
 // internal
 func (s *keyStable) findSlotByBytes(key []byte, h uint64) (slotIdx int, found bool) {
-	s.ensureHeadmap()
-	for slotIdx = s.headmap[s.bucket(h)] - 1; slotIdx >= 0; slotIdx = s.nextSameHash[slotIdx] {
-		if s.hashes[slotIdx] == h && compareBytesString(key, s.at(slotIdx)) == 0 {
-			return slotIdx, true
-		}
-	}
-	return 0, false
+	en, slot := s.findEnt(string(key), h)
+	return slot, en != nil
 }
 
 // internal
 func (s *keyStable) findSlotByString(key string, h uint64) (slotIdx int, found bool) {
-	s.ensureHeadmap()
-	for slotIdx = s.headmap[s.bucket(h)] - 1; slotIdx >= 0; slotIdx = s.nextSameHash[slotIdx] {
-		if s.hashes[slotIdx] == h && key == s.at(slotIdx) {
-			return slotIdx, true
-		}
-	}
-	return 0, false
+	en, slot := s.findEnt(key, h)
+	return slot, en != nil
 }
 
-// internal
+// test-only: no reader may be looking.
 func (s *keyStable) removeSlotFromHeadmap(slotIdx int) {
-	h := s.hashes[slotIdx]
-	prev := -1
-	bucket := s.bucket(h)
-	for cur := s.headmap[bucket] - 1; cur >= 0; cur = s.nextSameHash[cur] {
-		if cur == slotIdx {
-			if prev < 0 {
-				s.headmap[bucket] = s.nextSameHash[cur] + 1
-			} else {
-				s.nextSameHash[prev] = s.nextSameHash[cur]
-			}
-			s.nextSameHash[cur] = -1
+	ix := s.ix.Load()
+	if ix == nil {
+		return
+	}
+	for i := range ix.ents {
+		if en := &ix.ents[i]; en.slot1.Load() == int32(slotIdx+1) {
+			en.slot1.Store(-1)
+			en.head.Store(0)
 			return
 		}
-		prev = cur
 	}
 }
 
@@ -562,10 +766,20 @@ func compareStringBytes(a string, b []byte) int {
 	return 0
 }
 
-// internal
+// internal: slot's newest version.
 func (s *keyStable) kvAt(slotIdx int) KV {
-	kv := s.kvs[slotIdx]
-	return kv
+	if e := s.slot(slotIdx).head.Load(); e > 0 {
+		return *s.vkv(e)
+	}
+	return KV{}
+}
+
+// newestHLC is slot's newest version's HLC, for a caller holding mu.
+func (s *keyStable) newestHLC(slotIdx int) HLC {
+	if e := s.slot(slotIdx).head.Load(); e > 0 {
+		return s.vkv(e).Hlc
+	}
+	return 0
 }
 
 // external
@@ -583,92 +797,114 @@ func (s *keyStable) setH(kv KV, h uint64, x bool) (old KV, replaced bool) {
 // setHV is setH for a memtable whose readers' snapshots are all at or
 // above floor (0: keep every version). No reader can want a version older
 // than a kept version at or below floor, so those are dropped (vDrop in
-// formal/lean/NewLocking/MVCC.lean), and freed is their size. So a key
-// overwritten again and again keeps a version or two, not all of them,
-// unless some reader's snapshot is older.
+// formal/lean/NewLocking/MVCC.lean; unlink in Chain.lean), and freed is
+// their size. So a key overwritten again and again keeps a version or
+// two, not all of them, unless some reader's snapshot is older.
+//
+// The new version goes in a record of its own, which becomes the slot's
+// head with one atomic store: the old version stays where it was, in the
+// chain behind it, and a lock-free reader sees one or the other.
 func (s *keyStable) setHV(kv *KV, h uint64, x bool, floor HLC) (old KV, replaced bool, freed int) {
 	if !x {
 		spinLock(&s.mu)
 		defer s.mu.Unlock()
 	}
-
-	slotIdx, found := s.findSlotByString(kv.Key, h)
-	//vv("set(): kv.Key='%v' was found='%v'; slotIdx=%v", kv.Key, found, slotIdx)
-	if found {
-		old = s.kvAt(slotIdx)
-		p := s.prevOf[slotIdx]
-		var trimF HLC
-		if p > 0 {
-			trimF = s.olds[p-1].trimF
-		}
-		// Unless the floor has moved since the chain was trimmed, only
-		// old itself can make a version droppable. So a reader that holds
-		// the floor back costs a writer nothing here, and once the floor
-		// moves the walk passes only the versions written since.
-		if floor > 0 {
-			if p > 0 && old.Hlc <= floor {
-				// Every kept version goes: old's entry is the newest
-				// of them, reused in place for old.
-				o := &s.olds[p-1]
-				if o.prev > 0 {
-					freed = s.dropBelowFloor(old, o.prev, floor)
-				}
-				freed += kvSizeApprox(&o.kv)
-				*o = ksOld{kv: old, trimF: floor}
-				s.kvs[slotIdx] = *kv
-				return old, true, freed
-			}
-			if p > 0 && floor > trimF {
-				freed = s.dropBelowFloor(old, p, floor)
-			}
-			trimF = floor
-		}
-		e := s.newOld()
-		s.olds[e-1] = ksOld{kv: old, prev: p, trimF: trimF}
-		s.prevOf[slotIdx] = e
-		s.kvs[slotIdx] = *kv
-		return old, true, freed
+	// The new version's record first: its line is cold, and its fetch
+	// for the write goes on while the lookup waits for its own lines.
+	e := s.newVer()
+	nv := s.ver(e)
+	nkv := s.vkv(e)
+	*nkv = *kv
+	en, slotIdx := s.findEnt(kv.Key, h)
+	if en == nil {
+		nv.prev.Store(0)
+		nv.trimF = 0
+		nv.pinfo = 0
+		s.appendSlot(kv.Key, h, e)
+		return KV{}, false, 0
 	}
-	slotIdx = s.appendKeyString(kv.Key, h)
-	s.kvs[slotIdx] = *kv
-	return KV{}, false, 0
+	sl := s.slot(slotIdx)
+	hd := sl.head.Load()
+	if hd == 0 { // a slot made by addKey (tests)
+		nv.prev.Store(0)
+		nv.trimF = 0
+		nv.pinfo = 0
+		sl.head.Store(e)
+		en.head.Store(e)
+		return KV{}, false, 0
+	}
+	ov := s.ver(hd)
+	old = *s.vkv(hd)
+	p := ov.prev.Load()
+	var trimF HLC
+	if p > 0 {
+		trimF = ov.trimF
+	}
+	// Unless the floor has moved since the chain was trimmed, only old
+	// itself can make a version droppable. So a reader that holds the
+	// floor back costs a writer nothing here, and once the floor moves
+	// the walk passes only the versions written since.
+	if floor > 0 {
+		if p > 0 && (old.Hlc <= floor || floor > trimF) {
+			freed = s.dropBelowFloor(hd, floor, x)
+		}
+		trimF = floor
+	}
+	// Every version shares the key of the first: read-only, the key's
+	// bytes stay in every reader's cache, where a fresh copy per write
+	// would be a miss for each reader that compares it.
+	nkv.Key = old.Key
+	nv.prev.Store(hd)
+	nv.trimF = trimF
+	nv.pinfo = ksPinfo(&old, ov.prev.Load())
+	en.head.Store(e)
+	sl.head.Store(e)
+	return old, true, freed
 }
 
-// dropBelowFloor drops the versions that come after the first one at or
-// below floor in the chain old, olds[p-1], ..., and returns their size.
-func (s *keyStable) dropBelowFloor(old KV, p int32, floor HLC) (freed int) {
-	cut := p // the first version to drop
-	if old.Hlc > floor {
-		cut = 0
-		for q := p; q > 0; {
-			o := &s.olds[q-1]
-			if o.kv.Hlc <= floor {
-				cut, o.prev = o.prev, 0
-				break
+// dropBelowFloor unlinks the versions after the first one at or below
+// floor in the chain from record hd, and returns their size. One atomic
+// store cuts them off; a reader already past the cut goes on along them,
+// and they are reused only after a grace period (retire).
+func (s *keyStable) dropBelowFloor(hd int32, floor HLC, x bool) (freed int) {
+	var cut int32
+	var pinfo uint32
+	for q := hd; q > 0; {
+		v := s.ver(q)
+		if s.vkv(q).Hlc <= floor {
+			cut, pinfo = v.prev.Load(), v.pinfo
+			if cut > 0 {
+				v.prev.Store(0)
 			}
-			q = o.prev
+			break
 		}
+		q = v.prev.Load()
+	}
+	if cut > 0 && pinfo&(1<<31) == 0 && pinfo != 0 {
+		// The common case: one version to drop, which need not be read.
+		s.retire(cut, x)
+		return int(pinfo - 1)
 	}
 	for cut > 0 {
-		o := &s.olds[cut-1]
-		freed += kvSizeApprox(&o.kv)
-		next := o.prev
-		*o = ksOld{}
-		s.oldFree = append(s.oldFree, cut)
+		v := s.ver(cut)
+		freed += kvSizeApprox(s.vkv(cut))
+		next := v.prev.Load()
+		s.retire(cut, x)
 		cut = next
 	}
 	return freed
 }
 
-// newOld returns a free entry of olds, as index+1.
-func (s *keyStable) newOld() int32 {
-	if n := len(s.oldFree); n > 0 {
-		e := s.oldFree[n-1]
-		s.oldFree = s.oldFree[:n-1]
-		return e
+// ksPinfo is a record's pinfo, for the version before it, old, whose own
+// prev is p.
+func ksPinfo(old *KV, p int32) (pinfo uint32) {
+	if sz := kvSizeApprox(old); sz < 1<<31-1 {
+		pinfo = uint32(sz + 1)
 	}
-	s.olds = append(s.olds, ksOld{})
-	return int32(len(s.olds))
+	if p != 0 {
+		pinfo |= 1 << 31
+	}
+	return pinfo
 }
 
 // external
@@ -678,50 +914,43 @@ func (s *keyStable) get(key string, x bool) (kv KV, found bool) {
 
 // getH is get with the key's hash already computed.
 func (s *keyStable) getH(key string, h uint64, x bool) (kv KV, found bool) {
-
-	var slotIdx int
-
-	if !x {
-		spinLock(&s.mu)
-		defer s.mu.Unlock()
-	}
-
-	slotIdx, found = s.findSlotByString(key, h)
-	if !found {
-		return
-	}
-	return s.kvAt(slotIdx), true
-}
-
-// getVisH is Get's read of a sub-table. If key's newest version is at or
-// below vis, a watermark the reader has seen, it is the answer at any
-// snapshot the reader could take now (MVCC.md, section 4.4, the fast
-// path). Otherwise snap registers the reader and takes its snapshot S, and
-// the answer is the newest version at or below S, if any. A hot key is
-// always newer than vis, and so the lookup and the walk share one hold of
-// mu. S is 0 if snap was not called.
-func (s *keyStable) getVisH(key string, h uint64, vis HLC, snap func() HLC, x bool) (kv KV, found bool, S HLC) {
 	if !x {
 		spinLock(&s.mu)
 		defer s.mu.Unlock()
 	}
 	slotIdx, found := s.findSlotByString(key, h)
-	if !found {
-		return KV{}, false, 0
+	if !found || s.slot(slotIdx).head.Load() == 0 {
+		return KV{}, false
 	}
-	if kv = s.kvs[slotIdx]; kv.Hlc <= vis {
-		return kv, true, 0
+	return s.kvAt(slotIdx), true
+}
+
+// getVisH is Get's read of a sub-table, and takes no lock (MVCC.md, step
+// 4; Chain.lean). The caller is registered, so no record it reaches is
+// reused under it. If key's newest version is at or below vis, a
+// watermark the reader has seen, it is the answer at any snapshot the
+// reader could take now (MVCC.md, section 4.4, the fast path). Otherwise
+// snap takes the reader's snapshot S, and the answer is the newest version
+// at or below S, if any: looked up again after S, as a version at or below
+// S may have been added to an index replaced since the first look. S is 0
+// if snap was not called. x is ignored: there is nothing to lock.
+func (s *keyStable) getVisH(key string, h uint64, vis HLC, snap func() HLC, x bool) (kv KV, found bool, S HLC) {
+	if e := s.lookup(key, h); e > 0 {
+		if v := ksKVIn(*s.versP.Load(), e); v.Hlc <= vis {
+			return *v, true, 0
+		}
 	}
 	S = snap()
-	if kv.Hlc <= S {
-		return kv, true, S
+	e := s.lookup(key, h)
+	if e == 0 {
+		return KV{}, false, S
 	}
-	for p := s.prevOf[slotIdx]; p > 0; {
-		o := &s.olds[p-1]
-		if o.kv.Hlc <= S {
-			return o.kv, true, S
+	d := *s.versP.Load()
+	for e > 0 {
+		if v := ksKVIn(d, e); v.Hlc <= S {
+			return *v, true, S
 		}
-		p = o.prev
+		e = ksVerIn(d, e).prev.Load()
 	}
 	return KV{}, false, S
 }
@@ -740,17 +969,7 @@ func (s *keyStable) getAtH(key string, h uint64, S HLC, x bool) (kv KV, found bo
 	if !found {
 		return KV{}, false
 	}
-	if kv = s.kvs[slotIdx]; kv.Hlc <= S {
-		return kv, true
-	}
-	for p := s.prevOf[slotIdx]; p > 0; {
-		o := &s.olds[p-1]
-		if o.kv.Hlc <= S {
-			return o.kv, true
-		}
-		p = o.prev
-	}
-	return KV{}, false
+	return s.slotAt(slotIdx, S, true)
 }
 
 // slotAt returns slot's newest version with an HLC at or below S.
@@ -759,15 +978,11 @@ func (s *keyStable) slotAt(slot int, S HLC, x bool) (kv KV, found bool) {
 		spinLock(&s.mu)
 		defer s.mu.Unlock()
 	}
-	if kv = s.kvs[slot]; kv.Hlc <= S {
-		return kv, true
-	}
-	for p := s.prevOf[slot]; p > 0; {
-		o := &s.olds[p-1]
-		if o.kv.Hlc <= S {
-			return o.kv, true
+	for e := s.slot(slot).head.Load(); e > 0; {
+		if v := s.vkv(e); v.Hlc <= S {
+			return *v, true
 		}
-		p = o.prev
+		e = s.ver(e).prev.Load()
 	}
 	return KV{}, false
 }
@@ -889,9 +1104,7 @@ func (s *keyStable) Reverse(x bool, iter func(KV) bool) {
 }
 
 // test-only use by keystable_test.go, so does not need to lock mu.
-// might be able to get rid of, but keystable_test.go uses it a bit.
 func (s *keyStable) delKey(needle []byte) (found bool) {
-
 	var w int // where the needle lives in s.sorted
 	w, found = s.findKey(needle)
 	if !found {
@@ -899,7 +1112,7 @@ func (s *keyStable) delKey(needle []byte) (found bool) {
 	}
 	deleted := s.sorted[w]
 	s.removeSlotFromHeadmap(deleted)
-	s.kvs[deleted] = KV{}
+	s.slot(deleted).head.Store(0)
 
 	last := len(s.sorted) - 1
 	if w < last {
@@ -910,29 +1123,19 @@ func (s *keyStable) delKey(needle []byte) (found bool) {
 	return
 }
 
+// liveVers is the number of version records in chains (test only).
+func (s *keyStable) liveVers() int {
+	return s.nvers - len(s.free) - len(s.limbo)
+}
+
 // test/debugging only. does not lock mu.
 func (s *keyStable) String() string {
 	keys := "["
-	for i := range s.kvs {
-		keys += fmt.Sprintf("'%v', ", string(s.at(i)))
+	for i := 0; i < s.nslots; i++ {
+		keys += fmt.Sprintf("'%v', ", s.at(i))
 	}
 	keys += "]"
-	return fmt.Sprintf(`keyStable{
-	keys: %v
-	sorted: %#v
-	kvs: %#v
-	nextSameHash: %#v
-	hashes: %#v
-	headmap: %#v
-	sortedDirty: %v
-}
-`, keys,
-		s.sorted,
-		s.kvs,
-		s.nextSameHash,
-		s.hashes,
-		s.headmap,
-		s.sortedDirty)
+	return fmt.Sprintf("keyStable{\n\tkeys: %v\n\tsorted: %#v\n\tsortedDirty: %v\n}\n", keys, s.sorted, s.sortedDirty)
 }
 
 /*

@@ -2141,7 +2141,7 @@ func openFlexEngine(path string, cfg Config, fs vfs.FS, passive bool) (*FlexDB, 
 		db.cache.partitions[i].db = db
 	}
 	db.mt = newMemtableWithKind(walFD, cfg.MemtableKind)
-	db.mt.mv = &db.mvcc
+	db.mt.setMV(&db.mvcc)
 	db.mt.deferredOut = &db.autoVacuumDeferred
 	db.autoVacuumNextDeferred.Store(autoVacuumDeferredStep)
 	db.installVLOGOrderingHooks()
@@ -4792,22 +4792,17 @@ func (db *FlexDB) Get(key string) (value []byte, found bool, vtyp uint64, hlc HL
 // is at or below a watermark this stripe's readers have seen (rs.vis), is
 // the answer at any snapshot this Get could take now: so it takes none,
 // and walks no version chain (MVCC.md, section 4.4, the fast path).
-// Written lately, the key is read at a snapshot: register, then take the
-// snapshot, then read at it (snap, which the memtable calls under the
-// sub-table lock of its lookup). It is a function of its own so that Get
-// keeps few enough defers for the compiler to open-code them.
+// Written lately, the key is read at a snapshot S (snap), taken after the
+// lookup. The Get registers first: the sub-tables are read with no lock,
+// and a version record unlinked while the Get is on it is not reused until
+// the Get unregisters (MVCC.md, step 4; Chain.lean). It is a function of
+// its own so that Get keeps few enough defers for the compiler to
+// open-code them.
 func (db *FlexDB) memGetVis(key string, stripe uint32) (KV, bool) {
 	rs := &db.topMutRW.stripes[stripe]
-	var e uint64
-	registered := false
-	defer func() {
-		if registered {
-			db.mvcc.unregister(stripe, e)
-		}
-	}()
+	e := db.mvcc.register(stripe)
+	defer db.mvcc.unregister(stripe, e)
 	snap := func() HLC {
-		e = db.mvcc.register(stripe)
-		registered = true
 		S := db.visibleHLC()
 		rs.vis = S
 		if db.testHookGetSnap != nil {

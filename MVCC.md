@@ -994,6 +994,21 @@ latency while a flush installs.
    versions are unlinked, and their entries reused only after a grace
    period (section 7). Gets stop taking `ks.mu`. Tests: Gets racing
    overwrites and slot growth under the race detector.
+   (Get done; proved in `Chain.lean`.) A sub-table keeps its versions in
+   an arena of records that never move: a KV array, 64 bytes a record,
+   so one cache line, and beside it `prev`, `trimF` and `pinfo`. A write
+   fills a new record and makes it the head with one atomic store; the
+   old head stays where it was. The index is open addressing, and holds
+   each slot's head in its entry, so a lookup reads the entry and then
+   the head's KV, two dependent loads. A bigger index is built whole and
+   published; a reader that probed an index replaced since looks again,
+   and the head it read is safe to read meanwhile, being current after
+   it registered. Every Get registers before it reads. Unlinked records
+   wait in limbo, tagged with the epoch, until a grace period has ended
+   after it. Every version shares its slot's first key string, so a
+   reader's key compare reads bytes nobody writes. Convoy table (Gets/s,
+   8 writers and 8 readers): master 15.0M, before 26.4M, now 27.5M.
+   Puts lost about 10% to the record a write now fills.
 5. **Lower layer, Tier 1.** Interval views, `lowerMu`, no read sweeps; the
    read stripes go. Acceptance: full scan against flush. A scan running
    through a flush should no longer delay it or be delayed by it.

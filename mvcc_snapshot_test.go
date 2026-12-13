@@ -114,8 +114,8 @@ func chainLen(db *FlexDB, key string) int {
 	if !found {
 		return 0
 	}
-	n := 1
-	for p := ks.prevOf[slot]; p > 0; p = ks.olds[p-1].prev {
+	n := 0
+	for p := ks.slot(slot).head.Load(); p > 0; p = ks.ver(p).prev.Load() {
 		n++
 	}
 	return n
