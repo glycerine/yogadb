@@ -322,11 +322,26 @@ func (db *FlexDB) finishFrozenFlushXLocked() error {
 // read.
 func (db *FlexDB) finishFrozenFlush() error {
 	L := &db.topMutRW
-	L.sweepR()
-	err := db.cache.flushDirtyPages()
-	if err != nil {
-		L.unsweepR()
+	// The page writes run with the readers going; the sweep below
+	// finishes what they read.
+	if err := db.cache.writeDirtyPagesInPlace(); err != nil {
 		return fmt.Errorf("flush dirty pages: %w", err)
+	}
+	// What is left moves pages and changes the FlexTree: in chunks,
+	// readers going on between them.
+	var pos *dirtyPagesPos
+	for {
+		L.sweepR()
+		var err error
+		pos, err = db.cache.flushDirtyPagesFrom(pos, time.Now().Add(flushChunkBudget))
+		if err != nil {
+			L.unsweepR()
+			return fmt.Errorf("flush dirty pages: %w", err)
+		}
+		if pos == nil {
+			break // still swept
+		}
+		L.unsweepR()
 	}
 	db.persistCounters()
 	L.unsweepR()

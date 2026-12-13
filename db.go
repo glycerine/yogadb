@@ -6654,6 +6654,9 @@ flush:
 		db.mvcc.flushGrace()
 		db.frozenGraced = true
 	}
+	// Put fz in key order now, with the readers going, not in the first
+	// chunk: a sort of the whole memtable.
+	fz.ensureOrdered(false)
 	for {
 		t0 := time.Now()
 		sawReaders := L.sweepRSawReaders()

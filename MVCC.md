@@ -655,6 +655,17 @@ installed and dropped, and maintenance finishes (section 12).
   itself (as for a WriteTx, and with `PiggybackGC_on_SyncOrFlush`) keeps
   the exclusive Sync. After a rotating Sync the MEMWAL file in use is the
   one retired by the rotation before; it is written over in place.
+- The end of a flush no longer holds the read sweep for long. Before,
+  with a 500,000-key memtable flushed over a million keys, a Get waited
+  up to 199ms. Three holds made that up: the first install chunk sorted
+  the frozen memtable; then every dirty interval page was encoded and
+  written in one hold; and the pages that grew were moved in one hold.
+  Now the sort (`ensureOrdered`) and the in-place page writes
+  (`writeDirtyPagesInPlace`) run with readers going. A dirty page's
+  cache entry is never evicted, so no reader reads its bytes on disk.
+  The rest of `flushDirtyPages` (tag clears, moving the pages that grew)
+  runs in 500us chunks (`flushDirtyPagesFrom`). The worst Get is now
+  2.4ms (zz_bigflush_test.go).
 - With auto-vacuum on (`AutoVacuumPct > 0`), Puts, Deletes, Merges, Batch
   commits and Sync take the shared paths too; they used to take the
   database to themselves, so every write stopped every reader (Get p99

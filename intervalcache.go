@@ -7,6 +7,7 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 )
 
@@ -61,6 +62,9 @@ type intervalCacheEntry struct {
 	count     int                     // same as len(kvs)
 	frag      bool                    // needs defrag
 	dirty     bool                    // modified in cache, not yet written to FlexSpace
+	// pageWritten: writeDirtyPagesInPlace wrote the page, which still
+	// fits; flushDirtyPages finishes it. The flusher's alone.
+	pageWritten bool
 	dirtyNode *memSparseIndexTreeNode // leaf node containing anchor (set when dirty=true)
 	access    int32                   // clock chance counter (atomic)
 	refcnt    int32                   // active users (atomic)
@@ -119,18 +123,89 @@ func (c *intervalCache) hasDirtyPages() bool {
 // flushDirtyPages writes all dirty cache entries to FlexSpace via Overwrite.
 // It walks the sparse index tree leaf-by-leaf to compute correct absolute loffs,
 // avoiding stale dirtyLoff values that can occur after splits shift offsets.
-func (c *intervalCache) flushDirtyPages() error {
-	if c.db == nil {
+// writeDirtyPagesInPlace is the I/O of flushDirtyPages, for the flusher,
+// which holds flushMu and lets the readers run: it encodes each dirty
+// page that still fits its place and writes it there, and marks it
+// pageWritten for flushDirtyPages, which the flusher then runs under the
+// read sweep to finish what readers see (the FlexTree's tags, the pages
+// that grew and move, the dirty flags). The readers do not mind the
+// writes: a dirty page's cache entry stays in the cache (calibrate keeps
+// dirty entries), so no reader reads its bytes on disk, and the flusher
+// alone changes the sparse index, the FlexTree and the entries' kvs that
+// this reads.
+func (c *intervalCache) writeDirtyPagesInPlace() error {
+	if c.db == nil || c.db.tree == nil {
 		return nil
+	}
+	for leaf := c.db.tree.leafHead; leaf != nil; leaf = leaf.next {
+		shift := int64(0)
+		for n := leaf; n.parent != nil; n = n.parent {
+			shift += n.parent.children[n.parentID].shift
+		}
+		for i := 0; i < leaf.count; i++ {
+			anchor := leaf.anchors[i]
+			if anchor == nil || anchor.psize == 0 {
+				continue
+			}
+			fce := anchor.loadFce()
+			if fce == nil || !fce.dirty || fce.pageWritten {
+				continue
+			}
+			buf := c.db.encodePageTo(fce.kvs[:fce.count], int(anchor.psize))
+			if len(buf) != int(anchor.psize) {
+				continue // it grows: flushDirtyPages moves it
+			}
+			absLoff := uint64(anchor.loff + shift)
+			if err := c.db.ff.Overwrite(buf, absLoff, uint64(anchor.psize)); err != nil {
+				return fmt.Errorf("writeDirtyPagesInPlace overwrite anchor key=%q absLoff=%d psize=%d: %w",
+					anchor.key, absLoff, anchor.psize, err)
+			}
+			fce.pageWritten = true
+			if testHookPageWritten != nil {
+				testHookPageWritten()
+			}
+		}
+	}
+	return nil
+}
+
+// testHookPageWritten, if set, runs after writeDirtyPagesInPlace writes a
+// page, holding flushMu only.
+var testHookPageWritten func()
+
+func (c *intervalCache) flushDirtyPages() error {
+	_, err := c.flushDirtyPagesFrom(nil, time.Time{})
+	return err
+}
+
+// dirtyPagesPos is where flushDirtyPagesFrom stopped: the anchor at index i
+// of leaf is next.
+type dirtyPagesPos struct {
+	leaf *memSparseIndexTreeNode
+	i    int
+}
+
+// flushDirtyPagesFrom is flushDirtyPages from pos (the start if pos is
+// nil) until deadline, if not zero, has passed, checked between pages: it
+// returns where to go on, or nil when it is done. The flusher writes the
+// pages in chunks so, with the read sweep let go between them: between
+// two calls nothing but the flusher changes the sparse index, so pos stays
+// good, and each page is moved whole within a chunk.
+func (c *intervalCache) flushDirtyPagesFrom(pos *dirtyPagesPos, deadline time.Time) (*dirtyPagesPos, error) {
+	if c.db == nil {
+		return nil, nil
 	}
 	tree := c.db.tree
 	if tree == nil {
-		return nil
+		return nil, nil
 	}
 	var flushOverwrites, flushUpdates int
 	var flushUpdateGarbage int64
 	// Walk the sparse index tree leaf linked list.
-	leaf := tree.leafHead
+	leaf, start := tree.leafHead, 0
+	if pos != nil {
+		leaf, start = pos.leaf, pos.i
+	}
 	for leaf != nil {
 		// Compute shift for this leaf by walking up to root.
 		shift := int64(0)
@@ -140,7 +215,10 @@ func (c *intervalCache) flushDirtyPages() error {
 			n = n.parent
 		}
 		// Check each anchor in this leaf.
-		for i := 0; i < leaf.count; i++ {
+		for i := start; i < leaf.count; i++ {
+			if !deadline.IsZero() && i > start && time.Now().After(deadline) {
+				return &dirtyPagesPos{leaf: leaf, i: i}, nil
+			}
 			anchor := leaf.anchors[i]
 			if anchor == nil {
 				continue
@@ -154,16 +232,23 @@ func (c *intervalCache) flushDirtyPages() error {
 				continue
 			}
 			absLoff := uint64(anchor.loff + shift)
-			buf := c.db.encodePageTo(fce.kvs[:fce.count], int(anchor.psize))
-			if len(buf) == int(anchor.psize) {
+			var buf []byte
+			if fce.pageWritten {
+				fce.pageWritten = false
+			} else {
+				buf = c.db.encodePageTo(fce.kvs[:fce.count], int(anchor.psize))
+			}
+			if buf == nil || len(buf) == int(anchor.psize) {
 				// Normal case: padded page fits exactly.
-				err := c.db.ff.Overwrite(buf, absLoff, uint64(anchor.psize))
-				if err != nil {
-					return fmt.Errorf("flushDirtyPages overwrite anchor key=%q loff=%d shift=%d absLoff=%d psize=%d maxLoff=%d count=%d: %w",
-						anchor.key, anchor.loff, shift, absLoff, anchor.psize, c.db.ff.tree.MaxLoff, fce.count, err)
+				if buf != nil {
+					err := c.db.ff.Overwrite(buf, absLoff, uint64(anchor.psize))
+					if err != nil {
+						return nil, fmt.Errorf("flushDirtyPages overwrite anchor key=%q loff=%d shift=%d absLoff=%d psize=%d maxLoff=%d count=%d: %w",
+							anchor.key, anchor.loff, shift, absLoff, anchor.psize, c.db.ff.tree.MaxLoff, fce.count, err)
+					}
 				}
 				if err := c.db.clearInteriorAnchorTags(absLoff, uint64(anchor.psize)); err != nil {
-					return fmt.Errorf("flushDirtyPages clear interior anchor tags key=%q loff=%d psize=%d: %w",
+					return nil, fmt.Errorf("flushDirtyPages clear interior anchor tags key=%q loff=%d psize=%d: %w",
 						anchor.key, absLoff, anchor.psize, err)
 				}
 				flushOverwrites++
@@ -182,7 +267,7 @@ func (c *intervalCache) flushDirtyPages() error {
 				anchor.unsorted = 0
 				_, err := c.db.updateAnchorPage(anchor, absLoff, padBuf, oldPsize)
 				if err != nil {
-					return fmt.Errorf("flushDirtyPages update anchor key=%q loff=%d absLoff=%d psize=%d bufLen=%d maxLoff=%d: %w",
+					return nil, fmt.Errorf("flushDirtyPages update anchor key=%q loff=%d absLoff=%d psize=%d bufLen=%d maxLoff=%d: %w",
 						anchor.key, anchor.loff, absLoff, oldPsize, len(padBuf), c.db.ff.tree.MaxLoff, err)
 				}
 				newPsize := uint32(len(padBuf))
@@ -202,12 +287,13 @@ func (c *intervalCache) flushDirtyPages() error {
 			fce.dirty = false
 		}
 		leaf = leaf.next
+		start = 0
 	}
 	//if flushUpdates > 0 || flushOverwrites > 0 {
 	//	alwaysPrintf("flushDirtyPages: overwrites=%d updates=%d updateGarbage=%d",
 	//		flushOverwrites, flushUpdates, flushUpdateGarbage)
 	//}
-	return nil
+	return nil, nil
 }
 
 // allocEntryForNewAnchor creates a new (empty) cache entry for a freshly created anchor.

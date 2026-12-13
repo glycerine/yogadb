@@ -108,6 +108,7 @@ func (db *FlexDB) installFrozenHeld() error {
 		db.mvcc.flushGrace()
 		db.frozenGraced = true
 	}
+	fz.ensureOrdered(false) // with the readers going, as in doFlush
 	for {
 		t0 := time.Now()
 		sawReaders := L.sweepRSawReaders()
