@@ -28,13 +28,7 @@ import (
 type mvccState struct {
 	visible atomic.Int64
 	_       [56]byte
-	// publishing is set by the one writer computing the watermark; the
-	// others waiting watch visible rather than all scan the reservations
-	// at once. It is read before it is swapped, so the waiters share its
-	// cache line until it changes.
-	publishing atomic.Bool
-	_          [63]byte
-	pend       []paddedInt64 // one per write stripe; 0 = none
+	pend    []paddedInt64 // one per write stripe; 0 = none
 }
 
 type paddedInt64 struct {
@@ -87,29 +81,47 @@ func (db *FlexDB) publishAllVisible() {
 	db.mvcc.raise(int64(db.hlc.Aload()))
 }
 
-// commitWait returns once visible covers h. It waits for writers only: those
-// that took an HLC below h and are still applying it, each for the few
-// microseconds it holds its stripe.
+// commitWait returns once visible covers h (rule V4). The caller wrote at
+// h and has cleared its reservation. It waits for writers only: those that
+// reserved before h was taken and are still applying.
+//
+// It reads each reservation slot once, after h was taken, and waits for
+// each slot it finds holding a reservation below h to change. Then every
+// write at or below h is in, and visible goes up to h:
+//   - a writer with an HLC at or below h reserved before h was taken, so
+//     the read found its reservation, below h, unless it had finished;
+//   - a reservation made after h was taken is the clock then, at or above
+//     h, so a slot found below h that changes has been cleared, or holds a
+//     later writer's reservation, and either way that writer is done.
+//
+// So the wait reads only the slots of the writers it waits for, each owned
+// by one writer, and nothing every writer writes.
 func (db *FlexDB) commitWait(h HLC) {
-	for spins := 0; db.visibleHLC() < h; spins++ {
-		if p := &db.mvcc.publishing; !p.Load() && p.CompareAndSwap(false, true) {
-			db.publishVisible()
-			p.Store(false)
-			if db.visibleHLC() >= h {
-				return
-			}
+	m := &db.mvcc
+	if HLC(m.visible.Load()) >= h {
+		return
+	}
+	for i := range m.pend {
+		slot := &m.pend[i].v
+		p := slot.Load()
+		if p == 0 || HLC(p) >= h {
+			continue
 		}
-		// The wait is for a write in flight, a few hundred nanoseconds:
-		// spin on visible first. runtime.Gosched here would take the
-		// scheduler's lock on every turn, which costs more than the wait.
-		switch {
-		case spins < 200:
-			for j := 0; j < 20 && db.visibleHLC() < h; j++ {
+		for spins := 0; slot.Load() == p; spins++ {
+			if HLC(m.visible.Load()) >= h {
+				return // another writer showed it
 			}
-		case spins < 300:
-			runtime.Gosched()
-		default:
-			time.Sleep(5 * time.Microsecond)
+			// The wait is for a write in flight, a few hundred
+			// nanoseconds: spin first. runtime.Gosched takes the
+			// scheduler's lock, which costs more than a short wait.
+			switch {
+			case spins < 2000:
+			case spins < 2100:
+				runtime.Gosched()
+			default:
+				time.Sleep(5 * time.Microsecond)
+			}
 		}
 	}
+	m.raise(int64(h))
 }
