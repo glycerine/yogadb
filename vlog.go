@@ -104,6 +104,7 @@ type valueLog struct {
 	batchCodecs []CompressCodec
 	batchCRCs   [][2]uint32 // valCRC, rawCRC
 	batchArenas [][]byte    // per compressing worker
+	batchRel    []int64     // packBatch: entry offsets in a worker's buffer
 	compBuf     []byte      // compressed bytes of a single append
 
 	// A batch commit's fsync, run in the background while the commit goes
@@ -394,6 +395,56 @@ func (vl *valueLog) syncThrough(end int64) error {
 	return nil
 }
 
+// appendBatchOneHLCAsync appends values, all with the same hlc, and
+// returns their VPtrs as soon as the entries are laid out: they are
+// written, and fsynced if doSync, in the background (startWrite), so the
+// caller must waitSync before it lets anyone read them, as it must
+// anyway before it reports them durable. The entries are laid out on
+// several cores. A batch with a value larger than vlogDirectWrite is
+// written as appendBatchOneHLCAndSync does, without copying such values,
+// and only its fsync is in the background.
+// If x is true, the caller holds exclusive database access and vl.mu is elided.
+func (vl *valueLog) appendBatchOneHLCAsync(values [][]byte, hlc HLC, doSync bool, x bool) ([]VPtr, error) {
+	if !x {
+		vl.mu.Lock()
+		defer vl.mu.Unlock()
+	}
+	// The previous batch's buffers are free, and its errors known.
+	if err := vl.waitSync(); err != nil {
+		return nil, err
+	}
+	for _, v := range values {
+		if len(v) > vlogDirectWrite {
+			ptrs, err := vl.appendBatchOneHLCAndSyncLocked(values, hlc, true)
+			if err == nil && doSync {
+				err = vl.startSync()
+			}
+			return ptrs, err
+		}
+	}
+	if err := vl.flushBufLocked(); err != nil {
+		return nil, err
+	}
+	bufs, rel, per := vl.packBatch(values, hlc)
+	start := vl.tail
+	ptrs := make([]VPtr, len(values))
+	base := start
+	for w, b := range bufs {
+		for i := w * per; i < min((w+1)*per, len(values)); i++ {
+			ptrs[i] = VPtr{Offset: uint64(base + rel[i]), Length: uint64(len(values[i]))}
+		}
+		base += int64(len(b))
+	}
+	if err := vl.startWrite(bufs, start, doSync); err != nil {
+		return nil, err
+	}
+	written := base - start
+	atomic.AddInt64(&vl.VLOGBytesWritten, written)
+	vl.tail = base
+	vl.wbufOff.Store(base)
+	return ptrs, nil
+}
+
 // appendBatchOneHLCAndSync appends values, all with the same hlc, in
 // one go: they are compressed and checksummed on several cores, and
 // written with as few writes as possible. Returns one VPtr per value.
@@ -576,6 +627,11 @@ func (vl *valueLog) sync() error {
 }
 
 func (vl *valueLog) syncFile() error {
+	// Entries a batch commit is still writing in the background must
+	// be in the file before the fsync that is to cover them.
+	if err := vl.waitSync(); err != nil {
+		return err
+	}
 	if err := vl.flushBufLocked(); err != nil {
 		return err
 	}
@@ -609,6 +665,44 @@ func (vl *valueLog) startSync() error {
 	atomic.AddInt64(&vl.VLOGFsyncs, 1)
 	fd, res := vl.fd, vl.syncResult
 	go func() { res <- fd.Sync() }()
+	return nil
+}
+
+// startWrite writes bufs to the file one after another from at, on
+// another goroutine, then fsyncs it if doSync, and returns at once.
+// waitSync returns when that is done, with its error. Until then the
+// entries are not in the file: the caller holds exclusive access, keeps
+// readers away from them, and calls waitSync before it lets any in;
+// whatever persists something that points at them waits for it too
+// (FlexDB.flushVLOGBuf, syncFile).
+func (vl *valueLog) startWrite(bufs [][]byte, at int64, doSync bool) error {
+	if err := vl.waitSync(); err != nil {
+		return err
+	}
+	vl.syncWaitMu.Lock()
+	defer vl.syncWaitMu.Unlock()
+	if vl.syncResult == nil {
+		vl.syncResult = make(chan error, 1)
+	}
+	vl.syncPending = true
+	if doSync {
+		atomic.AddInt64(&vl.VLOGFsyncs, 1)
+	}
+	fd, res := vl.fd, vl.syncResult
+	go func() {
+		for _, b := range bufs {
+			if err := writeAtFull(fd, b, at, "vlog batch"); err != nil {
+				res <- err
+				return
+			}
+			at += int64(len(b))
+		}
+		if doSync {
+			res <- fd.Sync()
+			return
+		}
+		res <- nil
+	}()
 	return nil
 }
 

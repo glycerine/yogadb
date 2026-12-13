@@ -576,23 +576,18 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 		}
 		if len(largeValues) > 0 {
 			s.allValuesAliasKeys = false
-			// The batch's fsync runs while the commit goes on with the
-			// memtable and the MEMWAL record, which need no I/O: the
-			// MEMWAL write waits for it (flushVLOGBuf), and so does the
-			// commit before it returns.
-			ptrs, err := db.vlog.appendBatchOneHLCAndSync(largeValues, curHLC, true, x)
+			// The batch's VLOG write and fsync run while the commit goes
+			// on with the memtable and the MEMWAL record, which need no
+			// I/O: the MEMWAL write waits for them (flushVLOGBuf), and so
+			// does the commit before it returns and lets readers in.
+			ptrs, err := db.vlog.appendBatchOneHLCAsync(largeValues, curHLC, !db.cfg.OmitMemWalFsync, x)
+			defer func() {
+				if werr := db.vlog.waitSync(); werr != nil && err == nil {
+					err = werr
+				}
+			}()
 			if err != nil {
 				return HLCInterval{}, nil, fmt.Errorf("flexdb: vlog batch append: %w", err)
-			}
-			if !db.cfg.OmitMemWalFsync {
-				if err := db.vlog.startSync(); err != nil {
-					return HLCInterval{}, nil, err
-				}
-				defer func() {
-					if werr := db.vlog.waitSync(); werr != nil && err == nil {
-						err = werr
-					}
-				}()
 			}
 			for j, idx := range largeIndices {
 				e := &s.puts[idx]

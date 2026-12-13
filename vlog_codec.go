@@ -219,6 +219,74 @@ func (vl *valueLog) storeBatch(values [][]byte) {
 	})
 }
 
+// vlogStoreBound is at most how many bytes vlogStore may use in its arena
+// for a value of n bytes, and the most stored bytes it may return.
+func vlogStoreBound(n int, codec CompressCodec) int {
+	if n > vlogMaxCompressLen || n <= vlogInlineThreshold {
+		return n
+	}
+	var need int
+	switch codec {
+	case CompressMinLZFast:
+		need = minlz.MaxEncodedLen(n)
+	case CompressS2:
+		need = s2.MaxEncodedLen(n)
+	}
+	return max(n, need)
+}
+
+// packBatch lays out values as VLOG entries, all with hlc, on several
+// cores: worker w puts the entries of values[lo:hi] one after another
+// into vl.batchArenas[w], which is returned in bufs[w], and sets rel[i]
+// to where value i's entry starts in its worker's buffer. Written one
+// after another, the buffers are the batch's entries in order.
+func (vl *valueLog) packBatch(values [][]byte, hlc HLC) (bufs [][]byte, rel []int64, per int) {
+	n := len(values)
+	if cap(vl.batchRel) < n {
+		vl.batchRel = make([]int64, n)
+	}
+	rel = vl.batchRel[:n]
+	workers := batchWorkers(values)
+	for len(vl.batchArenas) < workers {
+		vl.batchArenas = append(vl.batchArenas, nil)
+	}
+	per = (n + workers - 1) / workers
+	bufs = make([][]byte, (n+per-1)/per)
+	codec := vl.codec
+	forValueChunks(values, workers, func(w, lo, hi int) {
+		need := 0
+		for i := lo; i < hi; i++ {
+			need += vlogEntryHeaderSize + vlogStoreBound(len(values[i]), codec)
+		}
+		arena := vl.batchArenas[w][:0]
+		if cap(arena) < need {
+			arena = make([]byte, 0, need)
+		}
+		for i := lo; i < hi; i++ {
+			v := values[i]
+			at := len(arena)
+			rel[i] = int64(at)
+			arena = arena[:at+vlogEntryHeaderSize]
+			// arena has room for the bound: vlogStore compresses in place.
+			var stored []byte
+			var used CompressCodec
+			arena, stored, used = vlogStore(arena, v, codec)
+			if used == CompressNone {
+				arena = append(arena, v...)
+				stored = arena[len(arena)-len(v):]
+			}
+			valCRC, rawCRC := vlogCRCs(v, stored, used)
+			encodeVLOGHeader(arena[at:at+vlogEntryHeaderSize], len(v), stored, used, hlc, valCRC, rawCRC)
+		}
+		bufs[w] = arena
+		if cap(arena) > vlogMaxRetainedBatchBuf {
+			arena = nil
+		}
+		vl.batchArenas[w] = arena
+	})
+	return bufs, rel, per
+}
+
 // releaseBatchStored drops the batch's references to its values.
 func (vl *valueLog) releaseBatchStored() {
 	clear(vl.batchStored)
