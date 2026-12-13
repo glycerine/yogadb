@@ -282,3 +282,58 @@ func TestOrderedFindUnderWriters(t *testing.T) {
 		t.Fatalf("only %d Finds ran beside the writer", finds.Load())
 	}
 }
+
+// TestPutInsideView: a Put and a Delete made inside a View's callback
+// return (before step 3c a Put that had to wait for the flusher could
+// deadlock against the View's flushMu), and the View does not see them.
+// The memtable is rotated and flushed meanwhile, by the flusher, while the
+// View is open.
+func TestPutInsideView(t *testing.T) {
+	db, _ := openTestDB(t, &Config{DisableBackgroundFlush: true})
+	_, err := db.Put("a", []byte("1"), 0)
+	panicOn(err)
+	flushed := make(chan error, 1)
+	panicOn(db.View(func(ro *ReadOnlyTx) error {
+		for i := 0; i < 100; i++ {
+			_, err := db.Put(fmt.Sprintf("k%03d", i), []byte("v"), 0)
+			panicOn(err)
+		}
+		_, err := db.Put("a", []byte("2"), 0)
+		panicOn(err)
+		panicOn(db.Delete("k000"))
+		go func() { flushed <- db.doFlush() }()
+		// The View registered before the rotation: the install waits
+		// for it, and the rotation does not.
+		v, ok, _, _, err := ro.Get("a")
+		if err != nil || !ok || string(v) != "1" {
+			t.Errorf("View reads a=%q %v %v, want 1", v, ok, err)
+		}
+		if _, ok, _, _, _ := ro.Get("k050"); ok {
+			t.Errorf("View sees a key Put inside it")
+		}
+		n := 0
+		ro.Ascend("", func(string, []byte, uint64, HLC) bool { n++; return true })
+		if n != 1 {
+			t.Errorf("View scans %d keys, want 1", n)
+		}
+		select {
+		case err := <-flushed:
+			t.Errorf("the flush (err %v) installed under a View registered before its rotation", err)
+		case <-time.After(100 * time.Millisecond):
+		}
+		return nil
+	}))
+	select {
+	case err := <-flushed:
+		panicOn(err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the flush did not finish after the View")
+	}
+	v, ok, _, _, err := db.Get("a")
+	if err != nil || !ok || string(v) != "2" {
+		t.Fatalf("after the View, a=%q %v %v", v, ok, err)
+	}
+	if _, ok, _, _, _ := db.Get("k000"); ok {
+		t.Fatal("k000 deleted inside the View is back")
+	}
+}
