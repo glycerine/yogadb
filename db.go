@@ -334,6 +334,19 @@ func (s *Batch) set(key string, value []byte, vtyp uint64, owned bool) (err erro
 // SetBytes is the byte-slice form of Set. It is also allowed during the
 // read-disabled load phase before AllowReads.
 func (s *Batch) SetBytes(key []byte, value []byte, vtyp uint64) (err error) {
+	return s.setBytes(key, value, vtyp, false)
+}
+
+// SetBytesView is SetBytes without copying a large value (one that goes
+// to the VLOG): the batch refers to the caller's value until Commit
+// returns, so the caller must not change it before then. Once Commit (or
+// Reset) returns nothing refers to it. The key, and a value small enough
+// to be kept inline, are copied as by SetBytes.
+func (s *Batch) SetBytesView(key []byte, value []byte, vtyp uint64) (err error) {
+	return s.setBytes(key, value, vtyp, true)
+}
+
+func (s *Batch) setBytes(key []byte, value []byte, vtyp uint64, view bool) (err error) {
 	if len(key) == 0 {
 		err = ErrKeyEmpty
 		if s.err == nil {
@@ -375,8 +388,14 @@ func (s *Batch) SetBytes(key []byte, value []byte, vtyp uint64) (err error) {
 		} else {
 			s.materializeAliasKeys()
 			s.allValuesAliasKeys = false
-			valueCopy = s.copyValue(value)
-			s.valueBytes += len(value)
+			if view && len(value) > vlogInlineThreshold && s.db.vlog != nil {
+				// Commit writes it to the VLOG, and the memtable
+				// holds only a VPtr to it.
+				valueCopy = value[:len(value):len(value)]
+			} else {
+				valueCopy = s.copyValue(value)
+				s.valueBytes += len(value)
+			}
 		}
 	} else {
 		s.materializeAliasKeys()
