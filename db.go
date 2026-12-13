@@ -1534,6 +1534,9 @@ type PiggybackGCStats struct {
 
 // FlexDB is a persistent ordered key-value store backed by FlexSpace.
 type FlexDB struct {
+	// ridxPub is the reader index as last published (readerindex.go).
+	ridxPub atomic.Pointer[readerIndex]
+
 	// hlc must be first field for 64-bit alignment on 32-bit architectures.
 	hlc HLC // hybrid logical clock for timestamping every KV
 	// Every write ticks hlc. Keep the fields every write only reads
@@ -2125,6 +2128,7 @@ func openFlexEngine(path string, cfg Config, fs vfs.FS, passive bool) (*FlexDB, 
 			db.mvcc.advanceGrace()
 		}
 	}
+	db.topMutRW.beforeUnsweepR = db.publishLower
 	db.topMutRW.beforeUnlock = func() {
 		db.refreshBelowMaybe()
 		// An exclusive holder may have replaced, truncated or renumbered

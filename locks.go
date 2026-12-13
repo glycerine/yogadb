@@ -93,6 +93,9 @@ type dbLocks struct {
 	beforeWritersResume func()
 	// beforeUnlock, if set, runs at the start of Unlock.
 	beforeUnlock func()
+	// beforeUnsweepR, if set, runs at the start of unsweepR: whoever
+	// swept may have changed the lower layer, and publishes it.
+	beforeUnsweepR func()
 
 	// viewStopsWriters: the view group also stops the writers, as before
 	// MVCC. Set for a memtable that keeps one version of a key (the
@@ -243,6 +246,9 @@ func (l *dbLocks) flusherMayPause(sawReaders bool) bool {
 }
 
 func (l *dbLocks) unsweepR() {
+	if l.beforeUnsweepR != nil {
+		l.beforeUnsweepR()
+	}
 	// Whoever swept may have changed the lower layer: a View's iterator
 	// that finds lowerGen moved re-seeks its lower-layer cursor (MVCC.md,
 	// step 3c). Bumped before the stripes go, so a reader that takes one

@@ -19,6 +19,7 @@ require (
 	github.com/glycerine/one_tree_rwmut v1.0.0 // indirect
 	github.com/klauspost/compress v1.20.5 // indirect
 	github.com/klauspost/cpuid/v2 v2.4.2 // indirect
+	github.com/tidwall/btree v1.8.2 // indirect
 	github.com/zeebo/xxh3 v1.1.1-0.20261202184556-c6fdb4dbc380 // indirect
 	golang.org/x/sys v0.44.0 // indirect
 )
