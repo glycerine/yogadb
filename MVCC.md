@@ -766,6 +766,24 @@ version at or below `S` by HLC rather than walking a chain, which is the
 same thing under O1. O1 itself is in `PerKeyOrder` (TLA) and in
 `Order.lean`.
 
+The chain walk itself, for step 4 (lock-free memtable reads), is in
+`Chain.lean`. It models one slot's versions as records of an arena, newest
+first. Writers push a version into a free record and make it the head. A
+writer unlinks a record that follows one at or below the floor; the
+unlinked record goes to limbo, tagged with the epoch. A record in limbo
+is freed for reuse only after a grace period that ended after that
+epoch. Readers register, take `S`, load the head and walk back one record
+per step, with no lock, while all of that goes on. For any number of
+readers and any interleaving:
+
+| Theorem | Statement |
+|---|---|
+| `reads_safe` | a walking reader's record is not free, and has the generation it had when the reader got to it: no record is refilled while a reader may read it |
+| `result_newest` | a reader that finishes returns the newest version at or below `S` of every version ever pushed, or none if there is none |
+
+Removing the floor condition from the unlink, or freeing a record in the
+epoch the last grace period ended at, breaks the proof.
+
 ### 12.2 TLC results
 
 `cd formal/tla; ./run_mvcc.sh`. Safety configs use symmetry; liveness

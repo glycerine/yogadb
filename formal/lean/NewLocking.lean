@@ -6,3 +6,4 @@ import NewLocking.Order
 import NewLocking.Counters
 import NewLocking.Recovery
 import NewLocking.MVCC
+import NewLocking.Chain
