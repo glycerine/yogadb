@@ -1,7 +1,6 @@
 package yogadb
 
 import (
-	"math/rand/v2"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -267,7 +266,10 @@ func (l *dbLocks) lockRead() uint32 {
 		l.sweepGate.Lock()
 		l.sweepGate.Unlock()
 	}
-	i := rand.Uint32() & l.stripeMask
+	// The stripe of the P we run on: there are at least as many stripes
+	// as Ps, so its line stays in this core's cache from one read to
+	// the next. A random one would be in another core's.
+	i := procHint() & l.stripeMask
 	for p := uint32(0); p < stripeProbes; p++ {
 		j := (i + p) & l.stripeMask
 		if l.stripes[j].mu.TryLock() {
@@ -306,7 +308,7 @@ func (l *dbLocks) unlockRead(i uint32) {
 
 // lockWrite takes one write stripe and returns its index for unlockWrite.
 func (l *dbLocks) lockWrite() uint32 {
-	i := rand.Uint32() & l.wstripeMask
+	i := procHint() & l.wstripeMask
 	if !l.wsweepPending.Load() {
 		for p := uint32(0); p < stripeProbes; p++ {
 			j := (i + p) & l.wstripeMask

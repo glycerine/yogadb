@@ -604,6 +604,12 @@ installed and dropped, and maintenance finishes (section 12).
   has already fetched, changed nothing measurable: the stall attributed
   to the `prevOf` store is the 80-byte `olds` write before it.
 
+  Readers and writers pick their stripe by the P they run on
+  (`procHint`), not at random: a random stripe's line was last written
+  by another core, and taking it cost a Get about 100ns, on master too.
+  Gets, 8 readers: 30.2M/s against master's 21.1M/s; with 8 writers too,
+  25.0M/s against 15.0M/s.
+
   End to end the gap is small. `yogabench ycsb`, 16 threads, 1M keys,
   zipf, single runs (Mops, mvcc against master): fill 1.38 / 1.62,
   A 0.86 / 0.92, B 1.30 / 1.34, C 1.60 / 1.61, D 2.00 / 2.10,
