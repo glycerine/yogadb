@@ -65,7 +65,9 @@ func (m *memtable) putKeyLocked(kv KV, h uint64) (old KV, replaced bool) {
 		// The key lock keeps other writers out; ks.mu, the point
 		// readers.
 		var freed int
-		old, replaced, freed = m.shards[i].ks.setHV(kv, h, false, m.floorHLC())
+		floor := m.floorHLC()
+		old, replaced, freed = m.shards[i].ks.setHV(kv, h, false, floor)
+		m.keptAbove(replaced, old, floor)
 		d -= int64(freed)
 		if !replaced && !m.ordDirty.Load() {
 			m.ordDirty.Store(true)
@@ -334,6 +336,11 @@ func (db *FlexDB) endWrite(w uint32, h HLC) {
 	db.topMutRW.unlockWrite(w)
 	if h != 0 {
 		db.commitWait(h)
+	}
+	// Move the version floor up, if writers are keeping versions for
+	// want of it. Never waits.
+	if db.mvcc.lagging.Load() {
+		db.mvcc.advanceGrace()
 	}
 }
 

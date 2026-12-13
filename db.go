@@ -1544,6 +1544,9 @@ type FlexDB struct {
 	// testHookApplied, if set, runs in a concurrent write after its
 	// version is in the memtable and before its reservation is cleared.
 	testHookApplied func(h HLC)
+	// testHookGetSnap, if set, runs in a Get once it has its snapshot,
+	// before it looks anything up.
+	testHookGetSnap func()
 
 	allowReads atomic.Bool
 
@@ -2000,7 +2003,7 @@ func openFlexEngine(path string, cfg Config, fs vfs.FS, passive bool) (*FlexDB, 
 	}
 	db.topMutRW.init()
 	db.wscratch = make([]writeScratch, len(db.topMutRW.wstripes))
-	db.mvcc.init(len(db.topMutRW.wstripes))
+	db.mvcc.init(len(db.topMutRW.wstripes), db.topMutRW.stripes)
 	db.topMutRW.onWritersStopped = func() {
 		if m := db.mt; m != nil {
 			m.gatherWriteSlots()
@@ -2016,6 +2019,10 @@ func openFlexEngine(path string, cfg Config, fs vfs.FS, passive bool) (*FlexDB, 
 		}
 		// What the holder of the sweep wrote is in.
 		db.publishAllVisible()
+		// A Batch commit may have kept versions for want of the floor.
+		if db.mvcc.lagging.Load() {
+			db.mvcc.advanceGrace()
+		}
 	}
 	db.topMutRW.beforeUnlock = func() {
 		db.refreshBelowMaybe()
@@ -2033,7 +2040,7 @@ func openFlexEngine(path string, cfg Config, fs vfs.FS, passive bool) (*FlexDB, 
 		db.cache.partitions[i].db = db
 	}
 	db.mt = newMemtableWithKind(walFD, cfg.MemtableKind)
-	db.mt.verFloor = &db.mvcc.visible
+	db.mt.mv = &db.mvcc
 	db.installVLOGOrderingHooks()
 	db.mt.memWalBytesWritten = &db.MemWALBytesWritten
 	db.mt.memWalFsyncs = &db.MemWALFsyncs
@@ -4618,9 +4625,28 @@ func (db *FlexDB) Get(key string) (value []byte, found bool, vtyp uint64, hlc HL
 	if db.snapshotFault != nil {
 		return nil, false, 0, 0, db.snapshotFault
 	}
+	// The key's newest version, if it is at or below a watermark this
+	// stripe's readers have seen, is the answer at any snapshot this Get
+	// could take now: so it takes none, and walks no version chain
+	// (MVCC.md, section 4.4, the fast path). Not in a memtable, the key
+	// is read from the lower layer, all of it below the watermark.
+	rs := &db.topMutRW.stripes[stripe]
+	kv, ok := db.memGet(key, x)
+	if ok && kv.Hlc > rs.vis {
+		// Written lately: register, then take the snapshot, and read
+		// at it (MVCC.md, section 4.4).
+		e := db.mvcc.register(stripe)
+		defer db.mvcc.unregister(stripe, e)
+		S := db.visibleHLC()
+		rs.vis = S
+		if db.testHookGetSnap != nil {
+			db.testHookGetSnap()
+		}
+		kv, ok = db.memGetAt(key, S, x)
+	}
 
 	// Check the memtables
-	if kv, ok := db.memGet(key, x); ok {
+	if ok {
 		if kv.isTombstone() {
 			return nil, false, 0, 0, nil // tombstone
 		}

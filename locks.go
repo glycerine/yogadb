@@ -42,7 +42,7 @@ type dbLocks struct {
 	wsweepGate  sync.Mutex
 	wstripes    []stripeMutex
 	sweepGate   sync.Mutex
-	stripes     []stripeMutex
+	stripes     []readStripe
 	stripeMask  uint32
 	wstripeMask uint32
 
@@ -97,6 +97,20 @@ type stripeMutex struct {
 	_  [56]byte
 }
 
+// readStripe is a read stripe, with the counters a reader holding it
+// registers in (MVCC.md, section 3.4), on the one cache line: a Get takes
+// a stripe at random, and finds its counter on the line it has just
+// taken. The slice of them is a power-of-two size of at least 1 KB, so Go
+// allocates it aligned to its size class, which is a multiple of 64.
+type readStripe struct {
+	mu sync.Mutex
+	rc [2]atomic.Int64 // reader counts, by epoch parity
+	// vis is a watermark a holder of this stripe has read: at or below
+	// the watermark now. Guarded by mu.
+	vis HLC
+	_   [32]byte
+}
+
 func (l *dbLocks) init() {
 	// A reader can hold its stripe through a disk read, so there are
 	// enough read stripes that a few probes nearly always find a free
@@ -109,7 +123,7 @@ func (l *dbLocks) init() {
 	}
 	l.wstripes = make([]stripeMutex, w)
 	l.wstripeMask = uint32(w - 1)
-	l.stripes = make([]stripeMutex, 2*w)
+	l.stripes = make([]readStripe, 2*w)
 	l.stripeMask = uint32(2*w - 1)
 	l.flushWake = make(chan struct{}, 1)
 }

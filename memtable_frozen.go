@@ -60,6 +60,21 @@ func (db *FlexDB) memGet(key string, x bool) (KV, bool) {
 	return KV{}, false
 }
 
+// memGetAt is memGet for a reader with snapshot S: in each memtable,
+// key's newest version at or below S. A memtable whose versions of key are
+// all above S is passed over.
+func (db *FlexDB) memGetAt(key string, S HLC, x bool) (KV, bool) {
+	if !db.mt.empty.Load() {
+		if kv, ok := db.mt.getAt(key, S, x); ok {
+			return kv, true
+		}
+	}
+	if fz := db.frozen; fz != nil {
+		return fz.getAt(key, S, x)
+	}
+	return KV{}, false
+}
+
 // memSeekGE returns the entry with the smallest key >= target (> target if
 // strict) in the two memtables. If both hold that key, the active
 // memtable's entry is returned.
@@ -201,9 +216,7 @@ func (db *FlexDB) rotatePrepare() (*memtable, error) {
 	db.spare = nil
 	if nm == nil {
 		nm = newMemtableWithKind(fd, db.cfg.MemtableKind)
-		// Until readers take snapshots (MVCC.md, step 3), every
-		// snapshot is at or above the watermark.
-		nm.verFloor = &db.mvcc.visible
+		nm.mv = &db.mvcc
 	} else {
 		nm.memWalFD = fd
 	}

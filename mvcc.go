@@ -29,6 +29,41 @@ type mvccState struct {
 	visible atomic.Int64
 	_       [56]byte
 	pend    []paddedInt64 // one per write stripe; 0 = none
+
+	// Reader registration (MVCC.md, section 3.4). A reader counts itself
+	// in rs[i].rc[epoch&1] and checks that the epoch has not moved; only
+	// a grace period moves it. i is the reader's read stripe, which it
+	// holds alone, so no two readers share a counter.
+	epoch atomic.Uint64
+	_     [56]byte
+	rs    []readStripe
+
+	// floor is at or below the watermark and the snapshot of every
+	// registered reader (floor_ok in formal/lean/NewLocking/MVCC.lean).
+	// A memtable drops a replaced version when a newer one, kept, is at
+	// or below it (keyStable.setHV).
+	floor atomic.Int64
+	_     [56]byte
+
+	// lagging: a writer kept a version because the floor was below it.
+	// The next writer to see it set advances the grace period.
+	lagging atomic.Bool
+	_       [56]byte
+
+	// nextGrace: no grace period starts before this time (UnixNano).
+	// Every flip makes each reader reload the epoch, and may make one
+	// count itself again, so they are spaced graceGap apart.
+	nextGrace atomic.Int64
+	_         [56]byte
+
+	// graceBusy is held by whoever is advancing the grace period. It
+	// guards graceOn and fcand.
+	graceBusy atomic.Bool
+	// graceOn: a grace period is under way: the epoch was flipped after
+	// fcand was read, and the old parity's counters are draining.
+	graceOn bool
+	// fcand is the watermark read just before the grace period's flip.
+	fcand int64
 }
 
 type paddedInt64 struct {
@@ -36,8 +71,80 @@ type paddedInt64 struct {
 	_ [56]byte
 }
 
-func (m *mvccState) init(stripes int) {
+func (m *mvccState) init(stripes int, rs []readStripe) {
 	m.pend = make([]paddedInt64, stripes)
+	m.rs = rs
+}
+
+// register counts a reader holding read stripe i, and returns the epoch
+// it counted itself in, for unregister (rule R1: count, then re-check the
+// epoch). Then, and only then, the reader takes its snapshot.
+func (m *mvccState) register(i uint32) uint64 {
+	for {
+		e := m.epoch.Load()
+		c := &m.rs[i].rc[e&1]
+		c.Add(1)
+		if m.epoch.Load() == e {
+			return e
+		}
+		// A grace period flipped the epoch in between, and may have
+		// read this counter already: count in the new parity.
+		c.Add(-1)
+	}
+}
+
+func (m *mvccState) unregister(i uint32, e uint64) {
+	m.rs[i].rc[e&1].Add(-1)
+}
+
+// noteKept is for a writer that kept a replaced version because the floor
+// was below it.
+func (m *mvccState) noteKept() {
+	if !m.lagging.Load() {
+		m.lagging.Store(true)
+	}
+}
+
+// advanceGrace moves the reclaim grace period on, if no one else is, and
+// never waits (MVCC.md, section 3.2; fRStart, fRScan, fRDone in
+// formal/lean/NewLocking/MVCC.lean):
+//   - a grace period under way ends if every counter of the old parity
+//     reads zero, and the floor rises to the watermark read before its
+//     flip: every reader registered then has finished, and every reader
+//     registered since took its snapshot after the flip;
+//   - then, if the floor is below the watermark, a new one starts: read
+//     the watermark, then flip the epoch.
+// graceGap is the least time between the starts of two reclaim grace
+// periods. The floor trails the writers by about this much.
+const graceGap = 50 * time.Microsecond
+
+func (m *mvccState) advanceGrace() {
+	now := time.Now().UnixNano()
+	if now < m.nextGrace.Load() || !m.graceBusy.CompareAndSwap(false, true) {
+		return
+	}
+	defer m.graceBusy.Store(false)
+	if m.graceOn {
+		par := (m.epoch.Load() - 1) & 1
+		for i := range m.rs {
+			if m.rs[i].rc[par].Load() != 0 {
+				return // a reader from before the flip: try later
+			}
+		}
+		m.graceOn = false
+		if m.fcand > m.floor.Load() {
+			m.floor.Store(m.fcand)
+		}
+	}
+	v := m.visible.Load()
+	if m.floor.Load() >= v {
+		m.lagging.Store(false)
+		return
+	}
+	m.fcand = v
+	m.epoch.Add(1)
+	m.graceOn = true
+	m.nextGrace.Store(now + int64(graceGap))
 }
 
 func (m *mvccState) reserve(w uint32, at HLC) {

@@ -95,7 +95,9 @@ func (m *memtable) shardsPut(kv KV, x bool) (old KV, replaced bool, freed int) {
 	h := xxhash.Sum64String(kv.Key)
 	i := memShardOf(h)
 	sh := m.shards[i]
-	old, replaced, freed = sh.ks.setHV(kv, h, x, m.floorHLC())
+	floor := m.floorHLC()
+	old, replaced, freed = sh.ks.setHV(kv, h, x, floor)
+	m.keptAbove(replaced, old, floor)
 	if replaced || m.ordDirty.Load() {
 		return old, replaced, freed
 	}
@@ -175,6 +177,7 @@ func (m *memtable) putBatchX(puts []KV) []memPutResult {
 				ks := &m.shards[shi].ks
 				old, replaced, freed := ks.setHV(puts[i], hs[i], true, floor)
 				res[i] = memPutResult{old: old, replaced: replaced}
+				m.keptAbove(replaced, old, floor)
 				slots[i] = uint32(len(ks.kvs) - 1)
 				// The replaced version is kept (keyStable.olds).
 				d += int64(kvSizeApprox(&puts[i]) - freed)

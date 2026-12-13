@@ -165,10 +165,24 @@ one by one. The epoch counters (3.4) give the floor instead:
    registered in the new epoch. Then `floor = max(floor, cand)`.
 
 The flush's grace period (4.7) does this. So does a **reclaim grace
-period**: the same flip and drain with no install after it, run when the
-floor lags (for instance, when writers find versions they cannot drop).
-Grace periods run one at a time: the reclaimer and the flusher take turns
-under `flushMu`, which readers never take. A reader that keeps its
+period**: the same flip and drain with no install after it. Writers move
+it on, and never wait for it (`mvccState.advanceGrace`):
+
+- A writer that keeps a version because the floor is below it sets
+  `lagging`.
+- A writer that sees `lagging` as it finishes (at the end of `endWrite`,
+  or of a sweep of the writers, for Batch commits) tries to take
+  `graceBusy`, an atomic flag, and goes on its way if it can't.
+- Holding it, it ends the grace period under way if one pass reads every
+  counter of the old parity as zero (raising the floor), and then, if the
+  floor is still below the watermark, starts the next: read the
+  watermark into `fcand`, then flip the epoch.
+
+So the floor trails the writers by about one write each, and no thread
+waits for a reader. Grace periods run one at a time, under `graceBusy`,
+which readers never touch. In step 3 the flusher still holds Gets out
+with the read stripes rather than with a grace period; when it gets one,
+it takes `graceBusy` too. A reader that keeps its
 snapshot for a long time holds the floor back, and so keeps versions in
 memory. That is MVCC's usual cost of a long reader, and nothing else waits
 for it. (`floor_ok`, `cand_cur`, `fRStart` .. `fRDone` in the Lean model.)
@@ -179,16 +193,40 @@ be overwritten while a reader might be on it. A writer unlinks a dropped
 version (the newer version's `prev` skips it) and puts its storage on a
 free list, which is reused only after a grace period (section 7).
 
-**Status of the code (step 2a).** The versions are in place: `kvs[slot]`
+**Status of the code.** Step 2 put the versions in place: `kvs[slot]`
 holds the newest, and `olds` holds the replaced ones as a chain (`prevOf`,
-`ksOld.prev`). The floor is the watermark itself (`memtable.verFloor`),
-which is a valid floor only while readers take no snapshots. Gets still
-take the sub-table's `ks.mu` (now held only for the in-memory insert; the
-writers order themselves on `keyMu`). An overwrite whose old version is at
-or below the floor reuses the slot's old entry in place. That is safe only
-because readers hold `ks.mu`. Step 3 replaces the floor with the
-grace-period floor above, and step 2b, with lock-free readers, replaces the
-in-place reuse with unlink and deferred reuse.
+`ksOld.prev`). The writers order themselves on `keyMu`, and `ks.mu` is
+held only for the in-memory change. Step 2 used the watermark itself as
+the floor, which was correct only because Gets read the newest version.
+
+Step 3 (first part, done): a Get takes the fast path of section 4.4, and
+otherwise registers (its counter is on its read stripe, which it holds
+alone), takes `S = visible`, and reads the newest version at or below `S`
+in each memtable (`memGetAt`), still under `ks.mu`. The floor is `mvccState.floor`, moved by the reclaim grace period
+above. `setHV` looks up to four versions down the chain for one at or
+below the floor and drops every version older than it; the dropped
+entries go on `oldFree` and are reused at once, which is safe while
+readers hold `ks.mu`. Views, iterators and exact Find still read the
+newest version under their old locks, which dropping never affects.
+
+The watermark is not a floor for a reader with a snapshot, and dropping
+alone (before any reuse) gives such a reader a wrong answer.
+`TestGetReadsAtItsSnapshot` and `TestGetsRacingOverwritesNeverGoBack`
+fail this way with the watermark as the floor:
+
+1. A Get takes `S = visible`. Key `k` has versions `v < S < v'`, and `v'`
+   is still being applied, so `visible` has not reached it.
+2. `v'` is applied and the watermark passes it.
+3. The next overwrite of `k` drops `v`, since `v'` is now at or below the
+   floor.
+4. The Get reaches `k` and walks its chain for the newest version at or
+   below `S`: `v` is gone, and it returns an older version or none.
+
+So the floor must come from grace periods over registered readers
+(above), and readers must register before any of them reads at a
+snapshot without `ks.mu`. That is why step 3 (registration, grace periods,
+the floor) comes before step 4 (lock-free memtable reads) in section 13.
+Step 4 also replaces the in-place reuse with unlink and deferred reuse.
 
 ### 3.3 The published version
 
@@ -286,6 +324,36 @@ writers from blocking readers.
 
 The order of 1, 2, 3 is part of the design. Each seeded bug in section 12
 that gets one of them wrong is caught.
+
+**The fast path.** Most Gets need no snapshot. A Get first reads the key's
+newest version, as before MVCC: the newest version in the newest memtable
+that has the key, or the lower layer's entry if none has it. If that
+version is at or below `c`, a watermark some reader read earlier, the Get
+returns it, and does not register, read `visible` or walk a chain. Only a
+key written in the last moments, newer than `c`, takes steps 1 to 5.
+
+Why it is right (`fast_newest`, `visible_mono` in the Lean model): the
+watermark never goes down, so `c <= visible`. The newest version `h` is
+then at or below `visible`, and every write of the key at or below
+`visible` is in a memtable or installed below them (`VisibleComplete`),
+so `h` is what the key held at `visible`: what a Get taking its snapshot
+at that moment would return. A key in no memtable: everything it held at
+`visible` was installed, and the lower layer has the newest of it. The
+fast path reads no old version, so no floor need cover it, and it needs no
+registration.
+
+The cache: `c` lives on the read stripe's cache line (`readStripe.vis`),
+next to its mutex and the reader counters, and a Get that reads `visible`
+stores it there. Before it, every Get loaded `visible`, which every Put
+writes, and that line went back and forth between the writers and every
+reader: with one writer and 47 readers, Puts fell by a third.
+
+The proof takes the fast path's reads as one step. In the code that is
+the read stripe's doing: a Get holds one from start to end, and rotations,
+installs and drops of memtables hold all of them, so only the active
+memtable can change during a Get, and it is read once, under its
+sub-table's mutex. Step 5, which takes the read stripes away, must prove
+the fast path again with its reads as separate steps.
 
 ### 4.5 View, iterators, ordered Find, Len
 
@@ -546,6 +614,8 @@ the watermark and the snapshot of every reader registered since).
 | `visible_complete` | no write at or below `visible` is still being applied |
 | `vis_stable` | while a reader holds its snapshot, no version at or below it appears in any memtable |
 | `newest_kept` | ...and the newest version at or below it in each memtable is never dropped; with `vis_stable`, a chain walk may take many steps and still find the same version |
+| `fast_newest` | the fast path's result (the newest version, at or below a cached watermark `c <= visible`, or the lower layer's entry for a key in no memtable) is what the key held at `visible` |
+| `visible_mono` | the watermark never goes down, so a cached watermark is at or below it |
 | `readers_never_wait` | from every state, each reader has a step that changes only its own state |
 | `lookup_exists` | every lookup has an answer |
 
@@ -569,7 +639,7 @@ configs cannot.
 |---|---|---|---|
 | `MVCC_Commit` | 2 writers, 1 reader, 3 writes (Puts and Batches), no rotation | 2,446,978 | pass |
 | `MVCC_Grace` | 1 writer, 1 reader, 3 writes, 2 rotations | 15,063,699 | pass |
-| `MVCC_Live` | 2 writers, 1 looping reader, 2 writes, 2 rotations | see README | liveness |
+| `MVCC_Live` | 2 writers, 1 looping reader, 2 writes, 2 rotations | 1,506,143 | pass: `WritesReturn`, `ReadsFinish`, `FlushDrains` |
 | `MVCC_Live_readers` | 1 writer, 2 looping readers, 2 rotations | see README | liveness |
 | `MVCC_Live_maint` | 1 writer, 1 looping reader, 1 maintenance | 35,770 | pass, including `WritesReturn` and `MaintDone` |
 
@@ -622,21 +692,33 @@ latency while a flush installs.
    of 4.1. Readers keep today's locks and also check `visible`. Tests: a
    torture test with N writers and batches, asserting every reader sees
    whole batches and every returned write.
-2. **Multi-version memtable.** Version chains, atomic heads, published
-   sub-table arrays, immutable `ord`. Gets stop taking `shardMu`. Tests:
-   the same torture test, plus Gets racing overwrites under the race
-   detector.
-3. **Snapshots for readers.** `cur`, reader registration, the epoch.
+2. **Multi-version memtable** (done). Version chains (`olds`, `prevOf`),
+   versions dropped below the floor, the key lock split from `ks.mu`.
+   Gets still take `ks.mu` and read the newest version.
+3. **Reader registration and the floor.** `cur`, `rcnt`, the epoch, the
+   gate (X1). Every reader (Get, View, iterator) registers, takes `S`,
+   then `V` (4.4), and reads at `S`; Gets still take `ks.mu`. Grace
+   periods record the floor candidate before the flip and raise the floor
+   at the end (3.2); the flusher's grace period does this, and a reclaim
+   grace period runs when writers find versions they cannot drop.
    Rotation publishes the watermark, then the version (G1). Views and
-   iterators stop taking `flushMu` and `writeMu`. The flusher gets its
-   grace period, but still sweeps a read-stripe stand-in for installs.
+   iterators stop taking `flushMu` and `writeMu`. The flusher still sweeps
+   a read-stripe stand-in for installs. Tests, written red first: a reader
+   holding an old snapshot while one key is overwritten many times reads
+   the version at its snapshot (it fails with the watermark as the floor);
+   whole batches under N writers. Measure the cost of registering on Gets.
    Acceptance: YCSB E, and a scan that no longer holds up Puts.
-4. **Lower layer, Tier 1.** Interval views, `lowerMu`, no read sweeps; the
+4. **Lock-free memtable reads.** Atomic heads and chain links, sub-table
+   arrays published through an atomic pointer, immutable `ord`. Dropped
+   versions are unlinked, and their entries reused only after a grace
+   period (section 7). Gets stop taking `ks.mu`. Tests: Gets racing
+   overwrites and slot growth under the race detector.
+5. **Lower layer, Tier 1.** Interval views, `lowerMu`, no read sweeps; the
    read stripes go. Acceptance: full scan against flush. A scan running
    through a flush should no longer delay it or be delayed by it.
-5. **Batch commit and WriteTx** move off the maintenance lock (4.2, 4.3).
-6. **The maintenance gate** replaces `dbLocks.Lock`.
-7. **Tier 2**, only if step 4's measurements show `lowerMu` in profiles.
+6. **Batch commit and WriteTx** move off the maintenance lock (4.2, 4.3).
+7. **The maintenance gate** replaces `dbLocks.Lock`.
+8. **Tier 2**, only if step 5's measurements show `lowerMu` in profiles.
 
 Reverting is per step: each is a commit, or a few, on `mvcc`.
 

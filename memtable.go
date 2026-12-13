@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/cespare/xxhash/v2"
 	"github.com/glycerine/vfs"
 )
 
@@ -24,10 +25,10 @@ type memtable struct {
 	wh     *wormhole
 	shards []*memShard
 
-	// verFloor, if set, is at or below every snapshot a reader of this
-	// memtable has or will take: keyStable.setHV drops the versions no
-	// such snapshot can see. Nil keeps every version.
-	verFloor *atomic.Int64
+	// mv, if set, gives the version floor, at or below every snapshot a
+	// reader of this memtable has or will take: keyStable.setHV drops
+	// the versions no such snapshot can see. Nil keeps every version.
+	mv *mvccState
 
 	ordMu    sync.Mutex  // serializes rebuilds of ord by readers
 	ord      []memOrdEnt // every key, in ascending key order
@@ -209,10 +210,19 @@ func (m *memtable) put(kv KV, x bool) (KV, bool) {
 }
 
 func (m *memtable) floorHLC() HLC {
-	if m.verFloor == nil {
+	if m.mv == nil {
 		return 0
 	}
-	return HLC(m.verFloor.Load())
+	return HLC(m.mv.floor.Load())
+}
+
+// keptAbove is for a writer that replaced old with the floor at floor: if
+// old is above the floor, setHV kept every version, and the floor has to
+// move before any of them can go.
+func (m *memtable) keptAbove(replaced bool, old KV, floor HLC) {
+	if replaced && m.mv != nil && old.Hlc > floor {
+		m.mv.noteKept()
+	}
 }
 
 // putBacking puts kv; freed is as for keyStable.setHV.
@@ -285,6 +295,22 @@ func (m *memtable) get(key string, x bool) (KV, bool) {
 		panicf("invalid memtable kind: %v", m.kind)
 		return KV{}, false
 	}
+}
+
+// getAt is get for a reader with snapshot S: key's newest version at or
+// below S. Only the key-stable memtable keeps versions; the others return
+// their one version (MVCC.md, section 11: the wormhole memtable is not
+// multi-version).
+func (m *memtable) getAt(key string, S HLC, x bool) (KV, bool) {
+	if m.snapshot != nil || m.kind != MemtableKeyStable {
+		return m.get(key, x)
+	}
+	if kv, ok := m.bulk.get(key); ok {
+		return kv, true
+	}
+	h := xxhash.Sum64String(key)
+	// Nobody writes an immutable memtable, so its readers need no lock.
+	return m.shards[memShardOf(h)].ks.getAtH(key, h, S, x || m.immutable)
 }
 
 func (m *memtable) ascend(start string, x bool, fn func(KV) bool) {

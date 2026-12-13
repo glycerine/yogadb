@@ -1578,6 +1578,86 @@ theorem newest_kept {s s' : St W R K Sh} (hi : Inv s) (hs : Step s s') {r : R}
       have := hmax h0' ⟨h2, h3, by omega⟩; omega
   | _ => exact hv
 
+/-! ## The fast path of a Get
+
+A Get first reads the key's newest version, the way it did before MVCC:
+the newest kept version in the newest memtable that has one, or, if no
+memtable has the key, the lower layer's entry. If that version is at or
+below a watermark the reader saw earlier, it returns it, with no
+registration, no snapshot and no chain walk (MVCC.md, section 4.4).
+
+The model takes the fast path's reads as one step. In the code they are
+taken under a read stripe, which holds rotations and installs out, so
+only the active memtable can change meanwhile, and it is read once, under
+its sub-table's mutex. -/
+
+/-- The fast path's read of `k`, for a reader with the cached watermark
+`c`: the newest kept version in the newest memtable that has one, if it is
+at or below `c`; or the lower layer's entry if no memtable has `k`. (When
+the newest version is above `c`, the Get takes the slow path instead.) -/
+def St.FastLook (s : St W R K Sh) (k : K) (c : Nat) (res : Option Nat) : Prop :=
+  (∃ g h, s.lo ≤ g ∧ g ≤ s.act ∧ s.mem g k h ∧ ¬ s.gone g k h ∧ h ≤ c ∧
+     (∀ h', s.mem g k h' → ¬ s.gone g k h' → h' ≤ h) ∧
+     (∀ g' h', g < g' → g' ≤ s.act → s.mem g' k h' → s.gone g' k h') ∧ res = some h) ∨
+  ((∀ g h, s.lo ≤ g → g ≤ s.act → s.mem g k h → s.gone g k h) ∧ res = s.lower k)
+
+/-- Every write at or below the watermark is in a memtable. -/
+theorem hist_applied_vis {s : St W R K Sh} (hi : Inv s) {k : K} {h : Nat}
+    (hh : s.hist k h) (hle : h ≤ s.visible) : ∃ g, s.mem g k h := by
+  rcases hi.hist_done k h hh with hm | ⟨w, hw, hwh, _⟩
+  · exact hm
+  · have := (hi.pend_h w hw).1; omega
+
+/-- A version of `k` is kept, or has a newer one kept in its memtable. -/
+theorem kept_newer {s : St W R K Sh} (hi : Inv s) {g : Nat} {k : K} {h : Nat}
+    (hm : s.mem g k h) : ∃ h', h ≤ h' ∧ s.mem g k h' ∧ ¬ s.gone g k h' := by
+  by_cases hg : s.gone g k h
+  · obtain ⟨h', hm', hng, hlt, _⟩ := hi.gone_ok g k h hg
+    exact ⟨h', Nat.le_of_lt hlt, hm', hng⟩
+  · exact ⟨h, Nat.le_refl _, hm, hg⟩
+
+/-- The fast path is right: with a cached watermark `c` at or below the
+watermark now (any watermark read earlier is, by `visible_mono`), it
+returns what `k` held at the watermark: what a Get that took its snapshot
+at that moment would return. It reads no old version, so it needs no
+floor, and no registration. -/
+theorem fast_newest {s : St W R K Sh} (hi : Inv s) {k : K} {c : Nat} {res : Option Nat}
+    (hc : c ≤ s.visible) (hl : s.FastLook k c res) :
+    s.Newest k s.visible res := by
+  rcases hl with ⟨g, h, hg1, hg2, hm, hng, hhc, hmax, hnone, rfl⟩ | ⟨hnone, hres⟩
+  · have hv : h ≤ s.visible := by omega
+    refine ⟨(hi.mem_hist g k h hm).1, hv, ?_⟩
+    intro h' hh hle'
+    obtain ⟨g', hm'⟩ := hist_applied_vis hi hh hle'
+    obtain ⟨h'', hge, hm'', hng''⟩ := kept_newer hi hm'
+    rcases Nat.lt_trichotomy g' g with hlt | heq | hgt
+    · exact Nat.le_of_lt (hi.gen_order g' k h' g k h hm' hm hlt)
+    · subst heq; have := hmax h'' hm'' hng''; omega
+    · exact absurd (hnone g' h'' hgt (hi.mem_hist g' k h'' hm'').2.2 hm'') hng''
+  · -- no memtable has `k`: what the watermark covers was installed
+    have below : ∀ h', s.hist k h' → h' ≤ s.visible → s.Inst k h' := by
+      intro h' hh hle'
+      obtain ⟨g', hm'⟩ := hist_applied_vis hi hh hle'
+      obtain ⟨h'', _, hm'', hng''⟩ := kept_newer hi hm'
+      by_cases hlo : s.lo ≤ g'
+      · exact absurd (hnone g' h'' hlo (hi.mem_hist g' k h'' hm'').2.2 hm'') hng''
+      · exact Or.inl ⟨g', by omega, hm'⟩
+    subst hres
+    cases hlow : s.lower k with
+    | none =>
+      intro h' hh hle'
+      exact hi.lower_none k hlow h' (below h' hh hle')
+    | some h0 =>
+      obtain ⟨hin, hmax⟩ := hi.lower_some k h0 hlow
+      obtain ⟨gi, hst, hmi⟩ := Inst_started hin
+      exact ⟨(hi.mem_hist gi k h0 hmi).1, hi.frozen_vis gi k h0 (hi.started_lt hst) hmi,
+        fun h' hh hle' => hmax h' (below h' hh hle')⟩
+
+/-- The watermark never goes down. So a watermark a reader read earlier is
+at or below the watermark now, and the fast path may compare with it. -/
+theorem visible_mono {s s' : St W R K Sh} (hs : Step s s') : s.visible ≤ s'.visible := by
+  cases hs <;> simp only [] <;> omega
+
 /-! ## Readers never wait -/
 
 theorem exists_max (P : Nat → Prop) (B : Nat) (h : ∃ x, x ≤ B ∧ P x) :
@@ -1633,5 +1713,7 @@ theorem readers_never_wait (s : St W R K Sh) (r : R) :
 #print axioms lookup_exists
 #print axioms vis_stable
 #print axioms newest_kept
+#print axioms fast_newest
+#print axioms visible_mono
 
 end NewLocking.MVCC

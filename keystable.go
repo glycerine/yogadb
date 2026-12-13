@@ -148,10 +148,13 @@ type keyStable struct {
 	// The versions a write replaced (MVCC.md, section 3.2). kvs[i] is
 	// slot i's newest version; prevOf[i]-1 indexes olds for the one before
 	// it (0: none), and each old version links to the one before it in
-	// turn. Versions are only appended, so a reader at snapshot S finds
-	// the newest version at or below S by walking back (getAt).
-	olds   []ksOld
-	prevOf []int32 // parallel to kvs
+	// turn, newest first, so a reader at snapshot S finds the newest
+	// version at or below S by walking back (getAt). The entries of
+	// dropped versions are on oldFree (index+1) for reuse: readers hold
+	// mu, so no reader is on one (MVCC.md, step 4 changes this).
+	olds    []ksOld
+	prevOf  []int32 // parallel to kvs
+	oldFree []int32
 
 	// does the sorted slice need sorting?
 	sortedDirty bool // at end to avoid messing with other member's alignment
@@ -161,6 +164,10 @@ type keyStable struct {
 type ksOld struct {
 	kv   KV
 	prev int32 // index+1 in olds of the version before this one; 0: none
+	// trimF, in a chain's newest old version: the chain was trimmed at
+	// this floor, so at most one version in it (the oldest) is at or
+	// below trimF.
+	trimF HLC
 }
 
 // A sync.Mutex must not be copied after first use, but we
@@ -208,6 +215,7 @@ func (s *keyStable) clear(x bool) {
 	clear(s.olds)
 	s.olds = s.olds[:0]
 	s.prevOf = s.prevOf[:0]
+	s.oldFree = s.oldFree[:0]
 	s.sorted = s.sorted[:0]
 	s.sortedLen = 0
 	s.kvs = s.kvs[:0]
@@ -573,11 +581,11 @@ func (s *keyStable) setH(kv KV, h uint64, x bool) (old KV, replaced bool) {
 }
 
 // setHV is setH for a memtable whose readers' snapshots are all at or
-// above floor. When the version it replaces is at or below floor, no
-// reader can want any version older than that one: the slot's old version,
-// if it has one, is reused for it, and freed is the size of the version
-// dropped. So a key overwritten again and again keeps one old version, not
-// all of them, unless some reader's snapshot is older.
+// above floor (0: keep every version). No reader can want a version older
+// than a kept version at or below floor, so those are dropped (vDrop in
+// formal/lean/NewLocking/MVCC.lean), and freed is their size. So a key
+// overwritten again and again keeps a version or two, not all of them,
+// unless some reader's snapshot is older.
 func (s *keyStable) setHV(kv KV, h uint64, x bool, floor HLC) (old KV, replaced bool, freed int) {
 	if !x {
 		spinLock(&s.mu)
@@ -588,21 +596,70 @@ func (s *keyStable) setHV(kv KV, h uint64, x bool, floor HLC) (old KV, replaced 
 	//vv("set(): kv.Key='%v' was found='%v'; slotIdx=%v", kv.Key, found, slotIdx)
 	if found {
 		old = s.kvAt(slotIdx)
-		if p := s.prevOf[slotIdx]; p > 0 && floor > 0 && old.Hlc <= floor {
-			// Versions before old are dead; any further back than
-			// olds[p-1] were already unreachable but for it.
-			freed = kvSizeApprox(&s.olds[p-1].kv)
-			s.olds[p-1] = ksOld{kv: old}
-		} else {
-			s.olds = append(s.olds, ksOld{kv: old, prev: p})
-			s.prevOf[slotIdx] = int32(len(s.olds))
+		p := s.prevOf[slotIdx]
+		var trimF HLC
+		if p > 0 {
+			trimF = s.olds[p-1].trimF
 		}
+		// Unless the floor has moved since the chain was trimmed, only
+		// old itself can make a version droppable. So a reader that holds
+		// the floor back costs a writer nothing here, and once the floor
+		// moves the walk passes only the versions written since.
+		if floor > 0 {
+			if p > 0 && (old.Hlc <= floor || floor > trimF) {
+				freed = s.dropBelowFloor(old, p, floor)
+				if old.Hlc <= floor {
+					p = 0
+				}
+			}
+			trimF = floor
+		}
+		e := s.newOld()
+		s.olds[e-1] = ksOld{kv: old, prev: p, trimF: trimF}
+		s.prevOf[slotIdx] = e
 		s.kvs[slotIdx] = kv
 		return old, true, freed
 	}
 	slotIdx = s.appendKeyString(kv.Key, h)
 	s.kvs[slotIdx] = kv
 	return KV{}, false, 0
+}
+
+// dropBelowFloor drops the versions that come after the first one at or
+// below floor in the chain old, olds[p-1], ..., and returns their size.
+func (s *keyStable) dropBelowFloor(old KV, p int32, floor HLC) (freed int) {
+	cut := p // the first version to drop
+	if old.Hlc > floor {
+		cut = 0
+		for q := p; q > 0; {
+			o := &s.olds[q-1]
+			if o.kv.Hlc <= floor {
+				cut, o.prev = o.prev, 0
+				break
+			}
+			q = o.prev
+		}
+	}
+	for cut > 0 {
+		o := &s.olds[cut-1]
+		freed += kvSizeApprox(&o.kv)
+		next := o.prev
+		*o = ksOld{}
+		s.oldFree = append(s.oldFree, cut)
+		cut = next
+	}
+	return freed
+}
+
+// newOld returns a free entry of olds, as index+1.
+func (s *keyStable) newOld() int32 {
+	if n := len(s.oldFree); n > 0 {
+		e := s.oldFree[n-1]
+		s.oldFree = s.oldFree[:n-1]
+		return e
+	}
+	s.olds = append(s.olds, ksOld{})
+	return int32(len(s.olds))
 }
 
 // external
