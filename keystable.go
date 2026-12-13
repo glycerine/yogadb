@@ -576,7 +576,7 @@ func (s *keyStable) set(kv KV, x bool) (old KV, replaced bool) {
 // setH is set with the key's hash already computed. It keeps every
 // version it replaces.
 func (s *keyStable) setH(kv KV, h uint64, x bool) (old KV, replaced bool) {
-	old, replaced, _ = s.setHV(kv, h, x, 0)
+	old, replaced, _ = s.setHV(&kv, h, x, 0)
 	return old, replaced
 }
 
@@ -586,7 +586,7 @@ func (s *keyStable) setH(kv KV, h uint64, x bool) (old KV, replaced bool) {
 // formal/lean/NewLocking/MVCC.lean), and freed is their size. So a key
 // overwritten again and again keeps a version or two, not all of them,
 // unless some reader's snapshot is older.
-func (s *keyStable) setHV(kv KV, h uint64, x bool, floor HLC) (old KV, replaced bool, freed int) {
+func (s *keyStable) setHV(kv *KV, h uint64, x bool, floor HLC) (old KV, replaced bool, freed int) {
 	if !x {
 		spinLock(&s.mu)
 		defer s.mu.Unlock()
@@ -606,22 +606,31 @@ func (s *keyStable) setHV(kv KV, h uint64, x bool, floor HLC) (old KV, replaced 
 		// the floor back costs a writer nothing here, and once the floor
 		// moves the walk passes only the versions written since.
 		if floor > 0 {
-			if p > 0 && (old.Hlc <= floor || floor > trimF) {
-				freed = s.dropBelowFloor(old, p, floor)
-				if old.Hlc <= floor {
-					p = 0
+			if p > 0 && old.Hlc <= floor {
+				// Every kept version goes: old's entry is the newest
+				// of them, reused in place for old.
+				o := &s.olds[p-1]
+				if o.prev > 0 {
+					freed = s.dropBelowFloor(old, o.prev, floor)
 				}
+				freed += kvSizeApprox(&o.kv)
+				*o = ksOld{kv: old, trimF: floor}
+				s.kvs[slotIdx] = *kv
+				return old, true, freed
+			}
+			if p > 0 && floor > trimF {
+				freed = s.dropBelowFloor(old, p, floor)
 			}
 			trimF = floor
 		}
 		e := s.newOld()
 		s.olds[e-1] = ksOld{kv: old, prev: p, trimF: trimF}
 		s.prevOf[slotIdx] = e
-		s.kvs[slotIdx] = kv
+		s.kvs[slotIdx] = *kv
 		return old, true, freed
 	}
 	slotIdx = s.appendKeyString(kv.Key, h)
-	s.kvs[slotIdx] = kv
+	s.kvs[slotIdx] = *kv
 	return KV{}, false, 0
 }
 

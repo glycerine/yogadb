@@ -62,10 +62,10 @@ type intervalCacheEntry struct {
 	count     int                     // same as len(kvs)
 	frag      bool                    // needs defrag
 	dirty     bool                    // modified in cache, not yet written to FlexSpace
+	dirtyNode *memSparseIndexTreeNode // leaf node containing anchor (set when dirty=true)
 	// pageWritten: writeDirtyPagesInPlace wrote the page, which still
 	// fits; flushDirtyPages finishes it. The flusher's alone.
 	pageWritten bool
-	dirtyNode *memSparseIndexTreeNode // leaf node containing anchor (set when dirty=true)
 	access    int32                   // clock chance counter (atomic)
 	refcnt    int32                   // active users (atomic)
 	loading   atomic.Bool             // being loaded; set before the entry is published

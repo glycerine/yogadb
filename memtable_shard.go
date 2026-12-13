@@ -100,7 +100,7 @@ func (m *memtable) shardsPut(kv KV, x bool) (old KV, replaced bool, freed int) {
 	i := memShardOf(h)
 	sh := m.shards[i]
 	floor := m.floorHLC()
-	old, replaced, freed = sh.ks.setHV(kv, h, x, floor)
+	old, replaced, freed = sh.ks.setHV(&kv, h, x, floor)
 	m.keptAbove(replaced, old, floor)
 	if replaced || m.ordDirty.Load() {
 		return old, replaced, freed
@@ -184,7 +184,7 @@ func (m *memtable) putBatchX(puts []KV, x bool) []memPutResult {
 					continue
 				}
 				ks := &m.shards[shi].ks
-				old, replaced, freed := ks.setHV(puts[i], hs[i], x, floor)
+				old, replaced, freed := ks.setHV(&puts[i], hs[i], x, floor)
 				res[i] = memPutResult{old: old, replaced: replaced}
 				m.keptAbove(replaced, old, floor)
 				slots[i] = uint32(len(ks.kvs) - 1) // only this worker writes ks

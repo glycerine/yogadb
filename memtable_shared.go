@@ -58,7 +58,7 @@ func (m *memtable) getKeyLocked(key string, h uint64) (KV, bool) {
 }
 
 // putKeyLocked is put for a caller that holds the key lock.
-func (m *memtable) putKeyLocked(kv KV, h uint64) (old KV, replaced bool) {
+func (m *memtable) putKeyLocked(kv *KV, h uint64) (old KV, replaced bool) {
 	i := memShardOf(h)
 	var d int64
 	if m.kind == MemtableKeyStable {
@@ -73,9 +73,9 @@ func (m *memtable) putKeyLocked(kv KV, h uint64) (old KV, replaced bool) {
 			m.ordDirty.Store(true)
 		}
 	} else {
-		old, replaced = m.wh.Put(kv, false)
+		old, replaced = m.wh.Put(*kv, false)
 	}
-	d += int64(kvSizeApprox(&kv))
+	d += int64(kvSizeApprox(kv))
 	if replaced && m.kind != MemtableKeyStable { // keyStable keeps it
 		d -= int64(kvSizeApprox(&old))
 	}
@@ -537,7 +537,7 @@ func (db *FlexDB) sharedCommitKeyLocked(w uint32, m *memtable, kv *KV, h uint64)
 	if err != nil {
 		return false, fmt.Errorf("flexdb: append memwal key=%q: %w", kv.Key, err)
 	}
-	old, replaced := m.putKeyLocked(*kv, h)
+	old, replaced := m.putKeyLocked(kv, h)
 	if !replaced && db.belowMaybe.Load() && db.keyBloomMayExistLocked(kv.Key, false) {
 		// The old version, if any, is below the active memtable: count
 		// optimistically and correct at flush (pending_keystate.go).

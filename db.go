@@ -1696,8 +1696,8 @@ type FlexDB struct {
 	// autoVacuumNextDeferred of them the writers check the trigger.
 	autoVacuumDeferred     atomic.Int64
 	autoVacuumNextDeferred atomic.Int64
-	autoVacuumLastDurMs        int64
-	autoVacuumLastErr          string
+	autoVacuumLastDurMs    int64
+	autoVacuumLastErr      string
 
 	// (iterator support - pfSpans are embedded in Iter, no free list needed)
 

@@ -91,7 +91,7 @@ func TestGetNotBlockedByKeyLock(t *testing.T) {
 func TestKeyStableVersionsFloor(t *testing.T) {
 	s := newKeyStable(4)
 	put := func(val string, h, floor HLC) int {
-		_, _, freed := s.setHV(KV{Key: "a", Value: []byte(val), Hlc: h}, memHash("a"), true, floor)
+		_, _, freed := s.setHV(&KV{Key: "a", Value: []byte(val), Hlc: h}, memHash("a"), true, floor)
 		return freed
 	}
 	put("a10", 10, 0)
