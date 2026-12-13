@@ -442,21 +442,78 @@ type valueAhead struct {
 
 // putValueAhead appends a Put's large value to the VLOG, and waits for its
 // fsync, before the Put takes its write stripe. A write stripe held through
-// an fsync would keep every View waiting for it; the read stripe held here
-// keeps out only the flush's installs and maintenance. Maintenance may
-// rewrite the VLOG between this and the Put's write stripe: exclEpoch
-// tells, and sharedBuildKV then appends the value again.
+// an fsync would keep every View waiting for it. The append holds a read
+// stripe, which keeps maintenance out: it may rewrite the VLOG. The fsync
+// holds nothing, as a read stripe held through it would keep the flush's
+// sweep, and the Gets queued behind the sweep, waiting for it. Maintenance
+// may run from then until the Put takes its write stripe: exclEpoch,
+// read with the append, tells, and sharedBuildKV then appends the value
+// again.
 func (db *FlexDB) putValueAhead(key string, value []byte) (valueAhead, error) {
 	r := db.topMutRW.lockRead()
-	defer db.topMutRW.unlockRead(r)
 	if db.vlog == nil || db.sharedWritesOff.Load() {
+		db.topMutRW.unlockRead(r)
 		return valueAhead{}, nil
 	}
-	vp, err := db.sharedAppendVLOG(db.mt, key, memHash(key), value, false)
+	epoch := db.exclEpoch.Load()
+	vp, end, err := db.vlog.appendGroup(value, db.hlc.CreateSendOrLocalEvent())
+	db.topMutRW.unlockRead(r)
 	if err != nil {
-		return valueAhead{}, err
+		return valueAhead{}, fmt.Errorf("flexdb: vlog append: %w", err)
 	}
-	return valueAhead{vp: vp, epoch: db.exclEpoch.Load(), done: true}, nil
+	if !db.cfg.OmitMemWalFsync {
+		if err := db.vlog.syncThrough(end); err != nil {
+			if db.exclEpoch.Load() != epoch {
+				// Maintenance ran: the Put appends the value again.
+				return valueAhead{}, nil
+			}
+			return valueAhead{}, fmt.Errorf("flexdb: vlog append: vlog: sync: %w", err)
+		}
+	}
+	if testHookValueAhead != nil {
+		testHookValueAhead()
+	}
+	return valueAhead{vp: vp, epoch: epoch, done: true}, nil
+}
+
+// testHookValueAhead, if set, runs after putValueAhead's fsync, holding
+// no lock.
+var testHookValueAhead func()
+
+// sharedMergeOld reads key's value for sharedMerge, which holds the key
+// lock. The read stripe it holds keeps the frozen memtable and the lower
+// layer in place while it reads them, and no longer: the value it returns
+// is the caller's to keep, and sharedMerge's VLOG fsync of the new value
+// then holds no read stripe, which would hold up the flush's sweep and
+// the Gets queued behind it.
+func (db *FlexDB) sharedMergeOld(m *memtable, key string, h uint64) (oldVal []byte, exists bool, oldVtyp uint64, err error) {
+	const x = false
+	r := db.topMutRW.lockRead()
+	defer db.topMutRW.unlockRead(r)
+	kv, inMem := KV{}, false
+	if !m.empty.Load() {
+		kv, inMem = m.getKeyLocked(key, h)
+	}
+	if !inMem {
+		if fz := db.frozen; fz != nil {
+			kv, inMem = fz.get(key, x)
+		}
+	}
+	if inMem {
+		if kv.isTombstone() {
+			return nil, false, 0, nil
+		}
+		val, vtyp, _, err := db.resolveVPtr(kv, x)
+		if err != nil {
+			return nil, false, 0, err
+		}
+		return val, true, vtyp, nil
+	}
+	val, found, vtyp, _, err := db.getPassthrough(key, x)
+	if err != nil {
+		return nil, false, 0, fmt.Errorf("flexdb: merge getPassthrough: %w", err)
+	}
+	return val, found, vtyp, nil
 }
 
 // sharedCommitKeyLocked assigns kv its HLC, appends it to the MEMWAL,
@@ -504,48 +561,20 @@ func (db *FlexDB) sharedCommitKeyLocked(w uint32, m *memtable, kv *KV, h uint64)
 // insert of the new one, so no other write to the key and no flush install
 // comes between them.
 func (db *FlexDB) sharedMerge(w uint32, key string, fn func(oldVal []byte, exists bool, oldVtyp uint64) (newVal []byte, write bool, doDelete bool, newVtyp uint64)) (hlc HLC, spilled bool, err error) {
-	const x = false
 	if err := validateUserKey(key); err != nil {
 		return 0, false, err
 	}
-	r := db.topMutRW.lockRead()
-	defer db.topMutRW.unlockRead(r)
-
 	m := db.mt
 	h := memHash(key)
 	mu := m.keyLock(h)
 	mu.Lock()
 	defer mu.Unlock()
 
-	var oldVal []byte
-	var exists bool
-	var oldVtyp uint64
-
-	kv, inMem := KV{}, false
-	if !m.empty.Load() {
-		kv, inMem = m.getKeyLocked(key, h)
-	}
-	if !inMem {
-		if fz := db.frozen; fz != nil {
-			kv, inMem = fz.get(key, x)
-		}
-	}
-	if inMem {
-		if !kv.isTombstone() {
-			val, vtyp, _, err := db.resolveVPtr(kv, x)
-			if err != nil {
-				return 0, false, err
-			}
-			oldVal, exists, oldVtyp = val, true, vtyp
-		}
-	} else {
-		val, found, vtyp, _, err := db.getPassthrough(key, x)
-		if err != nil {
-			return 0, false, fmt.Errorf("flexdb: merge getPassthrough: %w", err)
-		}
-		if found {
-			oldVal, exists, oldVtyp = val, true, vtyp
-		}
+	// The key lock keeps the old value: no other writer of the key runs
+	// until the new one is in.
+	oldVal, exists, oldVtyp, err := db.sharedMergeOld(m, key, h)
+	if err != nil {
+		return 0, false, err
 	}
 
 	newVal, write, doDelete, newVtyp := fn(oldVal, exists, oldVtyp)

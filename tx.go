@@ -246,13 +246,13 @@ type WriteTx struct {
 	managedByUpdate  bool
 	// x: the transaction has the database to itself. shared: it runs
 	// with readers going on (writetx_shared.go), and x is false.
-	x                bool
-	shared           bool
-	beginLiveKeys    int64
-	beginBigKeys     int64
-	beginSmallKeys   int64
-	beginAutoDel     int64
-	beginAutoVLOG    int64
+	x              bool
+	shared         bool
+	beginLiveKeys  int64
+	beginBigKeys   int64
+	beginSmallKeys int64
+	beginAutoDel   int64
+	beginAutoVLOG  int64
 }
 
 var _ WritableDB = (*WriteTx)(nil)

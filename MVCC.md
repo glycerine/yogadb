@@ -610,10 +610,23 @@ installed and dropped, and maintenance finishes (section 12).
   Gets, 8 readers: 30.2M/s against master's 21.1M/s; with 8 writers too,
   25.0M/s against 15.0M/s.
 
-  End to end the gap is small. `yogabench ycsb`, 16 threads, 1M keys,
-  zipf, single runs (Mops, mvcc against master): fill 1.38 / 1.62,
-  A 0.86 / 0.92, B 1.30 / 1.34, C 1.60 / 1.61, D 2.00 / 2.10,
-  E 0.114 / 0.103, F 0.61 / 0.66.
+  End to end, `yogabench ycsb`, 16 threads, 1M keys, zipf, udb values
+  (127 bytes, so in the VLOG), single runs, Mops, mvcc against master:
+
+  | | fill | A | B | C | D | E | F |
+  |---|---|---|---|---|---|---|---|
+  | `-omit-wal-sync` | 1.74 / 1.45 | 0.91 / 0.99 | 1.30 / 1.27 | 1.60 / 1.54 | 2.04 / 2.05 | 0.114 / 0.099 | 0.65 / 0.64 |
+  | VLOG fsync per write | 0.89 / 0.85 | 0.0203 / 0.0191 | 0.178 / 0.171 | 1.61 / 1.54 | 0.210 / 0.194 | 0.117 / 0.102 | 0.0158 / 0.0142 |
+
+  With the fsync, three things had made mvcc slower than master (A
+  0.0118, F 0.0106). `putValueAhead` held a read stripe through its VLOG
+  fsync, and so did a Merge, which reads the old value under a read
+  stripe. The flush's sweep waited for those stripes, and every Get
+  queued behind the announced sweep waited with it. Now the fsync holds
+  no read stripe. Finally, with stripes picked by P, the goroutines that
+  took over the Ps of writers blocked in an fsync got those writers'
+  held stripes as hints, missed all their probes, and queued on the
+  turnstile; a second round of probes at random stripes comes first.
 - **Memory:** versions until the memtable is flushed; old intervals until
   readers let go of them.
 - **Long readers:** memory, as above. Nothing else.

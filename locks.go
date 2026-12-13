@@ -1,6 +1,7 @@
 package yogadb
 
 import (
+	"math/rand/v2"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -270,8 +271,12 @@ func (l *dbLocks) lockRead() uint32 {
 	// as Ps, so its line stays in this core's cache from one read to
 	// the next. A random one would be in another core's.
 	i := procHint() & l.stripeMask
-	for p := uint32(0); p < stripeProbes; p++ {
+	for p := uint32(0); p < 2*stripeProbes; p++ {
 		j := (i + p) & l.stripeMask
+		if p >= stripeProbes {
+			// As in lockWrite: held stripes gather around Ps.
+			j = rand.Uint32() & l.stripeMask
+		}
 		if l.stripes[j].mu.TryLock() {
 			if heldUp {
 				l.gateWaiters.Add(-1)
@@ -312,6 +317,16 @@ func (l *dbLocks) lockWrite() uint32 {
 	if !l.wsweepPending.Load() {
 		for p := uint32(0); p < stripeProbes; p++ {
 			j := (i + p) & l.wstripeMask
+			if l.wstripes[j].mu.TryLock() {
+				return j
+			}
+		}
+		// Stripes held through a wait (a Merge's VLOG fsync) gather
+		// around the Ps their holders ran on, as the goroutines that
+		// take over those Ps get the same hint: look elsewhere before
+		// waiting.
+		for p := uint32(0); p < stripeProbes; p++ {
+			j := rand.Uint32() & l.wstripeMask
 			if l.wstripes[j].mu.TryLock() {
 				return j
 			}

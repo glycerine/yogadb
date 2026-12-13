@@ -364,10 +364,7 @@ func (vl *valueLog) appendAndSyncLocked(value []byte, hlc HLC, skipSync bool) (V
 // writer whose entry it covers, so N writers cost about one fsync instead
 // of N in turn.
 func (vl *valueLog) appendGroupSync(value []byte, hlc HLC, skipSync bool) (VPtr, error) {
-	vl.mu.Lock()
-	vp, err := vl.appendLocked(value, hlc)
-	end := vl.tail
-	vl.mu.Unlock()
+	vp, end, err := vl.appendGroup(value, hlc)
 	if err != nil || skipSync {
 		return vp, err
 	}
@@ -375,6 +372,16 @@ func (vl *valueLog) appendGroupSync(value []byte, hlc HLC, skipSync bool) (VPtr,
 		return vp, fmt.Errorf("vlog: sync: %w", err)
 	}
 	return vp, nil
+}
+
+// appendGroup is appendGroupSync's append: syncThrough(end) makes it
+// durable.
+func (vl *valueLog) appendGroup(value []byte, hlc HLC) (vp VPtr, end int64, err error) {
+	vl.mu.Lock()
+	vp, err = vl.appendLocked(value, hlc)
+	end = vl.tail
+	vl.mu.Unlock()
+	return vp, end, err
 }
 
 // syncThrough returns once every byte below end has been fsynced.
