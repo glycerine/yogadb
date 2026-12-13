@@ -6660,9 +6660,10 @@ flush:
 	for {
 		t0 := time.Now()
 		sawReaders := L.sweepRSawReaders()
-		done, err := db.flushMemtableChunk(fz, false, flushChunkBudget)
+		done, err := db.installChunkDeferred(fz)
 		pause := L.flusherMayPause(sawReaders)
 		L.unsweepR()
+		db.ff.bm.writePending() // with the readers going
 		if err != nil {
 			L.unlockFlush()
 			return fmt.Errorf("doFlush flush memtable: %w", err)
@@ -6708,6 +6709,17 @@ flush:
 	L.unlockFlush()
 	db.maybeKickAutoVacuum()
 	return nil
+}
+
+// installChunkDeferred is flushMemtableChunk for the flusher, which holds
+// the read sweep: a FlexSpace block that fills up is not written to disk
+// in it but left pending (blockManager.pend), for the flusher to write
+// once it lets the readers go.
+func (db *FlexDB) installChunkDeferred(fz *memtable) (done bool, err error) {
+	bm := db.ff.bm
+	bm.deferWrite = true
+	defer func() { bm.deferWrite = false }()
+	return db.flushMemtableChunk(fz, false, flushChunkBudget)
 }
 
 // doFlushExclusive is doFlush for the states that cannot rotate. The caller

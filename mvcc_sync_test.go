@@ -1,6 +1,7 @@
 package yogadb
 
 import (
+	"bytes"
 	"fmt"
 	"sync"
 	"testing"
@@ -145,4 +146,110 @@ func TestFlushPageWritesDoNotStopReaders(t *testing.T) {
 	close(release)
 	panicOn(<-synced)
 	mustGet(t, db, "k004999", "v2")
+}
+
+// TestFlushBlockWriteDoesNotStopReaders: a FlexSpace block that fills up
+// during an install is written after the flusher lets the readers go
+// (blockManager.pend). Held in that write by a test hook, Gets and a View
+// run, and read intervals the flush has moved into the block being
+// written: keys flushed before, whose intervals the new keys grow.
+func TestFlushBlockWriteDoesNotStopReaders(t *testing.T) {
+	db, _ := openTestDB(t, &Config{DisableBackgroundFlush: true})
+	const n = 40_000 // twice over 4 MB of pages
+	val := bytes.Repeat([]byte("v"), 60)
+	key := func(i int) string { return fmt.Sprintf("k%06d", i) }
+	put := func(odd int) {
+		b := db.NewBatch()
+		for i := odd; i < 2*n; i += 2 {
+			panicOn(b.Set(key(i), val, 0))
+		}
+		_, err := b.Commit(false)
+		panicOn(err)
+	}
+	put(0)
+	panicOn(db.Sync())
+	put(1)
+	held, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	testHookPendingWrite = func() {
+		once.Do(func() {
+			close(held)
+			<-release
+		})
+	}
+	defer func() { testHookPendingWrite = nil }()
+	synced := make(chan error, 1)
+	go func() { synced <- db.Sync() }()
+	select {
+	case <-held:
+	case err := <-synced:
+		t.Fatalf("Sync (err %v) left no block for the flusher to write", err)
+	}
+	// Drop the clean intervals from the cache, so the readers read them
+	// from FlexSpace, some from the block still to be written.
+	evictCleanIntervals(db)
+	read := make(chan error, 1)
+	go func() {
+		var err error
+		for i := 0; i < 2*n && err == nil; i += 2 {
+			v, ok, _, _, gerr := db.Get(key(i))
+			if gerr == nil && (!ok || !bytes.Equal(v, val)) {
+				gerr = fmt.Errorf("a Get of %q during the block write read %q %v", key(i), v, ok)
+			}
+			err = gerr
+		}
+		if err == nil {
+			evictCleanIntervals(db)
+			err = db.View(func(ro *ReadOnlyTx) error {
+				cnt := 0
+				ro.Ascend("", func(_ string, v []byte, _ uint64, _ HLC) bool {
+					if bytes.Equal(v, val) {
+						cnt++
+					}
+					return true
+				})
+				if cnt != 2*n {
+					return fmt.Errorf("a View during the block write saw %d keys, want %d", cnt, 2*n)
+				}
+				return nil
+			})
+		}
+		read <- err
+	}()
+	select {
+	case err := <-read:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Error("a reader waited for the flusher's block write")
+	}
+	close(release)
+	panicOn(<-synced)
+	// The block is on disk: read it back from there.
+	path, cfgFS := db.Path, db.cfg.FS
+	db.Close()
+	db2, err := OpenFlexDB(path, &Config{FS: cfgFS})
+	panicOn(err)
+	defer db2.Close()
+	db2.AllowReads()
+	for _, i := range []int{0, 1, n, n + 1, 2*n - 1} {
+		mustGet(t, db2, key(i), string(val))
+	}
+}
+
+// evictCleanIntervals drops every clean interval no one holds from the
+// interval cache, as a reader that needs the room would.
+func evictCleanIntervals(db *FlexDB) {
+	for i := range db.cache.partitions {
+		p := &db.cache.partitions[i]
+		p.mu.Lock()
+		keep := p.cap
+		p.cap = 0
+		for range intervalCacheEntryChance + 2 {
+			p.calibrate()
+		}
+		p.cap = keep
+		p.mu.Unlock()
+	}
 }

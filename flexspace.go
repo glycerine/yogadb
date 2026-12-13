@@ -131,6 +131,50 @@ type blockManager struct {
 	blkusage   []uint32 // [FLEXSPACE_BLOCK_COUNT] bytes used per block
 	blkdist    []uint64 // [FLEXSPACE_BM_BLKDIST_SIZE] usage histogram buckets
 	freeBlocks uint64   // count of completely empty blocks
+
+	// deferWrite: the flusher is installing with the readers stopped, so
+	// nextBlock leaves the full block's write to it (writePending, after
+	// it lets the readers go) instead of writing 4 MB with them waiting.
+	deferWrite bool
+	// pend is a full block whose bytes are still to be written to disk,
+	// if !pend.written; read() serves it from memory either way. Only
+	// nextBlock, with the readers stopped, changes which block pend is.
+	pend pendingBlock
+}
+
+// pendingBlock is a full block left by nextBlock for writePending.
+type pendingBlock struct {
+	buf      []byte // nil: none
+	blkid    uint64
+	from, to uint64 // buf[from:to] is to be written
+	written  bool
+}
+
+// writePending writes the pending block, if any is unwritten. Only the
+// flusher, or a caller with the database to itself, calls it.
+func (bm *blockManager) writePending() {
+	p := &bm.pend
+	if p.buf == nil || p.written {
+		return
+	}
+	if testHookPendingWrite != nil {
+		testHookPendingWrite()
+	}
+	if p.to > p.from {
+		off := int64(p.blkid*FLEXSPACE_BLOCK_SIZE) + int64(p.from)
+		panicOn(writeAtFull(bm.file.fdKV128blocks, p.buf[p.from:p.to], off, "flexspace block manager pending block"))
+		atomic.AddInt64(&bm.file.KV128BytesWritten, int64(p.to-p.from))
+	}
+	p.written = true
+}
+
+// testHookPendingWrite, if set, runs as writePending starts a write.
+var testHookPendingWrite func()
+
+// dropPending forgets the pending block, written or not, for a caller
+// that replaces the file's contents and has the database to itself.
+func (bm *blockManager) dropPending() {
+	bm.pend = pendingBlock{}
 }
 
 func (bm *blockManager) offset() uint64 {
@@ -159,15 +203,20 @@ func (bm *blockManager) findEmptyBlock(fromBlkid uint64, isGC bool) uint64 {
 	if !isGC {
 		bm.file.GC()
 	}
+	// An unwritten pending block's place on disk is not free yet.
+	busy := ^uint64(0)
+	if bm.pend.buf != nil && !bm.pend.written {
+		busy = bm.pend.blkid
+	}
 	// Phase 1: prefer recycled blocks - search from block 0 up to fromBlkid
 	for i := uint64(0); i < fromBlkid; i++ {
-		if bm.blkusage[i] == 0 {
+		if bm.blkusage[i] == 0 && i != busy {
 			return i
 		}
 	}
 	// Phase 2: search forward from fromBlkid (extends file if needed)
 	for i := fromBlkid; i < FLEXSPACE_BLOCK_COUNT; i++ {
-		if bm.blkusage[i] == 0 {
+		if bm.blkusage[i] == 0 && i != busy {
 			return i
 		}
 	}
@@ -205,14 +254,32 @@ func (bm *blockManager) write(buf []byte, size uint64, isGC bool) uint64 {
 // nextBlock flushes the current block to disk and switches to a new empty block.
 // Called only when the current block is full (from write()).
 func (bm *blockManager) nextBlock(isGC bool) {
+	if !isGC {
+		// GC first: it appends what it moves, and may move to a new
+		// block itself, so the block to leave is the one after it.
+		bm.file.GC()
+	}
 	oldBlkid := bm.blkid
 	newBlkid := uint64(0)
-	newBlkid = bm.findEmptyBlock(oldBlkid, isGC)
+	newBlkid = bm.findEmptyBlock(oldBlkid, true)
 	if oldBlkid == newBlkid {
 		return // current block is already empty (blkoff==0), nothing to do
 	}
-	// Write only the unflushed portion of the current block to disk
-	if bm.blkoff > bm.flushedOff {
+	// At most one block waits for its write: an earlier one is written
+	// now.
+	bm.writePending()
+	if bm.deferWrite {
+		// The old block becomes the pending one, still read from
+		// memory; the buffer of the last pending block, written, is
+		// the new block's.
+		spare := bm.pend.buf
+		if spare == nil {
+			spare = make([]byte, FLEXSPACE_BLOCK_SIZE)
+		}
+		bm.pend = pendingBlock{buf: bm.buf, blkid: oldBlkid, from: bm.flushedOff, to: bm.blkoff}
+		bm.buf = spare
+	} else if bm.blkoff > bm.flushedOff {
+		// Write only the unflushed portion of the current block to disk
 		off := int64(oldBlkid*FLEXSPACE_BLOCK_SIZE) + int64(bm.flushedOff)
 		panicOn(writeAtFull(bm.file.fdKV128blocks, bm.buf[bm.flushedOff:bm.blkoff], off, "flexspace block manager nextBlock"))
 		atomic.AddInt64(&bm.file.KV128BytesWritten, int64(bm.blkoff-bm.flushedOff))
@@ -226,6 +293,7 @@ func (bm *blockManager) nextBlock(isGC bool) {
 // Unlike nextBlock, flush does NOT move to a new block - it continues
 // filling the current block across sync boundaries.
 func (bm *blockManager) flush(isGC bool) {
+	bm.writePending()
 	if bm.blkoff > bm.flushedOff {
 		off := int64(bm.blkid*FLEXSPACE_BLOCK_SIZE) + int64(bm.flushedOff)
 		panicOn(writeAtFull(bm.file.fdKV128blocks, bm.buf[bm.flushedOff:bm.blkoff], off, "flexspace block manager flush"))
@@ -240,8 +308,14 @@ func (bm *blockManager) flush(isGC bool) {
 // Returns number of bytes served (0 if the block is not the current in-memory block).
 func (bm *blockManager) read(dst []byte, poff, size uint64) uint64 {
 	blkid := poff >> FLEXSPACE_BLOCK_BITS
+	buf := bm.buf
 	if blkid != bm.blkid {
-		return 0
+		// The pending block, written or not, is the same bytes in
+		// memory as on disk once written.
+		if bm.pend.buf == nil || blkid != bm.pend.blkid {
+			return 0
+		}
+		buf = bm.pend.buf
 	}
 	blkoff := poff & (FLEXSPACE_BLOCK_SIZE - 1)
 	remain := uint64(FLEXSPACE_BLOCK_SIZE) - blkoff
@@ -249,7 +323,7 @@ func (bm *blockManager) read(dst []byte, poff, size uint64) uint64 {
 	if osize > remain {
 		osize = remain
 	}
-	copy(dst[:osize], bm.buf[blkoff:])
+	copy(dst[:osize], buf[blkoff:])
 	return osize
 }
 
@@ -268,6 +342,7 @@ func bmCreate(ff *FlexSpace) *blockManager {
 
 // bmInit reconstructs the block manager state by scanning the FlexTree extents.
 func bmInit(bm *blockManager, tree *FlexTree, fd ...vfs.File) {
+	bm.dropPending() // the file's contents are being replaced
 	bm.blkdist[0] = FLEXSPACE_BLOCK_COUNT
 	bm.freeBlocks = FLEXSPACE_BLOCK_COUNT
 	maxBlkid := uint64(0)
@@ -1136,6 +1211,12 @@ func (ff *FlexSpace) Overwrite(buf []byte, loff uint64, length uint64) error {
 				}
 			}
 		} else {
+			if p := &ff.bm.pend; p.buf != nil && blkid == p.blkid {
+				// read() serves it from memory: keep that copy right.
+				// The disk is written too, whether or not the pending
+				// write has been.
+				copy(p.buf[poff&(FLEXSPACE_BLOCK_SIZE-1):], b[:slen])
+			}
 			if err := writeAtFull(ff.fdKV128blocks, b[:slen], int64(poff), "flexspace overwrite"); err != nil {
 				return err
 			}

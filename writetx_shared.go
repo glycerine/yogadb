@@ -112,9 +112,10 @@ func (db *FlexDB) installFrozenHeld() error {
 	for {
 		t0 := time.Now()
 		sawReaders := L.sweepRSawReaders()
-		done, err := db.flushMemtableChunk(fz, false, flushChunkBudget)
+		done, err := db.installChunkDeferred(fz)
 		pause := L.flusherMayPause(sawReaders)
 		L.unsweepR()
+		db.ff.bm.writePending() // with the readers going
 		if err != nil {
 			return fmt.Errorf("flexdb: write transaction flush: %w", err)
 		}

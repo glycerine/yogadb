@@ -666,6 +666,16 @@ installed and dropped, and maintenance finishes (section 12).
   The rest of `flushDirtyPages` (tag clears, moving the pages that grew)
   runs in 500us chunks (`flushDirtyPagesFrom`). The worst Get is now
   2.4ms (zz_bigflush_test.go).
+- A FlexSpace block (4 MB) that fills up during an install chunk is no
+  longer written to disk with the readers stopped (about 1.1ms). It
+  becomes the pending block (`blockManager.pend`), and readers still
+  read it from memory. The flusher writes it once it lets the readers
+  go, before it can give up `flushMu`. A second full block, GC, a sync
+  and every other caller of `nextBlock` write it first, and its place on
+  disk is not handed out again until it is written. The worst Get during
+  the 500,000-key flush is now 0.75 to 1.1ms; p999 is one chunk, 520us.
+  This is the first part of Tier 1 (section 8): the flusher does no I/O
+  with the readers stopped, apart from GC.
 - With auto-vacuum on (`AutoVacuumPct > 0`), Puts, Deletes, Merges, Batch
   commits and Sync take the shared paths too; they used to take the
   database to themselves, so every write stopped every reader (Get p99

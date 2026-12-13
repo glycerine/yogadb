@@ -333,15 +333,19 @@ func (db *FlexDB) finishFrozenFlush() error {
 	for {
 		L.sweepR()
 		var err error
+		db.ff.bm.deferWrite = true // as in installChunkDeferred
 		pos, err = db.cache.flushDirtyPagesFrom(pos, time.Now().Add(flushChunkBudget))
+		db.ff.bm.deferWrite = false
 		if err != nil {
 			L.unsweepR()
+			db.ff.bm.writePending()
 			return fmt.Errorf("flush dirty pages: %w", err)
 		}
 		if pos == nil {
-			break // still swept
+			break // still swept; syncIO writes a pending block
 		}
 		L.unsweepR()
+		db.ff.bm.writePending()
 	}
 	db.persistCounters()
 	L.unsweepR()
