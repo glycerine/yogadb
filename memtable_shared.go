@@ -1,9 +1,7 @@
 package yogadb
 
 import (
-	"encoding/binary"
 	"fmt"
-	"hash/crc32"
 	"sync"
 	"sync/atomic"
 
@@ -149,7 +147,7 @@ const walRecordMaxFrame = 5
 // appendWalRecord encodes kv as one MEMWAL record, exactly the bytes
 // logAppendKVLocked adds to the buffer, into scratch (reused; returned for
 // the next call) and returns the record, which aliases it.
-func appendWalRecord(scratch []byte, kv *KV) (rec, newScratch []byte) {
+func appendWalRecord(scratch []byte, kv *KV, seed uint32) (rec, newScratch []byte) {
 	g := GreenMEMWAL_KV{
 		WalRecordType: MEMWAL_KV,
 		VptrLength:    kv.Vptr.Length,
@@ -176,9 +174,7 @@ func appendWalRecord(scratch []byte, kv *KV) (rec, newScratch []byte) {
 		start = 0
 		b[0], b[1], b[2], b[3], b[4] = bin32, byte(n>>24), byte(n>>16), byte(n>>8), byte(n)
 	}
-	var crcBuf [8]byte = [8]byte{'1', '2', '3', '4', '=', '=', '=', '\n'}
-	binary.LittleEndian.PutUint32(crcBuf[:4], crc32.Checksum(payload, crc32cTable))
-	b = appendMsgpackByteSlice(b, crcBuf[:])
+	b = appendMemWalCRCFrame(b, payload, seed)
 	return b[start:], b
 }
 
@@ -449,7 +445,7 @@ func (db *FlexDB) sharedCommitKeyLocked(w uint32, m *memtable, kv *KV, h uint64)
 	// the OS before the WAL record does (beforeWALWrite).
 	sc := &db.wscratch[w]
 	var rec []byte
-	rec, sc.buf = appendWalRecord(sc.buf, kv)
+	rec, sc.buf = appendWalRecord(sc.buf, kv, m.memWalSeed.Load())
 	spilled, err = m.logAppendRecord(rec)
 	if err != nil {
 		return false, fmt.Errorf("flexdb: append memwal key=%q: %w", kv.Key, err)

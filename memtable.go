@@ -47,7 +47,12 @@ type memtable struct {
 	memWalBuf         []byte
 	memWalEncodeBuf   []byte
 	memWalWriteOffset int64
-	vtypArena         []byte
+	// The generation the MEMWAL file holds now: the timestamp in its
+	// header, and memWalSeedOf it, which every record's checksum frame
+	// carries and starts from. Set only while no writer runs.
+	memWalTS   uint64
+	memWalSeed atomic.Uint32
+	vtypArena  []byte
 
 	memWalMut sync.Mutex
 	size      atomic.Int64 // approximate bytes in this memtable
@@ -417,9 +422,7 @@ func (m *memtable) logAppendPayloadLocked(payload []byte) error {
 		}
 	}
 	m.memWalBuf = appendMsgpackByteSlice(m.memWalBuf, payload)
-	var crcBuf [8]byte = [8]byte{'1', '2', '3', '4', '=', '=', '=', '\n'}
-	binary.LittleEndian.PutUint32(crcBuf[:4], crc32.Checksum(payload, crc32cTable))
-	m.memWalBuf = appendMsgpackByteSlice(m.memWalBuf, crcBuf[:])
+	m.memWalBuf = appendMemWalCRCFrame(m.memWalBuf, payload, m.memWalSeed.Load())
 	return nil
 }
 
@@ -517,11 +520,60 @@ func memWalHeaderValid(buf []byte) bool {
 		crc32.Checksum(buf[:16], crc32cTable) == binary.LittleEndian.Uint32(buf[16:20])
 }
 
-// logTruncateWithVersion writes a 20-byte header including tree version.
-// Format: [8-byte timestamp BE][8-byte treeVersion LE][4-byte CRC32C(first 16 bytes)]
+// memWalSeedOf is the seed of a MEMWAL generation whose header has
+// timestamp ts: each record's checksum frame is the CRC32C of the 8-byte
+// big-endian ts followed by the payload, and then the seed itself.
+func memWalSeedOf(ts uint64) uint32 {
+	var b [8]byte
+	binary.BigEndian.PutUint64(b[:], ts)
+	return crc32.Checksum(b[:], crc32cTable)
+}
+
+// appendMemWalCRCFrame appends a record's checksum frame for payload, of
+// the generation with seed.
+func appendMemWalCRCFrame(dst, payload []byte, seed uint32) []byte {
+	var c [8]byte
+	binary.LittleEndian.PutUint32(c[0:4], crc32.Update(seed, crc32cTable, payload))
+	binary.LittleEndian.PutUint32(c[4:8], seed)
+	return appendMsgpackByteSlice(dst, c[:])
+}
+
+// logTruncateWithVersion empties the MEMWAL file and starts a new
+// generation in it (logStartGeneration). Opening and closing the database
+// do this, and so does a checkpoint for a snapshot, whose files must be
+// exactly the data.
 func (m *memtable) logTruncateWithVersion(timestamp, treeVersion uint64) error {
-	if err := m.memWalFD.Truncate(0); err != nil {
-		return fmt.Errorf("memtable WAL truncate: %w", err)
+	return m.logStartGeneration(timestamp, treeVersion, true)
+}
+
+// logRestartWithVersion starts a new generation in the MEMWAL file
+// without shrinking it: later records overwrite the earlier generations'
+// in place, so the file need not allocate blocks again and an fdatasync
+// has no metadata to write. Recovery stops at the first record not of the
+// generation in the header.
+func (m *memtable) logRestartWithVersion(timestamp, treeVersion uint64) error {
+	return m.logStartGeneration(timestamp, treeVersion, false)
+}
+
+func (m *memtable) logRestartSyncWithVersion(timestamp, treeVersion uint64) error {
+	if err := m.logRestartWithVersion(timestamp, treeVersion); err != nil {
+		return err
+	}
+	return m.logSyncHeader()
+}
+
+// logStartGeneration writes the 20-byte header of a new generation:
+// [8-byte timestamp BE][8-byte treeVersion LE][4-byte CRC32C(first 16 bytes)].
+// The timestamp is made larger than the file's last one, so no record
+// already in the file belongs to the new generation.
+func (m *memtable) logStartGeneration(timestamp, treeVersion uint64, truncate bool) error {
+	if truncate {
+		if err := m.memWalFD.Truncate(0); err != nil {
+			return fmt.Errorf("memtable WAL truncate: %w", err)
+		}
+	}
+	if timestamp <= m.memWalTS {
+		timestamp = m.memWalTS + 1
 	}
 	var buf [memWalHeaderSize]byte
 	binary.BigEndian.PutUint64(buf[:8], timestamp)
@@ -539,6 +591,8 @@ func (m *memtable) logTruncateWithVersion(timestamp, treeVersion uint64) error {
 		atomic.AddInt64(m.memWalBytesWritten, memWalHeaderSize)
 	}
 	m.memWalBuf = m.memWalBuf[:0]
+	m.memWalTS = timestamp
+	m.memWalSeed.Store(memWalSeedOf(timestamp))
 	return nil
 }
 
@@ -546,6 +600,11 @@ func (m *memtable) logTruncateSyncWithVersion(timestamp, treeVersion uint64) err
 	if err := m.logTruncateWithVersion(timestamp, treeVersion); err != nil {
 		return err
 	}
+	return m.logSyncHeader()
+}
+
+// logSyncHeader makes a new generation's header durable.
+func (m *memtable) logSyncHeader() error {
 	if err := m.memWalFD.SyncData(); err != nil {
 		return fmt.Errorf("memtable WAL sync truncated header: %w", err)
 	}

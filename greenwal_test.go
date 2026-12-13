@@ -1,6 +1,7 @@
 package yogadb
 
 import (
+	"bufio"
 	"bytes"
 	"fmt"
 	"os"
@@ -63,7 +64,7 @@ func Test222TestLoadSave_of_GreenMEMWAL_KV(t *testing.T) {
 	g := make([]*GreenMEMWAL_KV, N)
 	for i := range N {
 		g[i] = makeTestGreenMEMWAL_KV(i)
-		err = g[i].Save(w)
+		err = g[i].Save(w, greenwalTestTS)
 		panicOn(err)
 	}
 
@@ -76,11 +77,11 @@ func Test222TestLoadSave_of_GreenMEMWAL_KV(t *testing.T) {
 
 	var tot int
 	g2 := make([]*GreenMEMWAL_KV, N)
-	r := msgp.NewReader(f2)
+	r := bufio.NewReader(f2)
 	for i := range N {
 		var nr int
 		var err error
-		g2[i], nr, err = LoadMEMWAL(r)
+		g2[i], nr, err = LoadMEMWAL(r, greenwalTestTS)
 		panicOn(err)
 		tot += nr
 		//vv("nr = %v", nr)
@@ -104,14 +105,14 @@ func TestGreenMEMWAL_SaveToSliceRoundTrip(t *testing.T) {
 	g := make([]*GreenMEMWAL_KV, N)
 	for i := range N {
 		g[i] = makeTestGreenMEMWAL_KV(i)
-		b, err := g[i].SaveToSlice()
+		b, err := g[i].SaveToSlice(greenwalTestTS)
 		panicOn(err)
 		buf = append(buf, b...)
 	}
 
-	r := msgp.NewReader(bytes.NewReader(buf))
+	r := bufio.NewReader(bytes.NewReader(buf))
 	for i := range N {
-		g2, _, err := LoadMEMWAL(r)
+		g2, _, err := LoadMEMWAL(r, greenwalTestTS)
 		panicOn(err)
 		if !g2.Equal(g[i]) {
 			fmt.Printf("\n wrote to slice:       g[%v] = %#v\n", i, g[i])
@@ -201,3 +202,6 @@ func TestCompactBatchHLCValueIsKeyPayloadSizeMatchesEncoding(t *testing.T) {
 		t.Fatalf("compactBatchHLCValueIsKeyPayloadSize = %d, want encoded len %d", got, want)
 	}
 }
+
+// greenwalTestTS is the MEMWAL header timestamp these records are for.
+const greenwalTestTS = 1234567

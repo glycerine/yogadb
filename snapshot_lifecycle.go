@@ -526,6 +526,8 @@ func (db *FlexDB) reloadInstalled(st snapshotState, next *FlexDB) error {
 	db.mt.snapshot = nil
 	db.mt.clearData(true)
 	db.mt.memWalFD = next.mt.memWalFD
+	db.mt.memWalTS = next.mt.memWalTS
+	db.mt.memWalSeed.Store(next.mt.memWalSeed.Load())
 	db.mt.memWalWriteOffset = memWalHeaderSize
 	db.mt.memWalBuf = db.mt.memWalBuf[:0]
 	db.keyBloom, db.keyBloomComplete = next.keyBloom, next.keyBloomComplete

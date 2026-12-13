@@ -1,10 +1,13 @@
 package yogadb
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"unsafe"
 
 	"github.com/glycerine/greenpack/msgp"
@@ -564,43 +567,87 @@ func unframeBinMsgpack(p []byte) (ntotal int, ninside int, nheader int, err erro
 	return
 }
 
-// read and de-serialize a GreenMEMWAL_KV struct from the byte stream r.
-func LoadMEMWAL(r *msgp.Reader) (g *GreenMEMWAL_KV, numread int, err error) {
-	var payload ByteSlice
-	err = payload.DecodeMsg(r)
-	if err != nil {
-		return nil, 0, fmt.Errorf("LoadMEMWAL() payload read error on ByteSlice.DecodeMsg(): %w", err)
+// errMEMWALEnd: the MEMWAL holds no more records of its generation. A
+// MEMWAL file is written over in place by later generations, so after
+// the current generation's last record come bytes of earlier ones, or a
+// record torn by a crash: neither has a checksum frame of the current
+// generation. Recovery stops there.
+var errMEMWALEnd = errors.New("end of the MEMWAL generation")
+
+// readMEMWALFrame reads one msgpack bin frame of at most max bytes into
+// buf, and returns it and how many bytes the frame took. Anything that is
+// not such a frame is errMEMWALEnd.
+func readMEMWALFrame(r *bufio.Reader, max int, buf []byte) ([]byte, int, error) {
+	var hdr [5]byte
+	if _, err := io.ReadFull(r, hdr[:1]); err != nil {
+		return buf, 0, fmt.Errorf("%w: %v", errMEMWALEnd, err)
 	}
-	numread += msgpackBinFrameSize(len(payload))
+	var n, hlen int
+	switch hdr[0] {
+	case bin8:
+		hlen = 2
+	case bin16:
+		hlen = 3
+	case bin32:
+		hlen = 5
+	default:
+		return buf, 0, fmt.Errorf("%w: not a bin frame (0x%02x)", errMEMWALEnd, hdr[0])
+	}
+	if _, err := io.ReadFull(r, hdr[1:hlen]); err != nil {
+		return buf, 0, fmt.Errorf("%w: %v", errMEMWALEnd, err)
+	}
+	switch hlen {
+	case 2:
+		n = int(hdr[1])
+	case 3:
+		n = int(binary.BigEndian.Uint16(hdr[1:3]))
+	default:
+		n = int(binary.BigEndian.Uint32(hdr[1:5]))
+	}
+	if n > max {
+		return buf, 0, fmt.Errorf("%w: frame of %d bytes, at most %d", errMEMWALEnd, n, max)
+	}
+	if cap(buf) < n {
+		buf = make([]byte, n)
+	}
+	buf = buf[:n]
+	if _, err := io.ReadFull(r, buf); err != nil {
+		return buf, 0, fmt.Errorf("%w: %v", errMEMWALEnd, err)
+	}
+	return buf, hlen + n, nil
+}
+
+// LoadMEMWAL reads the next record of the MEMWAL generation whose header
+// timestamp is ts. A record that is not of that generation, or not whole,
+// is errMEMWALEnd; one with a good checksum that does not decode is
+// corruption.
+func LoadMEMWAL(r *bufio.Reader, ts uint64) (g *GreenMEMWAL_KV, numread int, err error) {
+	payload, n1, err := readMEMWALFrame(r, memtableWalBufCap, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	var crcBuf [8]byte
+	crcb, n2, err := readMEMWALFrame(r, len(crcBuf), crcBuf[:0])
+	if err != nil {
+		return nil, 0, err
+	}
+	seed := memWalSeedOf(ts)
+	if len(crcb) != len(crcBuf) ||
+		binary.LittleEndian.Uint32(crcb[4:8]) != seed ||
+		binary.LittleEndian.Uint32(crcb[0:4]) != crc32.Update(seed, crc32cTable, payload) {
+		return nil, 0, fmt.Errorf("%w: checksum frame not of this generation", errMEMWALEnd)
+	}
+	numread = n1 + n2
 
 	g = &GreenMEMWAL_KV{}
-	var compact bool
-	compact, err = compactPayloadToGreenMEMWAL(payload, g)
+	compact, err := compactPayloadToGreenMEMWAL(payload, g)
 	if err != nil {
 		return nil, numread, fmt.Errorf("LoadMEMWAL() error on compact MEMWAL decode: %w", err)
 	}
 	if !compact {
-		_, err = g.UnmarshalMsg(payload)
-		if err != nil {
+		if _, err = g.UnmarshalMsg(payload); err != nil {
 			return nil, numread, fmt.Errorf("LoadMEMWAL() error on GreenMEMWAL_KV.UnmarshalMsg(): %w", err)
 		}
-	}
-
-	// read the crc32c checksum. should take up 10 bytes: 2 description + 8 payload.
-	var bs2 ByteSlice
-	err = bs2.DecodeMsg(r)
-	if err != nil {
-		return nil, numread, fmt.Errorf("LoadMEMWAL() crc32c read error on ByteSlice.DecodeMsg(): %w", err)
-	}
-	numread += msgpackBinFrameSize(len(bs2))
-	if len(bs2) < 4 {
-		return nil, numread, fmt.Errorf("LoadMEMWAL() crc32c frame too short: got %d bytes, want at least 4", len(bs2))
-	}
-
-	got := crc32.Checksum(payload, crc32cTable)
-	want := binary.LittleEndian.Uint32(bs2[:4])
-	if got != want {
-		return nil, numread, fmt.Errorf("crc32c checksum failed! got=%v; want=%v", got, want)
 	}
 	return g, numread, nil
 }
@@ -617,38 +664,24 @@ func msgpackBinFrameSize(n int) int {
 }
 
 // save g to w.
-func (g *GreenMEMWAL_KV) Save(w *msgp.Writer) error {
-	b, err := g.MarshalMsg(nil)
+// ts is the header timestamp of the MEMWAL generation it is for.
+func (g *GreenMEMWAL_KV) Save(w *msgp.Writer, ts uint64) error {
+	b, err := g.SaveToSlice(ts)
 	if err != nil {
 		return err
 	}
-	var crcBuf [8]byte = [8]byte{'1', '2', '3', '4', '=', '=', '=', '\n'}
-	binary.LittleEndian.PutUint32(crcBuf[:4], crc32.Checksum(b, crc32cTable))
-	err = ByteSlice(b).EncodeMsg(w)
-	if err != nil {
-		return err
-	}
-	return ByteSlice(crcBuf[:]).EncodeMsg(w)
+	_, err = w.Write(b)
+	return err
 }
 
 // Save g as a framed msgpack message (where first few bytes are a []byte encoded
 // to tell us the size of the rest of the bytes that follow. Those following
 // bytes consist themselves of a msgpack serialized GreenMEMWAL_KV.
-func (tk *GreenMEMWAL_KV) SaveToSlice() ([]byte, error) {
-
+func (tk *GreenMEMWAL_KV) SaveToSlice(ts uint64) ([]byte, error) {
 	b, err := tk.MarshalMsg(nil)
 	if err != nil {
 		return nil, fmt.Errorf("GreenMEMWAL_KV.SaveToSlice() error on MarshalMsg: %w", err)
 	}
-	var crcBuf [8]byte = [8]byte{'1', '2', '3', '4', '=', '=', '=', '\n'}
-	binary.LittleEndian.PutUint32(crcBuf[:4], crc32.Checksum(b, crc32cTable))
-	out, err := ByteSlice(b).MarshalMsg(nil)
-	if err != nil {
-		return nil, fmt.Errorf("GreenMEMWAL_KV.SaveToSlice() error framing payload: %w", err)
-	}
-	out, err = ByteSlice(crcBuf[:]).MarshalMsg(out)
-	if err != nil {
-		return nil, fmt.Errorf("GreenMEMWAL_KV.SaveToSlice() error framing crc32c: %w", err)
-	}
-	return out, nil
+	out := appendMsgpackByteSlice(nil, b)
+	return appendMemWalCRCFrame(out, b, memWalSeedOf(ts)), nil
 }

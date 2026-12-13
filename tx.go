@@ -337,8 +337,8 @@ func (tx *WriteTx) rollbackOpen() error {
 	db.flushSeq++
 
 	ts := uint64(time.Now().UnixNano())
-	if err := db.mt.logTruncateSyncWithVersion(ts, db.ff.tree.PersistentVersion); err != nil {
-		return fmt.Errorf("flexdb: rollback truncate memwal: %w", err)
+	if err := db.mt.logRestartSyncWithVersion(ts, db.ff.tree.PersistentVersion); err != nil {
+		return fmt.Errorf("flexdb: rollback restart memwal: %w", err)
 	}
 	return nil
 }

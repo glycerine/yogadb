@@ -10,6 +10,7 @@ package yogadb
 //   Crash recovery: rebuild sparse index from FlexSpace tags, replay WAL logs.
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/binary"
 	"errors"
@@ -27,7 +28,6 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/glycerine/greenpack/msgp"
 	"github.com/glycerine/idem"
 	"github.com/glycerine/vfs"
 )
@@ -1942,6 +1942,15 @@ func openFlexEngine(path string, cfg Config, fs vfs.FS, passive bool) (*FlexDB, 
 	// "The best fsync strategy is always to fsync before reading..."
 	if !passive {
 		walFD.Sync()
+		// A MEMWAL kept for reuse by the last process: never replayed,
+		// and a new one is made at the next rotation.
+		if recyclePath := filepath.Join(path, memWalRecycleName); fileExists(fs, recyclePath) {
+			if err := fs.Remove(recyclePath); err != nil {
+				ff.closeWithoutCheckpoint()
+				walFD.Close()
+				return nil, fmt.Errorf("flexdb: remove %s: %w", memWalRecycleName, err)
+			}
+		}
 	}
 
 	// Open VLOG (value log for large values) unless disabled.
@@ -3872,7 +3881,7 @@ func (db *FlexDB) writeLockHeldSyncR(forceTreeCheckpoint bool) error {
 	}
 
 	ts := uint64(time.Now().UnixNano())
-	if err := db.writeLockHeldTruncateMemWALAfterSync(ts, db.ff.tree.PersistentVersion); err != nil {
+	if err := db.writeLockHeldTruncateMemWALAfterSync(ts, db.ff.tree.PersistentVersion, forceTreeCheckpoint); err != nil {
 		return fmt.Errorf("flexdb: Sync truncate memwal: %w", err)
 	}
 
@@ -3881,11 +3890,20 @@ func (db *FlexDB) writeLockHeldSyncR(forceTreeCheckpoint bool) error {
 	return nil
 }
 
-func (db *FlexDB) writeLockHeldTruncateMemWALAfterSync(timestamp, treeVersion uint64) error {
-	if db.cfg.OmitMemWalFsync {
+// writeLockHeldTruncateMemWALAfterSync starts the MEMWAL's next
+// generation once its records are in synced FlexSpace. A forced
+// checkpoint (for a snapshot, whose files must be exactly the data)
+// empties the file; otherwise it is written over in place.
+func (db *FlexDB) writeLockHeldTruncateMemWALAfterSync(timestamp, treeVersion uint64, truncate bool) error {
+	switch {
+	case truncate && db.cfg.OmitMemWalFsync:
 		return db.mt.logTruncateWithVersion(timestamp, treeVersion)
+	case truncate:
+		return db.mt.logTruncateSyncWithVersion(timestamp, treeVersion)
+	case db.cfg.OmitMemWalFsync:
+		return db.mt.logRestartWithVersion(timestamp, treeVersion)
 	}
-	return db.mt.logTruncateSyncWithVersion(timestamp, treeVersion)
+	return db.mt.logRestartSyncWithVersion(timestamp, treeVersion)
 }
 
 var ErrKeyEmpty = fmt.Errorf("key cannot be the empty string")
@@ -6142,9 +6160,10 @@ func flexdbReadKVFromHandler(fh FlexSpaceHandler, buf []byte, panicOnFailure boo
 // logRedo replays the current 20-byte-header MEMWAL, applying typed
 // GreenMEMWAL records to FlexSpace. Standalone MEMWAL_KV records are treated as
 // already committed. KVs bracketed by MEMWAL_BEGIN_TXN/MEMWAL_COMMIT_TXN are
-// replayed as a group only if the commit record is present. A torn tail stops
-// replay at the last complete, CRC-valid record. Complete malformed records are
-// reported as corruption.
+// replayed as a group only if the commit record is present. Replay stops at
+// the first record that is not whole and of the header's generation: a torn
+// tail, or what earlier generations left in the file (errMEMWALEnd). A record
+// of the generation that does not decode is reported as corruption.
 func (db *FlexDB) logRedo(fd vfs.File, fileSize int64) error {
 	if fileSize == 0 {
 		return nil
@@ -6171,15 +6190,15 @@ func (db *FlexDB) logRedo(fd vfs.File, fileSize int64) error {
 	}
 
 	offset := int64(memWalHeaderSize)
-	reader := msgp.NewReader(io.NewSectionReader(fd, offset, fileSize-offset))
+	reader := bufio.NewReaderSize(io.NewSectionReader(fd, offset, fileSize-offset), 1<<20)
+	ts := binary.BigEndian.Uint64(hdrBuf[:8])
 	inTxn := false
 	var pending []KV
 
 	for offset < fileSize {
-		g, n, err := LoadMEMWAL(reader)
+		g, n, err := LoadMEMWAL(reader, ts)
 		if err != nil {
-			if greenMEMWALTornTail(err) {
-				vv("flexdb: logRedo: torn GreenMEMWAL tail at offset %d: %v", offset, err)
+			if errors.Is(err, errMEMWALEnd) {
 				break
 			}
 			return fmt.Errorf("flexdb: logRedo: corrupt GreenMEMWAL record at offset %d: %w", offset, err)
@@ -6249,13 +6268,6 @@ func (db *FlexDB) logRedo(fd vfs.File, fileSize int64) error {
 		//vv("flexdb: logRedo: discarding incomplete GreenMEMWAL transaction with %d pending KVs", len(pending))
 	}
 	return nil
-}
-
-func greenMEMWALTornTail(err error) bool {
-	return errors.Is(err, io.EOF) ||
-		errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.Is(err, msgp.ErrShortBytes) ||
-		errors.Is(err, NotEnoughBytes)
 }
 
 // ====================== Flush worker ======================
@@ -6502,8 +6514,8 @@ func (db *FlexDB) flushWholeXLocked() error {
 
 	// Truncate WAL (always use 20-byte versioned header for consistent disk format)
 	ts := uint64(time.Now().UnixNano())
-	if err := db.mt.logTruncateSyncWithVersion(ts, db.ff.tree.PersistentVersion); err != nil {
-		return fmt.Errorf("doFlush truncate memwal: %w", err)
+	if err := db.mt.logRestartSyncWithVersion(ts, db.ff.tree.PersistentVersion); err != nil {
+		return fmt.Errorf("doFlush restart memwal: %w", err)
 	}
 
 	// Clear the memtable

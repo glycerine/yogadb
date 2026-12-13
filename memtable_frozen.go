@@ -95,6 +95,10 @@ func (db *FlexDB) memSeekLE(target string, strict bool, x bool) (KV, bool) {
 const (
 	memWalName       = "FLEXDB.MEMWAL"
 	memWalFrozenName = "FLEXDB.MEMWAL.FROZEN"
+	// memWalRecycleName is a retired MEMWAL kept for the next rotation
+	// to write over: its header names a generation no record in it has,
+	// so recovery never replays it.
+	memWalRecycleName = "FLEXDB.MEMWAL.RECYCLE"
 )
 
 // flushChunkBudget is how long a chunk of a background flush goes on
@@ -169,13 +173,28 @@ func (db *FlexDB) rotatePrepare() (*memtable, error) {
 
 	walPath := filepath.Join(db.Path, memWalName)
 	frozenPath := filepath.Join(db.Path, memWalFrozenName)
+	recyclePath := filepath.Join(db.Path, memWalRecycleName)
 	if err := db.vfs.Rename(walPath, frozenPath); err != nil {
 		return nil, fmt.Errorf("rename memwal: %w", err)
 	}
+	// The MEMWAL retired at the last rotation, if kept, becomes the new
+	// one: its records are written over its old ones, in place.
+	recycled := false
+	if fileExists(db.vfs, recyclePath) {
+		if err := db.vfs.Rename(recyclePath, walPath); err == nil {
+			recycled = true
+		}
+	}
+	// putBack restores the names; the old memtable stays active.
+	putBack := func() {
+		if recycled {
+			_ = db.vfs.Rename(walPath, recyclePath)
+		}
+		_ = db.vfs.Rename(frozenPath, walPath)
+	}
 	fd, err := db.vfs.OpenReadWrite(walPath, vfs.WriteCategoryUnspecified)
 	if err != nil {
-		// Put the name back; the old memtable stays active.
-		_ = db.vfs.Rename(frozenPath, walPath)
+		putBack()
 		return nil, fmt.Errorf("create memwal: %w", err)
 	}
 	nm := db.spare
@@ -188,12 +207,22 @@ func (db *FlexDB) rotatePrepare() (*memtable, error) {
 	nm.beforeWALWrite = db.flushVLOGBuf
 	nm.memWalBytesWritten = &db.MemWALBytesWritten
 	nm.memWalFsyncs = &db.MemWALFsyncs
+	// The new generation's timestamp must be later than the file's own,
+	// which is later than any record in it.
+	nm.memWalTS = 0
+	if recycled {
+		if nm.memWalTS, err = nm.logTimestamp(); err != nil {
+			err = fmt.Errorf("read recycled memwal header: %w", err)
+		}
+	}
 
 	// Tree version 0 in the header: recovery always replays this MEMWAL.
 	// FlexSpace checkpoints taken while it fills (the frozen memtable's
 	// flush ends with one) do not contain its entries.
 	ts := uint64(time.Now().UnixNano())
-	err = nm.logTruncateSyncWithVersion(ts, 0)
+	if err == nil {
+		err = nm.logRestartSyncWithVersion(ts, 0)
+	}
 	if err == nil {
 		err = syncDir(db.vfs, db.Path)
 	}
@@ -201,7 +230,7 @@ func (db *FlexDB) rotatePrepare() (*memtable, error) {
 		fd.Close()
 		nm.memWalFD = nil
 		db.spare = nm
-		_ = db.vfs.Rename(frozenPath, walPath)
+		putBack()
 		return nil, fmt.Errorf("start memwal: %w", err)
 	}
 	return nm, nil
@@ -264,13 +293,13 @@ func (db *FlexDB) finishFrozenFlush() error {
 	return db.retireFrozen(fz)
 }
 
-// retireFrozen removes the MEMWAL of a dropped frozen memtable and keeps
-// the memtable for the next rotation. Nobody else can reach fz any more.
-// Caller holds flushMu.
+// retireFrozen keeps the MEMWAL of a dropped frozen memtable for the next
+// rotation to write over, and the memtable too. Nobody else can reach fz
+// any more. Caller holds flushMu.
 func (db *FlexDB) retireFrozen(fz *memtable) error {
 	// Rule W3: only now, with every entry in synced FlexSpace, may the
 	// frozen MEMWAL go.
-	if err := db.removeFrozenMemWAL(fz.memWalFD); err != nil {
+	if err := db.recycleFrozenMemWAL(fz); err != nil {
 		return err
 	}
 	fz.memWalFD = nil
@@ -279,6 +308,26 @@ func (db *FlexDB) retireFrozen(fz *memtable) error {
 	fz.memWalBuf = fz.memWalBuf[:0]
 	fz.memWalWriteOffset = memWalHeaderSize
 	db.spare = fz
+	return nil
+}
+
+// recycleFrozenMemWAL renames fz's MEMWAL, FLEXDB.MEMWAL.FROZEN, to
+// FLEXDB.MEMWAL.RECYCLE, after giving it the header of a new generation
+// and syncing it: none of its records is of that generation, so if a
+// crash loses the rename, recovery replays nothing from it (and then
+// removes it) rather than a stale generation over newer data.
+func (db *FlexDB) recycleFrozenMemWAL(fz *memtable) error {
+	ts := uint64(time.Now().UnixNano())
+	err := fz.logRestartSyncWithVersion(ts, 0)
+	err = errors.Join(err, fz.memWalFD.Close())
+	if err == nil {
+		err = db.vfs.Rename(filepath.Join(db.Path, memWalFrozenName), filepath.Join(db.Path, memWalRecycleName))
+	}
+	if err != nil {
+		// The generation was retired; it just cannot be reused.
+		_ = db.vfs.Remove(filepath.Join(db.Path, memWalRecycleName))
+		return errors.Join(fmt.Errorf("recycle frozen memwal: %w", err), db.removeFrozenMemWAL(nil))
+	}
 	return nil
 }
 

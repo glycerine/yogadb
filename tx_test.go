@@ -122,8 +122,10 @@ func TestTx_GreenMEMWALLazyBeginAfterCommit(t *testing.T) {
 	if len(db.mt.memWalBuf) != 0 {
 		t.Fatalf("Update after tx.Commit left %d buffered MEMWAL bytes, want 0", len(db.mt.memWalBuf))
 	}
-	if got, err := db.mt.memWalSize(); err != nil || got != memWalHeaderSize {
-		t.Fatalf("Update after tx.Commit MEMWAL size = %d err=%v, want %d nil", got, err, memWalHeaderSize)
+	// The MEMWAL starts a new generation, written over the last in place:
+	// it holds no record of it, whatever the file's size.
+	if got := db.mt.memWalWriteOffset; got != memWalHeaderSize {
+		t.Fatalf("Update after tx.Commit MEMWAL write offset = %d, want %d (no records)", got, memWalHeaderSize)
 	}
 }
 

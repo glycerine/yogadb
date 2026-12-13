@@ -18,10 +18,11 @@ func TestWalRecordMatchesBufferedAppend(t *testing.T) {
 		kv.Vptr.Length = uint64(len(kv.Value))
 		kv.Vptr.Offset = 7
 		m := &memtable{}
+		m.memWalSeed.Store(memWalSeedOf(424242))
 		if err := m.logAppendKVLocked(kv); err != nil {
 			t.Fatal(err)
 		}
-		rec, _ := appendWalRecord(nil, &kv)
+		rec, _ := appendWalRecord(nil, &kv, m.memWalSeed.Load())
 		if !bytes.Equal(rec, m.memWalBuf) {
 			t.Fatalf("n=%d: record differs from the buffered append", n)
 		}

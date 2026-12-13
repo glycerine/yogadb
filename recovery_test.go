@@ -1,6 +1,7 @@
 package yogadb
 
 import (
+	"bufio"
 	"bytes"
 	"fmt"
 	"io"
@@ -12,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/glycerine/greenpack/msgp"
 	porc "github.com/glycerine/porcupine"
 	"github.com/glycerine/vfs"
 )
@@ -278,7 +278,7 @@ func writeRawMemWALForRecoveryTest(t *testing.T, fs vfs.FS, dir string, payload 
 		t.Fatalf("OpenReadWrite FLEXDB.MEMWAL: %v", err)
 	}
 	mt := newMemtable(fd)
-	if err := mt.logTruncateWithVersion(uint64(time.Now().UnixNano()), 0); err != nil {
+	if err := mt.logTruncateWithVersion(recoveryTestMemWalTS, 0); err != nil {
 		t.Fatalf("truncate memwal with version: %v", err)
 	}
 	if len(payload) > 0 {
@@ -302,7 +302,7 @@ func greenMEMWALPayloadForRecoveryTest(t *testing.T, records ...*GreenMEMWAL_KV)
 	t.Helper()
 	var payload []byte
 	for _, rec := range records {
-		b, err := rec.SaveToSlice()
+		b, err := rec.SaveToSlice(recoveryTestMemWalTS)
 		if err != nil {
 			t.Fatalf("GreenMEMWAL_KV.SaveToSlice: %v", err)
 		}
@@ -485,7 +485,7 @@ func TestRecovery_LogRedoRejectsLegacyTwelveByteHeader(t *testing.T) {
 	}
 }
 
-func TestRecovery_LogRedoAllowsTornTailButReportsCorruptCompleteRecord(t *testing.T) {
+func TestRecovery_LogRedoStopsAtGenerationEndButReportsCorruptRecord(t *testing.T) {
 	t.Run("torn tail", func(t *testing.T) {
 		dir := "test_recovery_logredo_torn_tail"
 		fs := vfs.NewMem()
@@ -520,22 +520,60 @@ func TestRecovery_LogRedoAllowsTornTailButReportsCorruptCompleteRecord(t *testin
 		}
 	})
 
-	t.Run("complete CRC-bad record", func(t *testing.T) {
-		dir := "test_recovery_logredo_corrupt_complete_record"
+	// A MEMWAL is written over in place, so what follows the generation's
+	// last record may be a record torn by a crash or one of an earlier
+	// generation: replay stops at the first record whose checksum frame is
+	// not of the header's generation, and applies nothing after it.
+	openWith := func(t *testing.T, dir string, payload []byte) (*FlexDB, error) {
 		fs := vfs.NewMem()
 		panicOn(fs.MkdirAll(dir, 0755))
-
-		corrupt := greenMEMWALPayloadForRecoveryTest(t, greenMEMWALKVForRecoveryTest(KV{Key: "bad", Value: []byte("value"), Vptr: VPtr{Length: uint64(len("value"))}, Hlc: HLC(1)}))
-		corrupt[len(corrupt)-8] ^= 0x80
-		writeRawMemWALForRecoveryTest(t, fs, dir, corrupt)
-
-		db, err := OpenFlexDB(dir, &Config{
-			FS:                     fs,
-			DisableBackgroundFlush: true,
+		writeRawMemWALForRecoveryTest(t, fs, dir, payload)
+		return OpenFlexDB(dir, &Config{FS: fs, DisableBackgroundFlush: true})
+	}
+	rec := func(key string, ts uint64) []byte {
+		b, err := greenMEMWALKVForRecoveryTest(KV{Key: key, Value: []byte("v"), Vptr: VPtr{Length: 1}, Hlc: HLC(1)}).SaveToSlice(ts)
+		panicOn(err)
+		return b
+	}
+	for _, tc := range []struct {
+		name string
+		stop []byte // the record replay stops at
+	}{
+		{"CRC-bad record", func() []byte {
+			b := rec("bad", recoveryTestMemWalTS)
+			b[len(b)-8] ^= 0x80
+			return b
+		}()},
+		{"record of an earlier generation", rec("old", recoveryTestMemWalTS-1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := append(rec("before", recoveryTestMemWalTS), tc.stop...)
+			payload = append(payload, rec("after", recoveryTestMemWalTS)...)
+			db, err := openWith(t, "test_recovery_logredo_stop", payload)
+			if err != nil {
+				t.Fatalf("OpenFlexDB: %v", err)
+			}
+			defer db.Close()
+			db.AllowReads()
+			if _, found, _, _, err := db.Get("before"); err != nil || !found {
+				t.Fatalf("before: found=%v err=%v, want replayed", found, err)
+			}
+			for _, k := range []string{"bad", "old", "after"} {
+				if _, found, _, _, err := db.Get(k); err != nil || found {
+					t.Fatalf("%s: found=%v err=%v, want not replayed", k, found, err)
+				}
+			}
 		})
+	}
+
+	t.Run("record of the generation that does not decode", func(t *testing.T) {
+		garbage := []byte{0xc1, 0xc1, 0xc1} // 0xc1 is never valid msgpack
+		payload := appendMsgpackByteSlice(nil, garbage)
+		payload = appendMemWalCRCFrame(payload, garbage, memWalSeedOf(recoveryTestMemWalTS))
+		db, err := openWith(t, "test_recovery_logredo_corrupt_complete_record", payload)
 		if err == nil {
 			db.Close()
-			t.Fatal("OpenFlexDB accepted a complete CRC-bad WAL record; want corruption error")
+			t.Fatal("OpenFlexDB accepted a checksummed WAL record that does not decode; want corruption error")
 		}
 		if !strings.Contains(err.Error(), "corrupt") {
 			t.Fatalf("OpenFlexDB error = %v, want corruption error", err)
@@ -766,8 +804,8 @@ func TestRecovery_PostAllowReadsBatchCommitUsesRecoverableCompactMEMWAL(t *testi
 		t.Fatalf("sync compact batch memwal: %v", err)
 	}
 
-	reader := msgp.NewReader(io.NewSectionReader(db.mt.memWalFD, memWalHeaderSize, 1<<20))
-	g, _, err := LoadMEMWAL(reader)
+	reader := bufio.NewReader(io.NewSectionReader(db.mt.memWalFD, memWalHeaderSize, 1<<20))
+	g, _, err := LoadMEMWAL(reader, db.mt.memWalTS)
 	if err != nil {
 		t.Fatalf("LoadMEMWAL compact batch: %v", err)
 	}
@@ -2528,3 +2566,7 @@ func TestRecoveryStress_CrashNearSync(t *testing.T) {
 		})
 	}
 }
+
+// recoveryTestMemWalTS is the header timestamp of the MEMWALs these
+// tests write by hand, which their records are salted with.
+const recoveryTestMemWalTS = 1700000000000000000
