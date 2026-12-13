@@ -2969,7 +2969,8 @@ func (db *FlexDB) vacuumVLOGXLocked() (*VacuumVLOGStats, error) {
 				return stats, fmt.Errorf("vacuum: update FlexSpace anchor key=%q loff=%d oldPSize=%d newPSize=%d maxLoff=%d: %w",
 					anchor.key, anchorLoff, anchor.psize, newPSize, db.ff.tree.MaxLoff, err)
 			}
-			copy(fce.kvs[:fce.count], updated)
+			fce.kvs = append(fce.kvs[:0:0], updated...)
+			fce.publish()
 			if newPSize != anchor.psize {
 				nh.idx = ai
 				nh.shiftUpPropagate(int64(newPSize) - int64(anchor.psize))
@@ -5764,11 +5765,12 @@ func (db *FlexDB) getPassthrough(key string, x bool) (val []byte, found bool, vt
 	}
 	defer partition.releaseEntry(fce)
 
-	idx, ok := intervalCacheEntryFindKeyGE(fce, key)
+	rows := fce.view()
+	idx, ok := intervalViewFindKeyGE(rows, key)
 	if !ok {
 		return nil, false, 0, 0, nil
 	}
-	kv := fce.kvs[idx]
+	kv := rows[idx]
 	if kv.isTombstone() {
 		return nil, false, 0, 0, nil
 	}
@@ -5818,11 +5820,12 @@ func (db *FlexDB) getPassthroughKVWithHint(key string, nh *memSparseIndexTreeHan
 	}
 	defer partition.releaseEntry(fce)
 
-	idx, ok := intervalCacheEntryFindKeyGE(fce, key)
+	rows := fce.view()
+	idx, ok := intervalViewFindKeyGE(rows, key)
 	if !ok {
 		return KV{}, false, nil
 	}
-	return fce.kvs[idx], true, nil
+	return rows[idx], true, nil
 }
 
 func (db *FlexDB) putPassthrough(kv KV, nh *memSparseIndexTreeHandler) error {
@@ -6040,6 +6043,7 @@ func (db *FlexDB) treeInsertAnchor(nh *memSparseIndexTreeHandler, partition *int
 	newFce.count = rightCount
 	newFce.size = rightSize
 	newFce.frag = fce.frag
+	newFce.publish()
 
 	if partition != newPartition {
 		partition.mu.Lock()
@@ -6055,6 +6059,7 @@ func (db *FlexDB) treeInsertAnchor(nh *memSparseIndexTreeHandler, partition *int
 	fce.kvs = fce.kvs[:leftCount:leftCount]
 	fce.count = leftCount
 	fce.size = leftSize
+	fce.publish()
 
 	newPartition.releaseEntry(newFce)
 

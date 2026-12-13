@@ -73,6 +73,53 @@ type intervalCacheEntry struct {
 	// pageWritten: writeDirtyPagesInPlace wrote the page, which still
 	// fits; flushDirtyPages finishes it. The flusher's alone.
 	pageWritten bool
+
+	// rows is the entry's contents as published to lock-free readers
+	// (MVCC.md, section 8.1): kvs[:count] as of the last publish, never
+	// written again below its length. kvs, count and size are the
+	// writers' working copy; each change to them ends with publish.
+	rows atomic.Pointer[[]KV]
+	// vfree: headers for publish to fill, each once (publish).
+	vfree [][]KV
+}
+
+// view returns the entry's contents as last published.
+func (fce *intervalCacheEntry) view() []KV {
+	if p := fce.rows.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+// publish makes kvs[:count] the entry's view. Its capacity is cut, so an
+// append in place past count never writes a row of the view.
+func (fce *intervalCacheEntry) publish() {
+	// Headers come a block at a time, each filled once and never
+	// written again (a reader may hold any of them), so a publish
+	// costs an eighth of an allocation.
+	if len(fce.vfree) == 0 {
+		fce.vfree = make([][]KV, 8)
+	}
+	v := &fce.vfree[0]
+	fce.vfree = fce.vfree[1:]
+	*v = fce.kvs[:fce.count:fce.count]
+	fce.rows.Store(v)
+}
+
+// intervalViewFindKeyGE is intervalCacheEntryFindKeyGE on a view.
+func intervalViewFindKeyGE(kvs []KV, key string) (int, bool) {
+	lo, hi := 0, len(kvs)
+	for lo < hi {
+		mid := (lo + hi) >> 1
+		if key > kvs[mid].Key {
+			lo = mid + 1
+		} else if key < kvs[mid].Key {
+			hi = mid
+		} else {
+			return mid, true
+		}
+	}
+	return lo, false
 }
 
 type intervalCachePartition struct {
@@ -339,6 +386,7 @@ func (p *intervalCachePartition) installCleanEntryWithSizeMaybeOwned(anchor *dbA
 			fce.size += kvSizeApprox(&fce.kvs[i])
 		}
 	}
+	fce.publish()
 
 	p.mu.Lock()
 	old := anchor.loadFce()
@@ -607,6 +655,7 @@ func (p *intervalCachePartition) loadInterval(fce *intervalCacheEntry, anchor *d
 	if frag > uint64(fce.count>>1) {
 		fce.frag = true
 	}
+	fce.publish()
 	return nil
 }
 
@@ -675,13 +724,17 @@ func intervalCacheEntryFindKeyEQ(fce *intervalCacheEntry, key string) (int, bool
 // step 3c). An array's rows below the greatest count it was published
 // with are then never written again.
 func (p *intervalCachePartition) cow() bool {
-	return p.db != nil && p.db.openViews.Load() > 0
+	// Always, now: the rows are published to lock-free readers (view).
+	return true
 }
 
 func (p *intervalCachePartition) cacheEntryInsert(fce *intervalCacheEntry, kv KV, idx int) {
 	slotWasValid := fce.slotValid
 	oldBaseHLC := fce.baseHLC
-	if p.cow() {
+	if idx == fce.count {
+		// Past every published row: in place.
+		fce.kvs = append(fce.kvs[:fce.count], kv)
+	} else if p.cow() {
 		kvs := make([]KV, fce.count+1)
 		copy(kvs, fce.kvs[:idx])
 		kvs[idx] = kv
@@ -695,6 +748,7 @@ func (p *intervalCachePartition) cacheEntryInsert(fce *intervalCacheEntry, kv KV
 	approx := kvSizeApprox(&kv)
 	fce.size += approx
 	fce.count++
+	fce.publish()
 	if slotWasValid && fce.count > 1 && kv.Hlc >= oldBaseHLC {
 		fce.slotSize += slottedKVEncodedSize(kv, oldBaseHLC)
 	} else {
@@ -716,6 +770,7 @@ func (p *intervalCachePartition) cacheEntryReplace(fce *intervalCacheEntry, kv K
 	diff := newSz - oldSz
 	fce.size += diff
 	fce.slotValid = false
+	fce.publish()
 	p.mu.Lock()
 	p.size += int64(diff)
 	p.mu.Unlock()
@@ -727,6 +782,7 @@ func (p *intervalCachePartition) replaceEntryContents(fce *intervalCacheEntry, k
 	fce.count = len(kvs)
 	fce.size = size
 	fce.slotValid = false
+	fce.publish()
 	p.mu.Lock()
 	p.size += int64(diff)
 	p.mu.Unlock()
@@ -765,6 +821,7 @@ func (p *intervalCachePartition) cacheEntryDelete(fce *intervalCacheEntry, idx i
 	fce.size -= sz
 	fce.count--
 	fce.slotValid = false
+	fce.publish()
 	p.mu.Lock()
 	p.size -= int64(sz)
 	p.mu.Unlock()
