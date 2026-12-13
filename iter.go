@@ -36,17 +36,21 @@ const iterPreFetchKeyCount = 512 // 512
 // Instead of re-seeking from the root on every Next(), it maintains a pointer
 // to the current leaf node, anchor index, and position within the cached interval.
 type flexCursor struct {
-	node       *memSparseIndexTreeNode // current leaf in sparse index tree
-	anchorIdx  int                     // index within node.anchors[]
-	shift      int64                   // accumulated shift for this node
-	fce        *intervalCacheEntry     // currently loaded interval cache entry
-	partition  *intervalCachePartition // partition owning fce (for release)
-	kvIdx      int                     // position within fce.kvs[]
-	positioned bool                    // true if cursor has a valid position
+	node      *memSparseIndexTreeNode // current leaf in sparse index tree
+	anchorIdx int                     // index within node.anchors[]
+	shift     int64                   // accumulated shift for this node
+	fce       *intervalCacheEntry     // currently loaded interval cache entry
+	partition *intervalCachePartition // partition owning fce (for release)
+	kvIdx     int                     // position within rows
+	// rows: the current interval's rows, never written while the cursor
+	// has them (fce's kvs[:count] when it was positioned).
+	rows       []KV
+	positioned bool // true if cursor has a valid position
 }
 
 // release drops the reference on the currently held cache entry.
 func (fc *flexCursor) release() {
+	fc.rows = nil
 	if fc.fce != nil && fc.partition != nil {
 		fc.partition.releaseEntry(fc.fce)
 		fc.fce = nil
@@ -276,26 +280,26 @@ func (it *Iter) lowerExit(took bool) {
 // them all. Caller holds a read stripe.
 func (it *Iter) noteLowerPlace() {
 	fc := &it.fc
-	if !fc.positioned || fc.fce == nil {
+	if !fc.positioned || fc.rows == nil {
 		it.lpOK = false
 		return
 	}
-	n := fc.fce.count
+	n := len(fc.rows)
 	if n == 0 {
 		return // keep the last place
 	}
 	it.lpOK, it.lpRev = true, it.dir < 0
 	switch {
 	case !it.lpRev && fc.kvIdx < n:
-		it.lpKey, it.lpStrict = fc.fce.kvs[max(fc.kvIdx, 0)].Key, false
+		it.lpKey, it.lpStrict = fc.rows[max(fc.kvIdx, 0)].Key, false
 	case !it.lpRev:
-		it.lpKey, it.lpStrict = fc.fce.kvs[n-1].Key, true
+		it.lpKey, it.lpStrict = fc.rows[n-1].Key, true
 	case fc.kvIdx >= 0 && fc.kvIdx < n:
-		it.lpKey, it.lpStrict = fc.fce.kvs[fc.kvIdx].Key, false
+		it.lpKey, it.lpStrict = fc.rows[fc.kvIdx].Key, false
 	case fc.kvIdx < 0:
-		it.lpKey, it.lpStrict = fc.fce.kvs[0].Key, true
+		it.lpKey, it.lpStrict = fc.rows[0].Key, true
 	default:
-		it.lpKey, it.lpStrict = fc.fce.kvs[n-1].Key, false
+		it.lpKey, it.lpStrict = fc.rows[n-1].Key, false
 	}
 }
 
@@ -434,10 +438,10 @@ func (it *Iter) prefetchFillFrom(nSpans int) {
 	total := 0
 
 	for total < iterPreFetchKeyCount && nSpans < maxPrefetchSpans {
-		if !it.fc.positioned || it.fc.fce == nil {
+		if !it.fc.positioned || it.fc.rows == nil {
 			break
 		}
-		count := it.fc.fce.count
+		count := len(it.fc.rows)
 		idx := it.fc.kvIdx
 		if idx >= count {
 			if err := it.db.flexCursorNextInterval(&it.fc); err != nil {
@@ -454,7 +458,7 @@ func (it *Iter) prefetchFillFrom(nSpans int) {
 		}
 
 		it.pfSpans[nSpans] = prefetchSpan{
-			kvs: it.fc.fce.kvs[:count], // BCE hint: pre-sliced
+			kvs: it.fc.rows[:count], // BCE hint: pre-sliced
 			pos: idx,
 			end: idx + n,
 		}
@@ -538,7 +542,7 @@ func (it *Iter) currentValueBytes(src []byte) []byte {
 
 // flexCursorSeekGE positions the flexCursor at the first KV >= target in FlexSpace.
 // If strict is true, skips exact matches. The cursor holds a refcounted cache entry;
-// callers read the KV directly from fc.fce.kvs[fc.kvIdx] (zero-copy).
+// callers read the KV directly from fc.rows[fc.kvIdx] (zero-copy).
 // Caller must hold topMutRW.RLock().
 func (db *FlexDB) flexCursorSeekGE(fc *flexCursor, target string, strict bool) error {
 	fc.release()
@@ -607,6 +611,7 @@ func (db *FlexDB) flexCursorSeekGE(fc *flexCursor, target string, strict bool) e
 			fc.anchorIdx = anchorIdx
 			fc.shift = shift
 			fc.fce = fce
+			fc.rows = fce.kvs[:fce.count:fce.count]
 			fc.partition = partition
 			fc.kvIdx = idx
 			fc.positioned = true
@@ -619,7 +624,7 @@ func (db *FlexDB) flexCursorSeekGE(fc *flexCursor, target string, strict bool) e
 }
 
 // flexCursorAdvance moves the flexCursor to the next position.
-// After calling, check fc.positioned and read fc.fce.kvs[fc.kvIdx] directly.
+// After calling, check fc.positioned and read fc.rows[fc.kvIdx] directly.
 // Caller must hold topMutRW.RLock().
 func (db *FlexDB) flexCursorAdvance(fc *flexCursor) error {
 	if !fc.positioned {
@@ -628,7 +633,7 @@ func (db *FlexDB) flexCursorAdvance(fc *flexCursor) error {
 
 	// Try next entry in current interval - the common fast path (no alloc, no function call overhead)
 	fc.kvIdx++
-	if fc.fce != nil && fc.kvIdx < fc.fce.count {
+	if fc.rows != nil && fc.kvIdx < len(fc.rows) {
 		return nil // still in same interval, zero-copy
 	}
 
@@ -640,6 +645,7 @@ func (db *FlexDB) flexCursorAdvance(fc *flexCursor) error {
 // Caller must hold topMutRW.RLock().
 func (db *FlexDB) flexCursorNextInterval(fc *flexCursor) error {
 	// Inline release - skip nil checks since callers ensure fce is set.
+	fc.rows = nil
 	if fc.fce != nil {
 		fc.partition.releaseEntry(fc.fce)
 		fc.fce = nil
@@ -698,6 +704,7 @@ func (db *FlexDB) flexCursorNextInterval(fc *flexCursor) error {
 				fc.anchorIdx = anchorIdx
 				fc.shift = shift
 				fc.fce = fce
+				fc.rows = fce.kvs[:fce.count:fce.count]
 				fc.partition = partition
 				fc.kvIdx = 0
 				return nil
@@ -724,6 +731,7 @@ func (db *FlexDB) flexCursorNextInterval(fc *flexCursor) error {
 		fc.anchorIdx = anchorIdx
 		fc.shift = shift
 		fc.fce = fce
+		fc.rows = fce.kvs[:fce.count:fce.count]
 		fc.partition = partition
 		fc.kvIdx = 0
 		return nil
@@ -734,7 +742,7 @@ func (db *FlexDB) flexCursorNextInterval(fc *flexCursor) error {
 
 // flexCursorSeekLE positions the flexCursor at the last KV <= target in FlexSpace.
 // If strict is true, skips exact matches. The cursor holds a refcounted cache entry;
-// callers read the KV directly from fc.fce.kvs[fc.kvIdx] (zero-copy).
+// callers read the KV directly from fc.rows[fc.kvIdx] (zero-copy).
 // Caller must hold topMutRW.RLock().
 func (db *FlexDB) flexCursorSeekLE(fc *flexCursor, target string, strict bool) error {
 	fc.release()
@@ -826,6 +834,7 @@ func (db *FlexDB) flexCursorSeekLE(fc *flexCursor, target string, strict bool) e
 			fc.anchorIdx = anchorIdx
 			fc.shift = shift
 			fc.fce = fce
+			fc.rows = fce.kvs[:fce.count:fce.count]
 			fc.partition = partition
 			fc.kvIdx = idx
 			fc.positioned = true
@@ -838,7 +847,7 @@ func (db *FlexDB) flexCursorSeekLE(fc *flexCursor, target string, strict bool) e
 }
 
 // flexCursorRetreat moves the flexCursor to the previous position.
-// After calling, check fc.positioned and read fc.fce.kvs[fc.kvIdx] directly.
+// After calling, check fc.positioned and read fc.rows[fc.kvIdx] directly.
 // Caller must hold topMutRW.RLock().
 func (db *FlexDB) flexCursorRetreat(fc *flexCursor) error {
 	if !fc.positioned {
@@ -859,6 +868,7 @@ func (db *FlexDB) flexCursorRetreat(fc *flexCursor) error {
 // Caller must hold topMutRW.RLock().
 func (db *FlexDB) flexCursorPrevInterval(fc *flexCursor) error {
 	// Inline release - skip nil checks since callers ensure fce is set.
+	fc.rows = nil
 	if fc.fce != nil {
 		fc.partition.releaseEntry(fc.fce)
 		fc.fce = nil
@@ -914,6 +924,7 @@ func (db *FlexDB) flexCursorPrevInterval(fc *flexCursor) error {
 		fc.anchorIdx = anchorIdx
 		fc.shift = shift
 		fc.fce = fce
+		fc.rows = fce.kvs[:fce.count:fce.count]
 		fc.partition = partition
 		fc.kvIdx = fce.count - 1
 		return nil
@@ -959,10 +970,10 @@ func (it *Iter) prefetchFillFlexSpaceReverse() {
 	total := 0
 
 	for total < iterPreFetchKeyCount && nSpans < maxPrefetchSpans {
-		if !it.fc.positioned || it.fc.fce == nil {
+		if !it.fc.positioned || it.fc.rows == nil {
 			break
 		}
-		count := it.fc.fce.count
+		count := len(it.fc.rows)
 		idx := it.fc.kvIdx
 		if idx < 0 {
 			if err := it.db.flexCursorPrevInterval(&it.fc); err != nil {
@@ -979,13 +990,13 @@ func (it *Iter) prefetchFillFlexSpaceReverse() {
 		}
 		endIdx := idx - n // one below the last entry we'll serve
 
-		if count > len(it.fc.fce.kvs) {
+		if count > len(it.fc.rows) {
 			break // safety
 		}
 		it.pfSpans[nSpans] = prefetchSpan{
-			kvs: it.fc.fce.kvs[:count], // BCE hint
-			pos: idx,                   // start high (first to serve = highest key)
-			end: endIdx,                // lower sentinel (pos > end means more entries)
+			kvs: it.fc.rows[:count], // BCE hint
+			pos: idx,                // start high (first to serve = highest key)
+			end: endIdx,             // lower sentinel (pos > end means more entries)
 		}
 		nSpans++
 		total += n
@@ -1063,8 +1074,8 @@ func (it *Iter) mergedSeekGE(target string, strict bool, x bool) (kv *KV, found 
 
 		// FlexSpace: use stateful cursor
 		it.positionFlexCursorForSeek(target, strict)
-		if it.fc.positioned && it.fc.fce != nil && it.fc.kvIdx < it.fc.fce.count {
-			fkv := it.fc.fce.kvs[it.fc.kvIdx]
+		if it.fc.positioned && it.fc.rows != nil && it.fc.kvIdx < len(it.fc.rows) {
+			fkv := it.fc.rows[it.fc.kvIdx]
 			candidates[1] = KV{Key: fkv.Key, Value: fkv.Value, Vptr: fkv.Vptr, Hlc: fkv.Hlc}
 			have[1] = true
 		}
@@ -1139,9 +1150,9 @@ func (it *Iter) mergedResult(key string, best *KV) *KV {
 func (it *Iter) flexSpaceOnlySeekGE(target string, strict bool) (kv *KV, found bool) {
 	it.positionFlexCursorForSeek(target, strict)
 
-	for it.fc.positioned && it.fc.fce != nil && it.fc.kvIdx < it.fc.fce.count {
+	for it.fc.positioned && it.fc.rows != nil && it.fc.kvIdx < len(it.fc.rows) {
 		// Read directly from cache entry - zero-copy reference
-		kv = &it.fc.fce.kvs[it.fc.kvIdx]
+		kv = &it.fc.rows[it.fc.kvIdx]
 
 		// Advance cursor position for next call (inline, no dupBytes)
 		if err := it.db.flexCursorAdvance(&it.fc); err != nil {
@@ -1172,8 +1183,8 @@ func (it *Iter) flexSpaceOnlySeekGE(target string, strict bool) (kv *KV, found b
 func (it *Iter) flexSpaceOnlySeekLE(target string, strict bool) (kv *KV, found bool) {
 	it.positionFlexCursorForSeekLE(target, strict)
 
-	for it.fc.positioned && it.fc.fce != nil && it.fc.kvIdx >= 0 && it.fc.kvIdx < it.fc.fce.count {
-		kv = &it.fc.fce.kvs[it.fc.kvIdx]
+	for it.fc.positioned && it.fc.rows != nil && it.fc.kvIdx >= 0 && it.fc.kvIdx < len(it.fc.rows) {
+		kv = &it.fc.rows[it.fc.kvIdx]
 
 		if err := it.db.flexCursorRetreat(&it.fc); err != nil {
 			iterIOPanic(err)
@@ -1196,10 +1207,10 @@ func (it *Iter) flexSpaceOnlySeekLE(target string, strict bool) (kv *KV, found b
 
 // positionFlexCursorForSeek ensures the FlexSpace cursor is at or past the target.
 func (it *Iter) positionFlexCursorForSeek(target string, strict bool) {
-	if !it.fc.positioned || it.fc.fce == nil || it.fc.kvIdx >= it.fc.fce.count {
+	if !it.fc.positioned || it.fc.rows == nil || it.fc.kvIdx >= len(it.fc.rows) {
 		return
 	}
-	fkv := it.fc.fce.kvs[it.fc.kvIdx]
+	fkv := it.fc.rows[it.fc.kvIdx]
 	if fkv.Key > target || (fkv.Key == target && !strict) {
 		return // cursor is already past target
 	}
@@ -1209,14 +1220,14 @@ func (it *Iter) positionFlexCursorForSeek(target string, strict bool) {
 
 // positionFlexCursorForSeekLE ensures the FlexSpace cursor is at or before the target.
 func (it *Iter) positionFlexCursorForSeekLE(target string, strict bool) {
-	if !it.fc.positioned || it.fc.fce == nil || it.fc.kvIdx < 0 || it.fc.kvIdx >= it.fc.fce.count {
+	if !it.fc.positioned || it.fc.rows == nil || it.fc.kvIdx < 0 || it.fc.kvIdx >= len(it.fc.rows) {
 		return
 	}
 	// Empty target means "start from the last key" for descending seeks.
 	if target == "" {
 		return
 	}
-	fkv := it.fc.fce.kvs[it.fc.kvIdx]
+	fkv := it.fc.rows[it.fc.kvIdx]
 	if fkv.Key < target || (fkv.Key == target && !strict) {
 		return // cursor is already before target
 	}
@@ -1228,8 +1239,8 @@ func (it *Iter) positionFlexCursorForSeekLE(target string, strict bool) {
 // If strict, past keys > target; otherwise past keys >= target.
 func (it *Iter) advanceFlexCursorPast(target string, strict bool) {
 	for it.fc.positioned {
-		if it.fc.fce != nil && it.fc.kvIdx < it.fc.fce.count {
-			fkv := it.fc.fce.kvs[it.fc.kvIdx]
+		if it.fc.rows != nil && it.fc.kvIdx < len(it.fc.rows) {
+			fkv := it.fc.rows[it.fc.kvIdx]
 			if fkv.Key > target || (fkv.Key == target && !strict) {
 				return
 			}
@@ -1246,8 +1257,8 @@ func (it *Iter) advanceFlexCursorPast(target string, strict bool) {
 // If strict, to keys < target; otherwise to keys <= target.
 func (it *Iter) retreatFlexCursorBefore(target string, strict bool) {
 	for it.fc.positioned {
-		if it.fc.fce != nil && it.fc.kvIdx >= 0 {
-			fkv := it.fc.fce.kvs[it.fc.kvIdx]
+		if it.fc.rows != nil && it.fc.kvIdx >= 0 {
+			fkv := it.fc.rows[it.fc.kvIdx]
 			if fkv.Key < target || (fkv.Key == target && !strict) {
 				return
 			}
@@ -1290,8 +1301,8 @@ func (it *Iter) mergedSeekLE(target string, strict bool, x bool) (kv *KV, found 
 
 		// FlexSpace: use stateful cursor
 		it.positionFlexCursorForSeekLE(target, strict)
-		if it.fc.positioned && it.fc.fce != nil && it.fc.kvIdx >= 0 && it.fc.kvIdx < it.fc.fce.count {
-			fkv := it.fc.fce.kvs[it.fc.kvIdx]
+		if it.fc.positioned && it.fc.rows != nil && it.fc.kvIdx >= 0 && it.fc.kvIdx < len(it.fc.rows) {
+			fkv := it.fc.rows[it.fc.kvIdx]
 			candidates[1] = KV{Key: fkv.Key, Value: fkv.Value, Vptr: fkv.Vptr, Hlc: fkv.Hlc}
 			have[1] = true
 		}
@@ -1429,7 +1440,7 @@ func (it *Iter) spanPeek() *KV {
 			sp.kvs = nil
 			it.pfSpanIdx++
 		}
-		if !it.fc.positioned || it.fc.fce == nil {
+		if !it.fc.positioned || it.fc.rows == nil {
 			return nil
 		}
 		it.prefetchFillFlexSpaceOnly()
@@ -1544,15 +1555,15 @@ func (it *Iter) Next() {
 			// Try quick inline refill: if the flex cursor still has entries
 			// in the current interval, create a new span without calling
 			// prefetchFillFlexSpaceOnly.
-			if it.fc.fce != nil && it.fc.kvIdx < it.fc.fce.count {
-				count := it.fc.fce.count
+			if it.fc.rows != nil && it.fc.kvIdx < len(it.fc.rows) {
+				count := len(it.fc.rows)
 				idx := it.fc.kvIdx
 				n := count - idx
 				if n > iterPreFetchKeyCount {
 					n = iterPreFetchKeyCount
 				}
 				it.pfSpans[0] = prefetchSpan{
-					kvs: it.fc.fce.kvs[:count],
+					kvs: it.fc.rows[:count],
 					pos: idx,
 					end: idx + n,
 				}
@@ -1593,15 +1604,15 @@ func (it *Iter) Next() {
 			// Inline single-interval refill: if the cursor still has entries
 			// in its current interval, create a span directly without calling
 			// prefetchFillFlexSpaceOnly (avoids function call + loop overhead).
-			if it.fc.fce != nil && it.fc.kvIdx < it.fc.fce.count {
-				count := it.fc.fce.count
+			if it.fc.rows != nil && it.fc.kvIdx < len(it.fc.rows) {
+				count := len(it.fc.rows)
 				idx := it.fc.kvIdx
 				n := count - idx
 				if n > iterPreFetchKeyCount {
 					n = iterPreFetchKeyCount
 				}
 				it.pfSpans[0] = prefetchSpan{
-					kvs: it.fc.fce.kvs[:count],
+					kvs: it.fc.rows[:count],
 					pos: idx,
 					end: idx + n,
 				}
@@ -1698,8 +1709,8 @@ func (it *Iter) Prev() {
 				return
 			}
 			// Spans exhausted. Try quick inline refill from the current interval.
-			if it.fc.fce != nil && it.fc.kvIdx >= 0 && it.fc.kvIdx < it.fc.fce.count {
-				count := it.fc.fce.count
+			if it.fc.rows != nil && it.fc.kvIdx >= 0 && it.fc.kvIdx < len(it.fc.rows) {
+				count := len(it.fc.rows)
 				idx := it.fc.kvIdx
 				n := idx + 1
 				if n > iterPreFetchKeyCount {
@@ -1707,7 +1718,7 @@ func (it *Iter) Prev() {
 				}
 				endIdx := idx - n
 				it.pfSpans[0] = prefetchSpan{
-					kvs: it.fc.fce.kvs[:count],
+					kvs: it.fc.rows[:count],
 					pos: idx,
 					end: endIdx,
 				}
@@ -1744,8 +1755,8 @@ func (it *Iter) Prev() {
 		// Cursor still valid. Try prefetch refill on the FlexSpace-only fast path.
 		if it.memEmpty() {
 			// Inline single-interval refill, mirroring the Next() fast path.
-			if it.fc.fce != nil && it.fc.kvIdx >= 0 && it.fc.kvIdx < it.fc.fce.count {
-				count := it.fc.fce.count
+			if it.fc.rows != nil && it.fc.kvIdx >= 0 && it.fc.kvIdx < len(it.fc.rows) {
+				count := len(it.fc.rows)
 				idx := it.fc.kvIdx
 				n := idx + 1
 				if n > iterPreFetchKeyCount {
@@ -1753,7 +1764,7 @@ func (it *Iter) Prev() {
 				}
 				endIdx := idx - n
 				it.pfSpans[0] = prefetchSpan{
-					kvs: it.fc.fce.kvs[:count],
+					kvs: it.fc.rows[:count],
 					pos: idx,
 					end: endIdx,
 				}
@@ -1795,8 +1806,8 @@ func (it *Iter) Prev() {
 	it.initFlexCursorSeekLE(curKey)
 
 	// Position cursor before curKey (strict < curKey).
-	if it.fc.positioned && it.fc.fce != nil && it.fc.kvIdx >= 0 {
-		fkv := it.fc.fce.kvs[it.fc.kvIdx]
+	if it.fc.positioned && it.fc.rows != nil && it.fc.kvIdx >= 0 {
+		fkv := it.fc.rows[it.fc.kvIdx]
 		if fkv.Key >= curKey {
 			// Cursor is at or past curKey; retreat past it.
 			it.retreatFlexCursorBefore(curKey, true)
@@ -2114,7 +2125,7 @@ func (it *Iter) scatterExtend(gen int64) {
 	it.sc.toEnd = false // once per batch
 	db := it.db
 	if it.snapshotHLC == 0 || it.snapshotHLC != it.clock() || (!it.memMerge && !it.memEmpty()) ||
-		!it.fc.positioned || it.fc.fce == nil {
+		!it.fc.positioned || it.fc.rows == nil {
 		return // the spans are not to be extended (see Next)
 	}
 	var gmc *memCursors
