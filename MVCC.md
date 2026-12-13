@@ -592,6 +592,18 @@ installed and dropped, and maintenance finishes (section 12).
   that later writers find themselves covered; and one scanner at a time,
   the others spinning on `visible`, which was slower (2.69M/s).
 
+  Per Put with one writer (CPU profiles, convoy row 1,0; mvcc 2.18M/s,
+  master 2.93M/s, so about 460ns against 340ns): `setHV` 170ns against
+  `setH` 84ns, of which about 50ns is keeping the old version (a build
+  that keeps none runs 2.45M/s); the lookup `findSlotByString` +25ns;
+  `endWrite` +26ns (the reservation clear and the floor check);
+  `commitWait` 24ns, its scan of the W slots with nobody to wait for;
+  `beginWrite` and `lockWrite` +20ns; the memtable's `spinLock` and
+  `raise` +16ns. Merging `hashes`, `nextSameHash` and `prevOf` into one
+  16-byte slot record, so that the chain head sits on a line the lookup
+  has already fetched, changed nothing measurable: the stall attributed
+  to the `prevOf` store is the 80-byte `olds` write before it.
+
   End to end the gap is small. `yogabench ycsb`, 16 threads, 1M keys,
   zipf, single runs (Mops, mvcc against master): fill 1.38 / 1.62,
   A 0.86 / 0.92, B 1.30 / 1.34, C 1.60 / 1.61, D 2.00 / 2.10,
