@@ -201,6 +201,9 @@ func (db *FlexDB) rotatePrepare() (*memtable, error) {
 	db.spare = nil
 	if nm == nil {
 		nm = newMemtableWithKind(fd, db.cfg.MemtableKind)
+		// Until readers take snapshots (MVCC.md, step 3), every
+		// snapshot is at or above the watermark.
+		nm.verFloor = &db.mvcc.visible
 	} else {
 		nm.memWalFD = fd
 	}

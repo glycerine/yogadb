@@ -18,10 +18,12 @@ import (
 // in HLC order: the record is encoded outside the MEMWAL mutex, which is
 // held only to copy it into the buffer.
 //
-// For the keyStable kind the key lock is the sub-table's mutex. The
-// wormhole kind locks itself against its readers, but its insert is not
-// safe for more than one writer at a time, so it has one key lock for all
-// keys: its writers take turns, beside its readers.
+// For the keyStable kind the key lock is the sub-table's keyMu, and the
+// insert itself takes the sub-table's structure mutex, ks.mu, which is all
+// a point read takes (memShard). The wormhole kind locks itself against
+// its readers, but its insert is not safe for more than one writer at a
+// time, so it has one key lock for all keys: its writers take turns,
+// beside its readers.
 
 // memWriteSlot is what the concurrent writers of one key partition keep.
 // Its fields other than mu are guarded by the partition's key lock, and
@@ -42,7 +44,7 @@ func memHash(key string) uint64 { return xxhash.Sum64String(key) }
 // keyLock returns the lock that orders the writes of the key with hash h.
 func (m *memtable) keyLock(h uint64) *sync.Mutex {
 	if m.kind == MemtableKeyStable {
-		return &m.shards[memShardOf(h)].ks.mu
+		return &m.shards[memShardOf(h)].keyMu
 	}
 	return &m.wslots[0].mu
 }
@@ -50,7 +52,7 @@ func (m *memtable) keyLock(h uint64) *sync.Mutex {
 // getKeyLocked is get for a caller that holds the key lock.
 func (m *memtable) getKeyLocked(key string, h uint64) (KV, bool) {
 	if m.kind == MemtableKeyStable {
-		return m.shards[memShardOf(h)].ks.getH(key, h, true)
+		return m.shards[memShardOf(h)].ks.getH(key, h, false)
 	}
 	return m.wh.Get(key, false)
 }
@@ -58,16 +60,21 @@ func (m *memtable) getKeyLocked(key string, h uint64) (KV, bool) {
 // putKeyLocked is put for a caller that holds the key lock.
 func (m *memtable) putKeyLocked(kv KV, h uint64) (old KV, replaced bool) {
 	i := memShardOf(h)
+	var d int64
 	if m.kind == MemtableKeyStable {
-		old, replaced = m.shards[i].ks.setH(kv, h, true)
+		// The key lock keeps other writers out; ks.mu, the point
+		// readers.
+		var freed int
+		old, replaced, freed = m.shards[i].ks.setHV(kv, h, false, m.floorHLC())
+		d -= int64(freed)
 		if !replaced && !m.ordDirty.Load() {
 			m.ordDirty.Store(true)
 		}
 	} else {
 		old, replaced = m.wh.Put(kv, false)
 	}
-	d := int64(kvSizeApprox(&kv))
-	if replaced {
+	d += int64(kvSizeApprox(&kv))
+	if replaced && m.kind != MemtableKeyStable { // keyStable keeps it
 		d -= int64(kvSizeApprox(&old))
 	}
 	sl := &m.wslots[i]

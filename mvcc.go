@@ -28,7 +28,13 @@ import (
 type mvccState struct {
 	visible atomic.Int64
 	_       [56]byte
-	pend    []paddedInt64 // one per write stripe; 0 = none
+	// publishing is set by the one writer computing the watermark; the
+	// others waiting watch visible rather than all scan the reservations
+	// at once. It is read before it is swapped, so the waiters share its
+	// cache line until it changes.
+	publishing atomic.Bool
+	_          [63]byte
+	pend       []paddedInt64 // one per write stripe; 0 = none
 }
 
 type paddedInt64 struct {
@@ -86,13 +92,23 @@ func (db *FlexDB) publishAllVisible() {
 // microseconds it holds its stripe.
 func (db *FlexDB) commitWait(h HLC) {
 	for spins := 0; db.visibleHLC() < h; spins++ {
-		db.publishVisible()
-		if db.visibleHLC() >= h {
-			return
+		if p := &db.mvcc.publishing; !p.Load() && p.CompareAndSwap(false, true) {
+			db.publishVisible()
+			p.Store(false)
+			if db.visibleHLC() >= h {
+				return
+			}
 		}
-		if spins < 50 {
+		// The wait is for a write in flight, a few hundred nanoseconds:
+		// spin on visible first. runtime.Gosched here would take the
+		// scheduler's lock on every turn, which costs more than the wait.
+		switch {
+		case spins < 200:
+			for j := 0; j < 20 && db.visibleHLC() < h; j++ {
+			}
+		case spins < 300:
 			runtime.Gosched()
-		} else {
+		default:
 			time.Sleep(5 * time.Microsecond)
 		}
 	}

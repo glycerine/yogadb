@@ -1,0 +1,130 @@
+package yogadb
+
+import (
+	"testing"
+	"time"
+)
+
+// The multi-version memtable of MVCC.md, section 3.2.
+
+// TestKeyStableVersionsAt: an overwrite keeps the version it replaces, and
+// a read at snapshot S finds the newest version at or below S.
+func TestKeyStableVersionsAt(t *testing.T) {
+	s := newKeyStable(4)
+	put := func(key, val string, h HLC) {
+		s.set(KV{Key: key, Value: []byte(val), Hlc: h}, true)
+	}
+	put("a", "a10", 10)
+	put("b", "b15", 15)
+	put("a", "a20", 20)
+	put("a", "a30", 30)
+
+	cases := []struct {
+		key   string
+		S     HLC
+		want  string
+		found bool
+	}{
+		{"a", 5, "", false},
+		{"a", 10, "a10", true},
+		{"a", 19, "a10", true},
+		{"a", 20, "a20", true},
+		{"a", 29, "a20", true},
+		{"a", 30, "a30", true},
+		{"a", 1 << 40, "a30", true},
+		{"b", 14, "", false},
+		{"b", 15, "b15", true},
+		{"c", 100, "", false},
+	}
+	for _, c := range cases {
+		kv, found := s.getAt(c.key, c.S, true)
+		if found != c.found || (found && string(kv.Value) != c.want) {
+			t.Fatalf("getAt(%q, %d) = %q, %v; want %q, %v", c.key, c.S, kv.Value, found, c.want, c.found)
+		}
+	}
+	// The newest version is what get returns.
+	if kv, _ := s.get("a", true); string(kv.Value) != "a30" {
+		t.Fatalf("get(a) = %q", kv.Value)
+	}
+	// clear forgets the old versions too.
+	s.clear(true)
+	put("a", "a40", 40)
+	if _, found := s.getAt("a", 35, true); found {
+		t.Fatal("old version survived clear")
+	}
+}
+
+// TestGetNotBlockedByKeyLock: a Get does not wait for a writer that holds
+// its key's lock, which a Merge holds across its callback and a VLOG fsync.
+func TestGetNotBlockedByKeyLock(t *testing.T) {
+	db, err := OpenFlexDB(t.TempDir(), &Config{OmitMemWalFsync: true})
+	panicOn(err)
+	defer db.Close()
+	db.AllowReads()
+	_, err = db.Put("k", []byte("v1"), 0)
+	panicOn(err)
+
+	mu := db.mt.keyLock(memHash("k"))
+	mu.Lock()
+	done := make(chan []byte, 1)
+	go func() {
+		v, _, _, _, err := db.Get("k")
+		panicOn(err)
+		done <- v
+	}()
+	select {
+	case v := <-done:
+		mu.Unlock()
+		if string(v) != "v1" {
+			t.Fatalf("Get = %q", v)
+		}
+	case <-time.After(2 * time.Second):
+		mu.Unlock()
+		<-done
+		t.Fatal("Get waited for the key lock")
+	}
+}
+
+// TestKeyStableVersionsFloor: when the version an overwrite replaces is at
+// or below the floor (every snapshot is at or above it), the older ones are
+// dropped and the slot's old-version entry is reused.
+func TestKeyStableVersionsFloor(t *testing.T) {
+	s := newKeyStable(4)
+	put := func(val string, h, floor HLC) int {
+		_, _, freed := s.setHV(KV{Key: "a", Value: []byte(val), Hlc: h}, memHash("a"), true, floor)
+		return freed
+	}
+	put("a10", 10, 0)
+	put("a20", 20, 0) // floor 0 keeps everything
+	if len(s.olds) != 1 {
+		t.Fatalf("olds = %d", len(s.olds))
+	}
+	// A reader below 20 may exist (floor 15): keep a10 too.
+	put("a30", 30, 15)
+	if len(s.olds) != 2 {
+		t.Fatalf("olds = %d", len(s.olds))
+	}
+	if kv, ok := s.getAt("a", 12, true); !ok || string(kv.Value) != "a10" {
+		t.Fatalf("getAt(12) = %q %v", kv.Value, ok)
+	}
+	// Every snapshot is now at or above 30: a40 replaces a30, which is
+	// all any reader can want besides a40.
+	if freed := put("a40", 40, 30); freed == 0 {
+		t.Fatal("nothing freed")
+	}
+	if len(s.olds) != 2 {
+		t.Fatalf("olds grew to %d", len(s.olds))
+	}
+	for i := 0; i < 100; i++ {
+		put("ax", HLC(50+i), HLC(49+i))
+	}
+	if len(s.olds) != 2 {
+		t.Fatalf("olds grew to %d", len(s.olds))
+	}
+	if kv, ok := s.getAt("a", 148, true); !ok || string(kv.Value) != "ax" || kv.Hlc != 148 {
+		t.Fatalf("getAt(148) = %q %v %v", kv.Value, kv.Hlc, ok)
+	}
+	if _, ok := s.getAt("a", 20, true); ok {
+		t.Fatal("dropped version still found")
+	}
+}

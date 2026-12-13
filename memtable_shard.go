@@ -37,8 +37,13 @@ const (
 	memShardCount = 1 << memShardBits
 )
 
-// memShard is one sub-table. Its mutex is ks.mu.
+// memShard is one sub-table. Two mutexes: keyMu orders the sub-table's
+// concurrent writers (the key lock, rule O1), and a writer holds it across
+// its whole write, MEMWAL append and, for a Merge, VLOG fsync included.
+// ks.mu guards the sub-table's structure, and a writer holds it only to
+// change that, in memory; it is the only one of the two a point read takes.
 type memShard struct {
+	keyMu  sync.Mutex
 	ks     keyStable
 	merged int // slots [0, merged) are in memtable.ord
 }
@@ -86,13 +91,13 @@ func (m *memtable) shardsLen() (n int64) {
 	return n
 }
 
-func (m *memtable) shardsPut(kv KV, x bool) (old KV, replaced bool) {
+func (m *memtable) shardsPut(kv KV, x bool) (old KV, replaced bool, freed int) {
 	h := xxhash.Sum64String(kv.Key)
 	i := memShardOf(h)
 	sh := m.shards[i]
-	old, replaced = sh.ks.setH(kv, h, x)
+	old, replaced, freed = sh.ks.setHV(kv, h, x, m.floorHLC())
 	if replaced || m.ordDirty.Load() {
-		return old, replaced
+		return old, replaced, freed
 	}
 	// A new key, and ord has every other key. A writer with exclusive
 	// access (a Batch commit, most of all) adds a key that comes after
@@ -102,10 +107,10 @@ func (m *memtable) shardsPut(kv KV, x bool) (old KV, replaced bool) {
 	if x && sh.merged == slot && (len(m.ord) == 0 || m.ordKey(m.ord[len(m.ord)-1]) < kv.Key) {
 		m.ord = append(m.ord, memOrdEnt{pfx: keyStablePrefix(kv.Key), sh: uint32(i), slot: uint32(slot)})
 		sh.merged = slot + 1
-		return old, replaced
+		return old, replaced, freed
 	}
 	m.ordDirty.Store(true)
-	return old, replaced
+	return old, replaced, freed
 }
 
 // memPutResult is what put returned for one entry of a batch.
@@ -153,6 +158,7 @@ func (m *memtable) putBatchX(puts []KV) []memPutResult {
 		hs[i] = xxhash.Sum64String(puts[i].Key)
 	}
 
+	floor := m.floorHLC()
 	workers := min(runtime.GOMAXPROCS(0), 8, memShardCount)
 	var size atomic.Int64
 	var wg sync.WaitGroup
@@ -167,13 +173,11 @@ func (m *memtable) putBatchX(puts []KV) []memPutResult {
 					continue
 				}
 				ks := &m.shards[shi].ks
-				old, replaced := ks.setH(puts[i], hs[i], true)
+				old, replaced, freed := ks.setHV(puts[i], hs[i], true, floor)
 				res[i] = memPutResult{old: old, replaced: replaced}
 				slots[i] = uint32(len(ks.kvs) - 1)
-				d += int64(kvSizeApprox(&puts[i]))
-				if replaced {
-					d -= int64(kvSizeApprox(&old))
-				}
+				// The replaced version is kept (keyStable.olds).
+				d += int64(kvSizeApprox(&puts[i]) - freed)
 			}
 			size.Add(d)
 		}(w)

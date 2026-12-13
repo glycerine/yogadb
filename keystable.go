@@ -145,8 +145,22 @@ type keyStable struct {
 	// by the caller. In this case, we can skip locking mu.
 	mu sync.Mutex
 
+	// The versions a write replaced (MVCC.md, section 3.2). kvs[i] is
+	// slot i's newest version; prevOf[i]-1 indexes olds for the one before
+	// it (0: none), and each old version links to the one before it in
+	// turn. Versions are only appended, so a reader at snapshot S finds
+	// the newest version at or below S by walking back (getAt).
+	olds   []ksOld
+	prevOf []int32 // parallel to kvs
+
 	// does the sorted slice need sorting?
 	sortedDirty bool // at end to avoid messing with other member's alignment
+}
+
+// ksOld is a replaced version of a slot's key.
+type ksOld struct {
+	kv   KV
+	prev int32 // index+1 in olds of the version before this one; 0: none
 }
 
 // A sync.Mutex must not be copied after first use, but we
@@ -191,6 +205,9 @@ func (s *keyStable) clear(x bool) {
 	for i := range s.kvs {
 		s.kvs[i] = KV{}
 	}
+	clear(s.olds)
+	s.olds = s.olds[:0]
+	s.prevOf = s.prevOf[:0]
 	s.sorted = s.sorted[:0]
 	s.sortedLen = 0
 	s.kvs = s.kvs[:0]
@@ -235,6 +252,7 @@ func (s *keyStable) appendKeyCommon(h uint64) (slotIdx int) {
 		s.growSlots()
 	}
 	s.kvs = append(s.kvs, KV{})
+	s.prevOf = append(s.prevOf, 0)
 	s.hashes = append(s.hashes, h)
 	s.nextSameHash = append(s.nextSameHash, -1)
 	if len(s.kvs)*2 > len(s.headmap) {
@@ -264,6 +282,9 @@ func (s *keyStable) growSlots() {
 	hashes := make([]uint64, len(s.hashes), c)
 	copy(hashes, s.hashes)
 	s.hashes = hashes
+	prevOf := make([]int32, len(s.prevOf), c)
+	copy(prevOf, s.prevOf)
+	s.prevOf = prevOf
 	next := make([]int, len(s.nextSameHash), c)
 	copy(next, s.nextSameHash)
 	s.nextSameHash = next
@@ -544,8 +565,20 @@ func (s *keyStable) set(kv KV, x bool) (old KV, replaced bool) {
 	return s.setH(kv, xxhash.Sum64String(kv.Key), x)
 }
 
-// setH is set with the key's hash already computed.
+// setH is set with the key's hash already computed. It keeps every
+// version it replaces.
 func (s *keyStable) setH(kv KV, h uint64, x bool) (old KV, replaced bool) {
+	old, replaced, _ = s.setHV(kv, h, x, 0)
+	return old, replaced
+}
+
+// setHV is setH for a memtable whose readers' snapshots are all at or
+// above floor. When the version it replaces is at or below floor, no
+// reader can want any version older than that one: the slot's old version,
+// if it has one, is reused for it, and freed is the size of the version
+// dropped. So a key overwritten again and again keeps one old version, not
+// all of them, unless some reader's snapshot is older.
+func (s *keyStable) setHV(kv KV, h uint64, x bool, floor HLC) (old KV, replaced bool, freed int) {
 	if !x {
 		spinLock(&s.mu)
 		defer s.mu.Unlock()
@@ -555,12 +588,21 @@ func (s *keyStable) setH(kv KV, h uint64, x bool) (old KV, replaced bool) {
 	//vv("set(): kv.Key='%v' was found='%v'; slotIdx=%v", kv.Key, found, slotIdx)
 	if found {
 		old = s.kvAt(slotIdx)
+		if p := s.prevOf[slotIdx]; p > 0 && floor > 0 && old.Hlc <= floor {
+			// Versions before old are dead; any further back than
+			// olds[p-1] were already unreachable but for it.
+			freed = kvSizeApprox(&s.olds[p-1].kv)
+			s.olds[p-1] = ksOld{kv: old}
+		} else {
+			s.olds = append(s.olds, ksOld{kv: old, prev: p})
+			s.prevOf[slotIdx] = int32(len(s.olds))
+		}
 		s.kvs[slotIdx] = kv
-		return old, true
+		return old, true, freed
 	}
 	slotIdx = s.appendKeyString(kv.Key, h)
 	s.kvs[slotIdx] = kv
-	return KV{}, false
+	return KV{}, false, 0
 }
 
 // external
@@ -583,6 +625,33 @@ func (s *keyStable) getH(key string, h uint64, x bool) (kv KV, found bool) {
 		return
 	}
 	return s.kvAt(slotIdx), true
+}
+
+// getAt returns key's newest version with an HLC at or below S.
+func (s *keyStable) getAt(key string, S HLC, x bool) (kv KV, found bool) {
+	return s.getAtH(key, xxhash.Sum64String(key), S, x)
+}
+
+func (s *keyStable) getAtH(key string, h uint64, S HLC, x bool) (kv KV, found bool) {
+	if !x {
+		spinLock(&s.mu)
+		defer s.mu.Unlock()
+	}
+	slotIdx, found := s.findSlotByString(key, h)
+	if !found {
+		return KV{}, false
+	}
+	if kv = s.kvs[slotIdx]; kv.Hlc <= S {
+		return kv, true
+	}
+	for p := s.prevOf[slotIdx]; p > 0; {
+		o := &s.olds[p-1]
+		if o.kv.Hlc <= S {
+			return o.kv, true
+		}
+		p = o.prev
+	}
+	return KV{}, false
 }
 
 // external

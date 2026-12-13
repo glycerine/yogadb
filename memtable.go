@@ -24,6 +24,11 @@ type memtable struct {
 	wh     *wormhole
 	shards []*memShard
 
+	// verFloor, if set, is at or below every snapshot a reader of this
+	// memtable has or will take: keyStable.setHV drops the versions no
+	// such snapshot can see. Nil keeps every version.
+	verFloor *atomic.Int64
+
 	ordMu    sync.Mutex  // serializes rebuilds of ord by readers
 	ord      []memOrdEnt // every key, in ascending key order
 	ordDirty atomic.Bool // keys were added since ord was built
@@ -192,9 +197,9 @@ func (m *memtable) vtypBytes(vtyp uint64) []byte {
 // (e.g. db.go:165 in Batch.Commit)
 // Returns the previous KV for the same key and whether it was replaced.
 func (m *memtable) put(kv KV, x bool) (KV, bool) {
-	old, replaced := m.putBacking(kv, x)
-	d := int64(kvSizeApprox(&kv))
-	if replaced {
+	old, replaced, freed := m.putBacking(kv, x)
+	d := int64(kvSizeApprox(&kv) - freed)
+	if replaced && m.kind != MemtableKeyStable { // keyStable keeps it
 		d -= int64(kvSizeApprox(&old))
 	}
 	if m.size.Add(d) <= 0 {
@@ -203,15 +208,24 @@ func (m *memtable) put(kv KV, x bool) (KV, bool) {
 	return old, replaced
 }
 
-func (m *memtable) putBacking(kv KV, x bool) (KV, bool) {
+func (m *memtable) floorHLC() HLC {
+	if m.verFloor == nil {
+		return 0
+	}
+	return HLC(m.verFloor.Load())
+}
+
+// putBacking puts kv; freed is as for keyStable.setHV.
+func (m *memtable) putBacking(kv KV, x bool) (old KV, replaced bool, freed int) {
 	switch m.kind {
 	case MemtableWormhole:
-		return m.wh.Put(kv, x)
+		old, replaced = m.wh.Put(kv, x)
+		return old, replaced, 0
 	case MemtableKeyStable:
 		return m.shardsPut(kv, x)
 	default:
 		panicf("invalid memtable kind: %v", m.kind)
-		return KV{}, false
+		return KV{}, false, 0
 	}
 }
 

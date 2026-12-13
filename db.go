@@ -2033,6 +2033,7 @@ func openFlexEngine(path string, cfg Config, fs vfs.FS, passive bool) (*FlexDB, 
 		db.cache.partitions[i].db = db
 	}
 	db.mt = newMemtableWithKind(walFD, cfg.MemtableKind)
+	db.mt.verFloor = &db.mvcc.visible
 	db.installVLOGOrderingHooks()
 	db.mt.memWalBytesWritten = &db.MemWALBytesWritten
 	db.mt.memWalFsyncs = &db.MemWALFsyncs
