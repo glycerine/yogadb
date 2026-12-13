@@ -538,6 +538,50 @@ epoch-reclaimed free list. Readers then take no mutex in the lower layer.
 The flusher is the only writer of these structures, so the copying needs
 no locking among writers.
 
+### 8.1 Step 5 as built: straight to copy-on-write
+
+Tier 1's `lowerMu` would be taken by every Get that misses the memtables,
+cache hit or not, since even a hit starts with the sparse index: one mutex
+line shared by every reader, the convoy step 4 removed from the memtable.
+So step 5 goes to copy-on-write directly, in this order, each part with
+the read stripes still in place until the last:
+
+1. **Interval views.** An interval-cache entry's contents (`kvs`,
+   `count`, `size`) become an immutable view behind an atomic pointer
+   (section 3.5). The flusher builds a new view and publishes it; a
+   reader reads the view it loaded. Appending in place past the old
+   view's `count` stays.
+2. **The sparse index** becomes a persistent tree: immutable anchors and
+   nodes, no parent pointers or leaf links for readers (a reader keeps
+   its own path). The flusher copies the path it changes, publishes the
+   new root, and retires the replaced nodes and anchors. Go's GC frees
+   them; nothing is reused, so retiring needs no grace period.
+3. **The FlexTree**, in its arena: the same path copying, nodes filled
+   from free arena slots, replaced slots retired to limbo with the epoch
+   and reused only after a grace period (`Cow.lean`). The arena slices
+   and the root are published together, so a reader that loaded them
+   walks the arrays it loaded.
+4. **Physical bytes.** Freed FlexSpace blocks and the log buffer are
+   reused only after a grace period (section 7). An interval rewritten
+   in place (`writeDirtyPagesInPlace`) is rewritten only when no reader
+   that could read its old bytes from disk is registered; otherwise it
+   goes to new space.
+5. **No read stripes.** A Get registers, reads the memtables, then the
+   lower layer at the roots it loads. The flusher installs a chunk by
+   publishing new roots, with no sweep. Maintenance holds readers out at
+   the gate (rule X1, step 7) instead of with the stripes.
+
+Proofs: `Split.lean`, `split_lookup_newest`: a reader that found nothing
+visible in its memtables and reads the lower layer any number of steps
+later, with writers, rotations, installs and drops in between, gets the
+newest version at or below its snapshot. `Cow.lean`: a reader walking a
+copy-on-write tree while the writer fills, publishes, retires and
+reclaims never reads a node that is free or refilled (`reads_safe`), and
+reads the tree as published when it loaded the root (`reads_published`).
+Reclaiming in the epoch the grace period ended, retiring a node still
+reachable from the root, or publishing a root with a node not yet
+filled, each breaks the proof.
+
 ## 9. Contention and liveness
 
 - **Readers** never wait (except the maintenance gate). A reader retries
