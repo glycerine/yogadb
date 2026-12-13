@@ -1,6 +1,9 @@
 package yogadb
 
 import (
+	"fmt"
+	"math/rand"
+	"strings"
 	"testing"
 	"time"
 )
@@ -135,5 +138,65 @@ func TestKeyStableVersionsFloor(t *testing.T) {
 	}
 	if _, ok := s.getAt("a", 20, true); ok {
 		t.Fatal("dropped version still found")
+	}
+}
+
+// TestKeyStableVersionsModel: random writes of a few keys, with a floor
+// that rises now and then, against a model that keeps every version. At
+// every snapshot at or above the floor, a read gets what the model has,
+// and freed adds up to the versions the chains no longer hold.
+func TestKeyStableVersionsModel(t *testing.T) {
+	rng := rand.New(rand.NewSource(7))
+	for trial := 0; trial < 50; trial++ {
+		s := newKeyStable(4)
+		var mv mvccState
+		mv.init(1, make([]readStripe, 1))
+		s.mv = &mv
+		type ver struct {
+			hlc HLC
+			val string
+		}
+		model := map[string][]ver{}
+		keys := []string{"a", "b", "c", "d", "e"}
+		var floor HLC
+		held := 0 // bytes of the versions the table holds, by setHV's count
+		for hlc := HLC(1); hlc < 400; hlc++ {
+			if rng.Intn(4) == 0 {
+				floor += HLC(rng.Intn(int(hlc - floor)))
+			}
+			k := keys[rng.Intn(len(keys))]
+			v := fmt.Sprintf("%s%d%s", k, hlc, strings.Repeat("x", rng.Intn(9)))
+			kv := KV{Key: k, Value: []byte(v), Hlc: hlc}
+			_, _, freed := s.setHV(&kv, memHash(k), false, floor)
+			held += kvSizeApprox(&kv) - freed
+			model[k] = append(model[k], ver{hlc, v})
+
+			inChains := 0
+			for _, k := range keys {
+				en, slot := s.findEnt(k, memHash(k))
+				if en == nil {
+					continue
+				}
+				hd := en.head.Load()
+				for e := hd; e > 0; e = s.ver(e).prev.Load() {
+					inChains += kvSizeApprox(s.vkv(e))
+				}
+				for S := floor; S <= hlc; S++ {
+					var want *ver
+					for i := range model[k] {
+						if model[k][i].hlc <= S {
+							want = &model[k][i]
+						}
+					}
+					got, ok := s.slotAt(slot, S, true)
+					if (want != nil) != ok || (ok && string(got.Value) != want.val) {
+						t.Fatalf("trial %d hlc %d key %s S %d (floor %d): got %q %v, want %v", trial, hlc, k, S, floor, got.Value, ok, want)
+					}
+				}
+			}
+			if inChains != held {
+				t.Fatalf("trial %d hlc %d: chains hold %d bytes, writes minus freed %d", trial, hlc, inChains, held)
+			}
+		}
 	}
 }
