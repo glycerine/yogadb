@@ -40,6 +40,24 @@ type dbAnchor struct {
 	unsorted    uint8  // count of unsorted appended KVs
 	partitionID int    // cached cachePartitionID(key), set once at creation
 	fce         *intervalCacheEntry
+
+	// seq counts the cache entries installed for this anchor; loc is
+	// where its page is on disk, for a reader with no lock, published
+	// while it has no entry (lowerMiss; Seq.lean). An entry is installed
+	// before the page can be written, so a write of the page comes after
+	// a bump of seq, and a reader that sees seq move drops what it read.
+	seq atomic.Uint64
+	loc atomic.Pointer[anchorLoc]
+}
+
+// anchorLoc is an anchor's page on disk: its extents, as of seq and the
+// FlexSpace GC generation gcgen.
+type anchorLoc struct {
+	ext      []Offlen
+	psize    uint32
+	unsorted uint8
+	seq      uint64
+	gcgen    uint64
 }
 
 // loadFce atomically loads anchor.fce. Safe for lock-free reads.
@@ -49,6 +67,10 @@ func (a *dbAnchor) loadFce() *intervalCacheEntry {
 
 // storeFce atomically stores anchor.fce. Use under partition lock.
 func (a *dbAnchor) storeFce(fce *intervalCacheEntry) {
+	if fce != nil {
+		a.seq.Add(1)
+		a.loc.Store(nil)
+	}
 	atomic.StorePointer((*unsafe.Pointer)(unsafe.Pointer(&a.fce)), unsafe.Pointer(fce))
 }
 
@@ -547,8 +569,12 @@ func (p *intervalCachePartition) calibrate() {
 		if victim.dirty || atomic.LoadInt32(&victim.refcnt) > 0 || atomic.LoadInt32(&victim.access) > 0 {
 			break
 		}
+		a := victim.anchor
 		freed := p.freeEntry(victim)
 		p.size -= freed
+		if a != nil && a.psize > 0 && p.db != nil {
+			p.db.queueLoc(a)
+		}
 	}
 }
 

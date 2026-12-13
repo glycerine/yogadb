@@ -1542,11 +1542,17 @@ type FlexDB struct {
 	// (holdView). The lower layer's writer's.
 	heldViews []*intervalCacheEntry
 
+	// locQ: anchors whose entries were evicted, for publishLower to
+	// publish their pages' locations (anchorLoc).
+	locMu sync.Mutex
+	locQ  []*dbAnchor
+
 	// testHookPublishLower runs in publishLower before (0) the reader
 	// index is stored and after (1) the held views are published;
 	// testHookLowerHit in lowerHit after the anchor is found.
 	testHookPublishLower func(stage int)
 	testHookLowerHit     func()
+	testHookLowerMiss    func()
 
 	// hlc must be first field for 64-bit alignment on 32-bit architectures.
 	hlc HLC // hybrid logical clock for timestamping every KV
@@ -4909,7 +4915,9 @@ func (db *FlexDB) getFastIn(key string, i uint32) (value []byte, found bool, vty
 	if !ok {
 		var handled bool
 		if kv, ok, handled = db.lowerHit(key); !handled {
-			return
+			if kv, ok, handled = db.lowerMiss(key); !handled {
+				return
+			}
 		}
 		if !ok {
 			return nil, false, 0, 0, nil, true

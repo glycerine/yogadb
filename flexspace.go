@@ -475,6 +475,7 @@ type FlexSpace struct {
 	Path          string
 	vfs           vfs.FS
 	tree          *FlexTree
+	gcGen         atomic.Uint64 // bumped as each GC starts (lowerMiss)
 	fdKV128blocks vfs.File // data file, "FLEXSPACE.KV.SLOT_BLOCKS"
 	redoLogFD     vfs.File // redo log file, "FLEXSPACE.REDO.LOG".
 	logBuf        []byte   // in-memory log buffer (cap = FLEXSPACE_LOG_MEM_CAP)
@@ -1617,6 +1618,9 @@ func (ff *FlexSpace) GC() {
 	if !ff.gcNeeded() {
 		return
 	}
+	// Before anything moves: a reader with no lock drops a page it read
+	// from where an anchor's published location said (lowerMiss).
+	ff.gcGen.Add(1)
 	vv("FlexSpace.GC running")
 
 	// Discard any pending GC queue (we're starting fresh)

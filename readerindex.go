@@ -1,6 +1,8 @@
 package yogadb
 
 import (
+	"fmt"
+	"sort"
 	"sync/atomic"
 
 	"github.com/tidwall/btree"
@@ -51,6 +53,7 @@ func (db *FlexDB) publishLower() {
 	if t == nil {
 		return
 	}
+	db.publishLocs()
 	if p := db.ridxPub.Load(); p != nil && p.t == t && !t.ridxDirty {
 		return
 	}
@@ -151,4 +154,162 @@ func (ri *readerIndex) floor(key string) *dbAnchor {
 		return false
 	})
 	return a
+}
+
+// queueLoc queues an anchor whose cache entry was evicted, for
+// publishLocs. The eviction may come in the middle of a writer's
+// operation, when the anchor's offsets are not yet what they will be.
+func (db *FlexDB) queueLoc(a *dbAnchor) {
+	db.locMu.Lock()
+	db.locQ = append(db.locQ, a)
+	db.locMu.Unlock()
+}
+
+// publishLocs publishes where the queued anchors' pages are on disk, for
+// those still with no cache entry. Its caller is the lower layer's
+// writer, between operations (publishLower).
+func (db *FlexDB) publishLocs() {
+	db.locMu.Lock()
+	q := db.locQ
+	db.locQ = nil
+	db.locMu.Unlock()
+	if len(q) == 0 || db.ff == nil || db.tree == nil {
+		return
+	}
+	ff := db.ff
+	bm := ff.bm
+	for _, a := range q {
+		if a.loadFce() != nil || a.psize == 0 {
+			continue
+		}
+		var nh memSparseIndexTreeHandler
+		db.tree.findAnchorPos(a.key, &nh)
+		if nh.node.anchors[nh.idx] != a {
+			continue // not in this tree
+		}
+		loff := uint64(a.loff + nh.shift)
+		qr := ff.tree.Query(loff, uint64(a.psize))
+		if qr == nil {
+			continue
+		}
+		ok := true
+		ext := make([]Offlen, 0, qr.Count)
+		for i := uint64(0); i < qr.Count; i++ {
+			e := qr.V[i]
+			if e.Poff&FLEXTREE_HOLE != 0 {
+				ok = false
+				break
+			}
+			// Not on disk yet: in the write buffer past what was
+			// written out, or in a pending block not yet written.
+			b := e.Poff >> FLEXSPACE_BLOCK_BITS
+			end := (e.Poff & (FLEXSPACE_BLOCK_SIZE - 1)) + e.Len
+			if (b == bm.blkid && end > bm.flushedOff) ||
+				(bm.pend.buf != nil && b == bm.pend.blkid && !bm.pend.written) {
+				ok = false
+				break
+			}
+			ext = append(ext, e)
+		}
+		if !ok {
+			continue
+		}
+		p := db.cache.getPartition(a)
+		p.mu.Lock()
+		if a.loadFce() == nil {
+			a.loc.Store(&anchorLoc{ext: ext, psize: a.psize, unsorted: a.unsorted,
+				seq: a.seq.Load(), gcgen: ff.gcGen.Load()})
+		}
+		p.mu.Unlock()
+	}
+}
+
+// lowerMiss is a point read of the lower layer with no lock, for a key
+// whose interval is not cached: it reads the page from where its anchor's
+// published location says, and keeps what it read only if no cache entry
+// was installed for the anchor (seq), no GC started (gcgen), and no new
+// reader index was published, meanwhile (Seq.lean). handled is false if
+// it could not tell.
+func (db *FlexDB) lowerMiss(key string) (kv KV, ok, handled bool) {
+	ri := db.ridxPub.Load()
+	if ri == nil {
+		return
+	}
+	a := ri.floor(key)
+	if a == nil {
+		return
+	}
+	ff := db.ff
+	s1 := a.seq.Load()
+	g1 := ff.gcGen.Load()
+	loc := a.loc.Load()
+	if loc == nil || loc.seq != s1 || loc.gcgen != g1 {
+		return
+	}
+	// While the cache has room, the striped path loads and caches the
+	// interval, as it always did.
+	if !db.cache.getPartition(a).wouldEvictToAdmit(loc.psize) {
+		return
+	}
+	if db.testHookLowerMiss != nil {
+		db.testHookLowerMiss()
+	}
+	var buf []byte
+	if loc.psize <= slottedPageMaxSize {
+		pooled := pointLookupPagePool.Get().(*[]byte)
+		defer pointLookupPagePool.Put(pooled)
+		buf = (*pooled)[:loc.psize]
+	} else {
+		buf = make([]byte, loc.psize)
+	}
+	b := buf
+	for _, e := range loc.ext {
+		if _, err := ff.fdKV128blocks.ReadAt(b[:e.Len], int64(e.Poff)); err != nil {
+			return
+		}
+		b = b[e.Len:]
+	}
+	if a.seq.Load() != s1 || ff.gcGen.Load() != g1 || db.ridxPub.Load() != ri {
+		return
+	}
+	if loc.unsorted == 0 {
+		// The one KV, its value copied out of buf.
+		kv, ok, err := slottedPageFind(buf, key)
+		if err != nil {
+			return KV{}, false, false
+		}
+		return kv, ok, true
+	}
+	kvs, err := decodeIntervalPage(buf, loc.unsorted)
+	if err != nil {
+		return
+	}
+	idx, eq := intervalViewFindKeyGE(kvs, key)
+	if eq {
+		kv = kvs[idx]
+		kv.Value = append([]byte(nil), kv.Value...)
+	}
+	return kv, eq, true
+}
+
+// decodeIntervalPage decodes an interval's page: a slotted page, sorted
+// and deduplicated if it has unsorted appends.
+func decodeIntervalPage(src []byte, unsorted uint8) ([]KV, error) {
+	var kvs []KV
+	if slottedPageIsSlotted(src) {
+		d, consumed, err := slottedPageDecode(src)
+		if err != nil {
+			return nil, err
+		}
+		kvs = d
+		src = src[consumed:]
+	}
+	if len(src) > 0 {
+		return nil, fmt.Errorf("flexdb: interval page has %d trailing bytes", len(src))
+	}
+	if unsorted > 0 {
+		sort.SliceStable(kvs, func(i, j int) bool { return kvLess(kvs[i], kvs[j]) })
+		kvs, _ = intervalCacheDedup(kvs)
+	}
+	return kvs, nil
 }
