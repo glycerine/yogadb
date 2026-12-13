@@ -395,26 +395,6 @@ some benchmarks; it is another example.
 https://pkg.go.dev/github.com/glycerine/yogadb
 
 
-# VLOG data integrity
-
-1. Every VLOG entry header carries three CRC32Cs: of the header
-itself (hdrCRC), of the stored, possibly compressed, bytes (valCRC),
-and of the decoded value (rawCRC). Every VLOG read, point or scan,
-verifies all three, so on-disk corruption (bit flip, truncation,
-wrong entry) and a decoder fault are both caught. Values are not
-deduplicated: every put of a large value appends a new entry, and
-VacuumVLOG reclaims the dead ones.
-
-2. db.CheckIntegrity() Check 8 walks every 
-decoded KV in every anchor interval; for each KV with a
-VPtr, calls vlog.read() which verifies the three CRCs.
-It reports the key name and VPtr location on failure.
-
-3. TestFlexDB_CheckIntegrity_VLOGValues writes 50 keys with
-large values (VLOG-bound), overwrites half with same values and half 
-with different values, then verifies integrity before and after
-close/reopen.
-
 # grab bag of implementation notes 
 
 in no particular order -- and mostly for my reference. Users/casual readers can
