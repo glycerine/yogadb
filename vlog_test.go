@@ -606,189 +606,109 @@ func TestVacuumVLOGTruncatesStaleTempFile(t *testing.T) {
 	mustMiss(t, db, "dead")
 }
 
-// TestFlexDB_VLOG_DedupSameValue verifies single-key Put dedup: rewriting a
-// key with the same large value does NOT grow the VLOG while the previous
-// version is still in the memtable (the blake3 in the VLOG header detects
-// the identical value). Against a version already flushed to FlexSpace,
-// Put does not dedup (that would cost a random VLOG header read on every
-// overwrite); the duplicate entry is dead space that VacuumVLOG reclaims.
-func TestFlexDB_VLOG_DedupSameValue(t *testing.T) {
+// TestFlexDB_VLOG_RewriteSameValueAppends: values are not deduplicated,
+// so rewriting a key with the same large value appends a new VLOG entry,
+// whether the old version is hot in the memtable or flushed; the old
+// entries are dead space that VacuumVLOG reclaims, and each rewrite gets
+// its own HLC.
+func TestFlexDB_VLOG_RewriteSameValueAppends(t *testing.T) {
 	fs, dir := newTestFS(t)
 	db := openTestDBAt(fs, t, dir, &Config{DisableBackgroundFlush: true})
 
-	// Write 50 keys with large values (> vlogInlineThreshold).
 	numKeys := 50
+	key := func(i int) string { return fmt.Sprintf("same_%04d", i) }
 	for i := 0; i < numKeys; i++ {
-		key := fmt.Sprintf("dedup_%04d", i)
-		mustPut(t, db, key, makeTestValue(bigLen(200+i)))
+		mustPut(t, db, key(i), makeTestValue(bigLen(200+i)))
 	}
 	db.Sync()
-	sizeAfterFirstWrite := db.vlog.size()
-	t.Logf("VLOG size after first write: %d", sizeAfterFirstWrite)
+	first := db.vlog.size()
 
-	// Record HLCs from the first write.
 	hlcAfterFirst := make([]HLC, numKeys)
 	for i := 0; i < numKeys; i++ {
-		key := fmt.Sprintf("dedup_%04d", i)
-		kv, err := db.GetKV(key)
+		kv, err := db.GetKV(key(i))
 		panicOn(err)
 		if kv == nil {
-			t.Fatalf("GetKV(%q) not found after first write", key)
+			t.Fatalf("GetKV(%q) not found after first write", key(i))
 		}
 		hlcAfterFirst[i] = kv.Hlc
 		kv.Close()
 	}
 
-	// Rewrite ALL keys with the SAME values. The old versions were flushed
-	// to FlexSpace, so Put appends new VLOG entries (no read-before-write).
-	for i := 0; i < numKeys; i++ {
-		key := fmt.Sprintf("dedup_%04d", i)
-		mustPut(t, db, key, makeTestValue(bigLen(200+i)))
-	}
-	sizeAfterFlushedRewrite := db.vlog.size()
-	if sizeAfterFlushedRewrite != 2*sizeAfterFirstWrite {
-		t.Fatalf("rewrite of flushed keys: VLOG %d -> %d, want %d (no dedup against FlexSpace)",
-			sizeAfterFirstWrite, sizeAfterFlushedRewrite, 2*sizeAfterFirstWrite)
+	// Rewrite twice: once over the flushed versions, once over the hot ones.
+	for round := 2; round <= 3; round++ {
+		for i := 0; i < numKeys; i++ {
+			mustPut(t, db, key(i), makeTestValue(bigLen(200+i)))
+		}
+		if got := db.vlog.size(); got != int64(round)*first {
+			t.Fatalf("after rewrite %d of the same values: VLOG %d bytes, want %d", round, got, int64(round)*first)
+		}
 	}
 
-	// Rewrite again while those versions are hot in the memtable: blake3
-	// dedup must skip every VLOG write.
-	for i := 0; i < numKeys; i++ {
-		key := fmt.Sprintf("dedup_%04d", i)
-		mustPut(t, db, key, makeTestValue(bigLen(200+i)))
-	}
-	db.Sync()
-	sizeAfterSecondWrite := db.vlog.size()
-	t.Logf("VLOG size after hot rewrite (same values): %d", sizeAfterSecondWrite)
-
-	if sizeAfterSecondWrite != sizeAfterFlushedRewrite {
-		t.Fatalf("VLOG grew from %d to %d on identical hot overwrite; dedup failed",
-			sizeAfterFlushedRewrite, sizeAfterSecondWrite)
-	}
-
-	// The flushed-rewrite duplicates are dead space; VacuumVLOG reclaims it.
 	db.AllowReads()
 	vst, err := db.VacuumVLOG()
 	panicOn(err)
-	if vst.NewVLOGSize != sizeAfterFirstWrite {
-		t.Fatalf("VacuumVLOG left %d bytes, want %d", vst.NewVLOGSize, sizeAfterFirstWrite)
+	if vst.NewVLOGSize != first {
+		t.Fatalf("VacuumVLOG left %d bytes, want %d", vst.NewVLOGSize, first)
 	}
-	sizeAfterSecondWrite = vst.NewVLOGSize
-
-	// Verify all values are correct AND that the HLC has advanced.
-	// Even though the VLOG entry is reused, the KV's authoritative HLC
-	// (stored in KV.SLOT_BLOCKS / memtable) must reflect the latest write.
 	for i := 0; i < numKeys; i++ {
-		key := fmt.Sprintf("dedup_%04d", i)
-		mustGet(t, db, key, makeTestValue(bigLen(200+i)))
-		kv, err := db.GetKV(key)
+		mustGet(t, db, key(i), makeTestValue(bigLen(200+i)))
+		kv, err := db.GetKV(key(i))
 		panicOn(err)
-		if kv == nil {
-			t.Fatalf("GetKV(%q) not found after dedup overwrite", key)
-		}
 		if kv.Hlc <= hlcAfterFirst[i] {
-			t.Fatalf("key %q: HLC did not advance after dedup overwrite: first=%d, second=%d",
-				key, hlcAfterFirst[i], kv.Hlc)
+			t.Fatalf("key %q: HLC did not advance on rewrite: first=%d, now=%d", key(i), hlcAfterFirst[i], kv.Hlc)
 		}
 		kv.Close()
 	}
-
-	// Now overwrite with DIFFERENT values — VLOG should grow.
-	for i := 0; i < numKeys; i++ {
-		key := fmt.Sprintf("dedup_%04d", i)
-		mustPut(t, db, key, makeTestValue(bigLen(300+i)))
-	}
-	db.Sync()
-	sizeAfterThirdWrite := db.vlog.size()
-	t.Logf("VLOG size after third write (different values): %d", sizeAfterThirdWrite)
-
-	if sizeAfterThirdWrite <= sizeAfterSecondWrite {
-		t.Fatalf("VLOG did not grow on changed values: before %d, after %d",
-			sizeAfterSecondWrite, sizeAfterThirdWrite)
-	}
-
-	// Verify updated values.
-	for i := 0; i < numKeys; i++ {
-		key := fmt.Sprintf("dedup_%04d", i)
-		mustGet(t, db, key, makeTestValue(bigLen(300+i)))
-	}
-
 	db.Close()
 
-	// Reopen and verify persistence.
 	db2 := openTestDBAt(fs, t, dir, nil)
 	defer db2.Close()
 	for i := 0; i < numKeys; i++ {
-		key := fmt.Sprintf("dedup_%04d", i)
-		mustGet(t, db2, key, makeTestValue(bigLen(300+i)))
+		mustGet(t, db2, key(i), makeTestValue(bigLen(200+i)))
 	}
 }
 
-// TestFlexDB_VLOG_DedupBatch verifies that batch writes also skip VLOG
-// entries for unchanged large values via blake3 dedup.
-func TestFlexDB_VLOG_DedupBatch(t *testing.T) {
+// TestFlexDB_VLOG_BatchRewriteSameValueAppends is the batch commit's
+// version: a batch of the same values appends as much VLOG again.
+func TestFlexDB_VLOG_BatchRewriteSameValueAppends(t *testing.T) {
 	fs, dir := newTestFS(t)
 	db := openTestDBAt(fs, t, dir, nil)
+	defer db.Close()
 
 	numKeys := 30
-
-	// First batch write.
-	batch := db.NewBatch()
-	for i := 0; i < numKeys; i++ {
-		key := fmt.Sprintf("bdedup_%04d", i)
-		batch.Set(key, []byte(makeTestValue(150+i)), 0)
+	key := func(i int) string { return fmt.Sprintf("bsame_%04d", i) }
+	commit := func() {
+		b := db.NewBatch()
+		for i := 0; i < numKeys; i++ {
+			b.Set(key(i), []byte(makeTestValue(150+i)), 0)
+		}
+		if _, err := b.Commit(false); err != nil {
+			t.Fatal(err)
+		}
+		db.Sync()
 	}
-	batch.Commit(false)
-	db.Sync()
-	sizeAfterFirst := db.vlog.size()
-	t.Logf("VLOG size after first batch: %d", sizeAfterFirst)
-
-	// Record HLCs from the first batch.
+	commit()
+	first := db.vlog.size()
 	hlcAfterFirst := make([]HLC, numKeys)
 	for i := 0; i < numKeys; i++ {
-		key := fmt.Sprintf("bdedup_%04d", i)
-		kv, err := db.GetKV(key)
+		kv, err := db.GetKV(key(i))
 		panicOn(err)
-		if kv == nil {
-			t.Fatalf("GetKV(%q) not found after first batch", key)
-		}
 		hlcAfterFirst[i] = kv.Hlc
 		kv.Close()
 	}
-
-	// Second batch with identical values.
-	batch2 := db.NewBatch()
-	for i := 0; i < numKeys; i++ {
-		key := fmt.Sprintf("bdedup_%04d", i)
-		batch2.Set(key, []byte(makeTestValue(150+i)), 0)
+	commit()
+	if got := db.vlog.size(); got != 2*first {
+		t.Fatalf("after a batch of the same values: VLOG %d bytes, want %d", got, 2*first)
 	}
-	batch2.Commit(false)
-	db.Sync()
-	sizeAfterSecond := db.vlog.size()
-	t.Logf("VLOG size after second batch (same values): %d", sizeAfterSecond)
-
-	if sizeAfterSecond != sizeAfterFirst {
-		t.Fatalf("VLOG grew from %d to %d on identical batch overwrite; dedup failed",
-			sizeAfterFirst, sizeAfterSecond)
-	}
-
-	// Verify all values are correct AND HLCs advanced despite dedup.
 	for i := 0; i < numKeys; i++ {
-		key := fmt.Sprintf("bdedup_%04d", i)
-		mustGet(t, db, key, makeTestValue(150+i))
-		kv, err := db.GetKV(key)
+		mustGet(t, db, key(i), makeTestValue(150+i))
+		kv, err := db.GetKV(key(i))
 		panicOn(err)
-		if kv == nil {
-			t.Fatalf("GetKV(%q) not found after dedup batch", key)
-		}
 		if kv.Hlc <= hlcAfterFirst[i] {
-			t.Fatalf("key %q: HLC did not advance after dedup batch: first=%d, second=%d",
-				key, hlcAfterFirst[i], kv.Hlc)
+			t.Fatalf("key %q: HLC did not advance: first=%d, now=%d", key(i), hlcAfterFirst[i], kv.Hlc)
 		}
 		kv.Close()
 	}
-
-	db.Close()
 }
 
 // corruptReadAtFileForTest returns file bytes with mutate applied to what
@@ -806,9 +726,9 @@ func (f corruptReadAtFileForTest) ReadAt(p []byte, off int64) (int, error) {
 	return n, err
 }
 
-// Scans (the readahead path) check blake3 only if Blake3_OnScan, and
-// always keep the CRC checks; point reads (valueLog.read) keep all of them.
-func TestValueLogScanSkipsBlake3KeepsCRC(t *testing.T) {
+// Point reads (valueLog.read) and scans (the readahead path) both check
+// the header CRC, the stored bytes' CRC and the decoded value's CRC.
+func TestValueLogReadsCheckAllCRCs(t *testing.T) {
 	fs, dir := newTestFS(t)
 	vl, err := openValueLog(filepath.Join(dir, "LARGE.VLOG"), fs)
 	if err != nil {
@@ -838,24 +758,21 @@ func TestValueLogScanSkipsBlake3KeepsCRC(t *testing.T) {
 		}
 	}
 
-	// 1. Stored blake3 is wrong but the header CRC matches it (so only the
-	// blake3 check can notice): point read rejects; scan read rejects only
-	// if Blake3_OnScan.
+	// 1. The stored rawCRC is wrong but the header CRC matches it, so
+	// only the check of the decoded value can notice.
 	vl.fd = corruptReadAtFileForTest{File: clean, mutate: at(func(e []byte) {
-		e[vlogHdrB3] ^= 0xff
+		if CompressCodec(binary.LittleEndian.Uint16(e[vlogHdrCodec:])) == CompressNone {
+			t.Fatalf("test value is stored raw; want it compressed")
+		}
+		e[vlogHdrRawCRC] ^= 0xff
 		binary.LittleEndian.PutUint32(e[0:4], crc32.Checksum(e[4:vlogEntryHeaderSize], crc32cTable))
 	})}
-	if _, err := vl.read(vp); err == nil || !strings.Contains(err.Error(), "blake3 mismatch") {
-		t.Fatalf("point read with bad blake3: err=%v, want blake3 mismatch", err)
+	if _, err := vl.read(vp); err == nil || !strings.Contains(err.Error(), "decoded value CRC mismatch") {
+		t.Fatalf("point read with bad rawCRC: err=%v, want decoded value CRC mismatch", err)
 	}
 	var ra vlogReadahead
-	got, err := vl.readAheadAppend(nil, vp, &ra, false)
-	if Blake3_OnScan {
-		if err == nil || !strings.Contains(err.Error(), "blake3 mismatch") {
-			t.Fatalf("scan read with bad blake3 (Blake3_OnScan): err=%v, want blake3 mismatch", err)
-		}
-	} else if err != nil || string(got) != string(want) {
-		t.Fatalf("scan read with bad blake3: err=%v, value ok=%v; want the value (blake3 skipped)", err, string(got) == string(want))
+	if _, err := vl.readAheadAppend(nil, vp, &ra, false); err == nil || !strings.Contains(err.Error(), "decoded value CRC mismatch") {
+		t.Fatalf("scan read with bad rawCRC: err=%v, want decoded value CRC mismatch", err)
 	}
 
 	// 2. A flipped stored byte (the value is stored compressed, in fewer

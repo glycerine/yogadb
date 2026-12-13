@@ -3,16 +3,16 @@ package yogadb
 // vlog_codec.go - how a VLOG entry's value bytes are stored, and the
 // entry header that records it.
 //
-// Each VLOG entry is a 66-byte header followed by the stored value bytes
+// Each VLOG entry is a 38-byte header followed by the stored value bytes
 // (integers little-endian unless noted):
 //
-//   [0:4]   hdrCRC   CRC32C of header bytes 4..66
+//   [0:4]   hdrCRC   CRC32C of header bytes 4..38
 //   [4:12]  HLC      big-endian
 //   [12:20] length   the value's length, uncompressed (uint64)
 //   [20:28] stored   how many value bytes follow the header (uint64)
 //   [28:30] codec    CompressCodec of the stored bytes (uint16)
 //   [30:34] valCRC   CRC32C of the stored bytes
-//   [34:66] blake3   of the uncompressed value
+//   [34:38] rawCRC   CRC32C of the uncompressed value
 //
 // A VPtr carries the uncompressed length, which is also how readers tell a
 // VPtr from an inline value (length > vlogInlineThreshold). A value is
@@ -20,8 +20,9 @@ package yogadb
 // longer than the header plus VPtr.Length: a reader fetches that many
 // bytes in one read and finds the true end in the header.
 //
-// blake3 is of the uncompressed value, so dedup compares values whatever
-// their codec, and a point read checks the decoded value.
+// valCRC catches damage to the bytes on disk before they are decoded;
+// rawCRC checks the decoded value, so a decoder fault is caught too. For
+// a raw (CompressNone) entry the two are the same.
 
 import (
 	"encoding/binary"
@@ -58,14 +59,14 @@ const (
 const vlogDefaultCodec = CompressMinLZFast
 
 const (
-	vlogEntryHeaderSize = 66
+	vlogEntryHeaderSize = 38
 
 	vlogHdrHLC    = 4
 	vlogHdrLen    = 12
 	vlogHdrStored = 20
 	vlogHdrCodec  = 28
 	vlogHdrValCRC = 30
-	vlogHdrB3     = 34
+	vlogHdrRawCRC = 34
 
 	// vlogMaxCompressLen: larger values are stored raw, whatever the
 	// codec (minlz blocks hold at most this much). A compressed entry is
@@ -82,18 +83,30 @@ type vlogHeader struct {
 	stored uint64
 	codec  CompressCodec
 	valCRC uint32
+	rawCRC uint32
+}
+
+// vlogCRCs returns the CRC32Cs of an entry's stored bytes and of its
+// value: one computation for a raw entry, where they are the same bytes.
+func vlogCRCs(value, stored []byte, codec CompressCodec) (valCRC, rawCRC uint32) {
+	valCRC = crc32.Checksum(stored, crc32cTable)
+	if codec == CompressNone {
+		return valCRC, valCRC
+	}
+	return valCRC, crc32.Checksum(value, crc32cTable)
 }
 
 // encodeVLOGHeader fills dst (vlogEntryHeaderSize bytes) for a value of
-// length vlen stored as stored with codec.
-func encodeVLOGHeader(dst []byte, vlen int, stored []byte, codec CompressCodec, hlc HLC, digest [32]byte) {
+// length vlen stored as stored with codec; valCRC and rawCRC are from
+// vlogCRCs.
+func encodeVLOGHeader(dst []byte, vlen int, stored []byte, codec CompressCodec, hlc HLC, valCRC, rawCRC uint32) {
 	_ = dst[vlogEntryHeaderSize-1]
 	binary.BigEndian.PutUint64(dst[vlogHdrHLC:], uint64(hlc))
 	binary.LittleEndian.PutUint64(dst[vlogHdrLen:], uint64(vlen))
 	binary.LittleEndian.PutUint64(dst[vlogHdrStored:], uint64(len(stored)))
 	binary.LittleEndian.PutUint16(dst[vlogHdrCodec:], uint16(codec))
-	binary.LittleEndian.PutUint32(dst[vlogHdrValCRC:], crc32.Checksum(stored, crc32cTable))
-	copy(dst[vlogHdrB3:vlogEntryHeaderSize], digest[:])
+	binary.LittleEndian.PutUint32(dst[vlogHdrValCRC:], valCRC)
+	binary.LittleEndian.PutUint32(dst[vlogHdrRawCRC:], rawCRC)
 	binary.LittleEndian.PutUint32(dst[:4], crc32.Checksum(dst[4:vlogEntryHeaderSize], crc32cTable))
 }
 
@@ -117,6 +130,7 @@ func parseVLOGHeader(hdr []byte, vp VPtr) (h vlogHeader, err error) {
 		stored: binary.LittleEndian.Uint64(hdr[vlogHdrStored:]),
 		codec:  CompressCodec(binary.LittleEndian.Uint16(hdr[vlogHdrCodec:])),
 		valCRC: binary.LittleEndian.Uint32(hdr[vlogHdrValCRC:]),
+		rawCRC: binary.LittleEndian.Uint32(hdr[vlogHdrRawCRC:]),
 	}
 	if h.vlen != vp.Length {
 		return h, fmt.Errorf("vlog: length mismatch at offset %d: stored %d, expected %d", vp.Offset, h.vlen, vp.Length)
@@ -124,7 +138,7 @@ func parseVLOGHeader(hdr []byte, vp VPtr) (h vlogHeader, err error) {
 	var ok bool
 	switch h.codec {
 	case CompressNone:
-		ok = h.stored == h.vlen
+		ok = h.stored == h.vlen && h.rawCRC == h.valCRC
 	case CompressMinLZFast, CompressS2:
 		ok = h.stored > 0 && h.stored < h.vlen
 	}
@@ -174,17 +188,19 @@ func vlogStore(arena, value []byte, codec CompressCodec) (newArena, stored []byt
 }
 
 // storeBatch sets vl.batchStored[i] and vl.batchCodecs[i] to how
-// values[i] is stored under vl.codec, skipping i where skip[i] (a dedup
-// hit; skip may be nil). A large batch is compressed on several cores.
-func (vl *valueLog) storeBatch(values [][]byte, skip []bool) {
+// values[i] is stored under vl.codec, and vl.batchCRCs[i] to the entry's
+// valCRC and rawCRC. A large batch is done on several cores.
+func (vl *valueLog) storeBatch(values [][]byte) {
 	n := len(values)
 	if cap(vl.batchStored) < n {
 		vl.batchStored = make([][]byte, n)
 		vl.batchCodecs = make([]CompressCodec, n)
+		vl.batchCRCs = make([][2]uint32, n)
 	}
 	vl.batchStored = vl.batchStored[:n]
 	vl.batchCodecs = vl.batchCodecs[:n]
-	stored, codecs := vl.batchStored, vl.batchCodecs
+	vl.batchCRCs = vl.batchCRCs[:n]
+	stored, codecs, crcs := vl.batchStored, vl.batchCodecs, vl.batchCRCs
 	workers := batchWorkers(values)
 	for len(vl.batchArenas) < workers {
 		vl.batchArenas = append(vl.batchArenas, nil)
@@ -193,11 +209,8 @@ func (vl *valueLog) storeBatch(values [][]byte, skip []bool) {
 	forValueChunks(values, workers, func(w, lo, hi int) {
 		arena := vl.batchArenas[w][:0]
 		for i := lo; i < hi; i++ {
-			if skip != nil && skip[i] {
-				stored[i], codecs[i] = nil, CompressNone
-				continue
-			}
 			arena, stored[i], codecs[i] = vlogStore(arena, values[i], codec)
+			crcs[i][0], crcs[i][1] = vlogCRCs(values[i], stored[i], codecs[i])
 		}
 		if cap(arena) > vlogMaxRetainedBatchBuf {
 			arena = nil
@@ -230,6 +243,14 @@ func vlogEntryStored(entry []byte, vp VPtr) (stored []byte, h vlogHeader, err er
 		return nil, h, fmt.Errorf("vlog: value CRC mismatch at offset %d: stored %08x, computed %08x", vp.Offset, h.valCRC, c)
 	}
 	return stored, h, nil
+}
+
+// vlogCheckRawCRC checks a decoded value against its header's rawCRC.
+func vlogCheckRawCRC(val []byte, h vlogHeader, vp VPtr) error {
+	if c := crc32.Checksum(val, crc32cTable); c != h.rawCRC {
+		return fmt.Errorf("vlog: decoded value CRC mismatch at offset %d: stored %08x, computed %08x", vp.Offset, h.rawCRC, c)
+	}
+	return nil
 }
 
 // vlogDecodeAppend appends the value that stored (with header h) holds.
@@ -265,9 +286,9 @@ func vlogDecodeAppend(dst, stored []byte, h vlogHeader, vp VPtr) ([]byte, error)
 
 // vlogAppendEntryValue verifies one entry against vp, appends its value
 // to dst, and returns the entry's length on disk. entry starts at the
-// header and may run past the entry's end. checkB3 also checks the
-// decoded value's blake3.
-func vlogAppendEntryValue(dst, entry []byte, vp VPtr, checkB3 bool) (out []byte, entryLen int64, err error) {
+// header and may run past the entry's end. A decoded value is checked
+// against the header's rawCRC; a raw one is covered by valCRC.
+func vlogAppendEntryValue(dst, entry []byte, vp VPtr) (out []byte, entryLen int64, err error) {
 	stored, h, err := vlogEntryStored(entry, vp)
 	if err != nil {
 		return dst, 0, err
@@ -277,10 +298,9 @@ func vlogAppendEntryValue(dst, entry []byte, vp VPtr, checkB3 bool) (out []byte,
 	if err != nil {
 		return dst, 0, err
 	}
-	if checkB3 {
-		b3 := blake3checksum32(out[n:])
-		if !equal32(entry[vlogHdrB3:vlogEntryHeaderSize], b3[:]) {
-			return dst, 0, fmt.Errorf("vlog: blake3 mismatch at offset %d", vp.Offset)
+	if h.codec != CompressNone {
+		if err := vlogCheckRawCRC(out[n:], h, vp); err != nil {
+			return dst, 0, err
 		}
 	}
 	return out, vlogEntryHeaderSize + int64(h.stored), nil

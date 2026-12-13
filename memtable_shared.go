@@ -403,23 +403,9 @@ func (db *FlexDB) sharedBuildKV(m *memtable, key string, h uint64, value []byte,
 // Caller holds a stripe, read or write, which keeps maintenance away from
 // the VLOG; keyLocked says it also holds the key lock.
 func (db *FlexDB) sharedAppendVLOG(m *memtable, key string, h uint64, value []byte, keyLocked bool) (VPtr, error) {
-	// Dedup against the old VLOG entry only when the old version is still
-	// in the active memtable; see writeLockHeldPutWithHook.
-	var oldVP VPtr
-	var memOld KV
-	var ok bool
-	if keyLocked {
-		memOld, ok = m.getKeyLocked(key, h)
-	} else {
-		memOld, ok = m.get(key, false)
-	}
-	if ok && memOld.HasVPtr() {
-		oldVP = memOld.Vptr
-	}
-	// The HLC in a VLOG header is not authoritative (vlog.go, "HLC
-	// STALENESS IN VLOG HEADERS"); the write's own is assigned with its
-	// MEMWAL record.
-	vp, _, err := db.vlog.appendDedupGroupSync(value, db.hlc.CreateSendOrLocalEvent(), oldVP, db.cfg.OmitMemWalFsync)
+	// The HLC in a VLOG header is not authoritative (vlog.go); the
+	// write's own is assigned with its MEMWAL record.
+	vp, err := db.vlog.appendGroupSync(value, db.hlc.CreateSendOrLocalEvent(), db.cfg.OmitMemWalFsync)
 	if err != nil {
 		return VPtr{}, fmt.Errorf("flexdb: vlog append: %w", err)
 	}

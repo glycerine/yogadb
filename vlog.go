@@ -9,28 +9,18 @@ package yogadb
 // On-disk layout:
 //   {db_dir}/VLOG - append-only file of value entries
 //
-// Each VLOG entry is a 66-byte header and the value's stored bytes,
+// Each VLOG entry is a 38-byte header and the value's stored bytes,
 // compressed or raw; vlog_codec.go has the layout and the CompressCodec
-// values.
+// values. Every put of a large value appends a new entry: values are not
+// deduplicated.
 //
-// The blake3 checksum enables cheap dedup: before appending a new VLOG entry,
-// we can read just the header of the old entry and compare blake3
-// checksums. If they match (and lengths match), the value is unchanged and
-// we can skip the VLOG write entirely, reusing the old VPtr.
+// The HLC in a VLOG entry header is NOT authoritative: the HLC of a
+// key-value pair lives in the KV128 encoding in FLEXSPACE.KV.SLOT_BLOCKS
+// (and in the memtable/WAL before flush), and VacuumVLOG uses that one
+// when it rewrites entries.
 //
-// IMPORTANT: HLC STALENESS IN VLOG HEADERS
-//
-// When dedup reuses an old VPtr, the HLC stored in the VLOG entry header
-// becomes stale - it reflects the original write, not the latest overwrite.
-// This is intentional and correct. The AUTHORITATIVE HLC for any key-value
-// pair lives in the KV128 encoding in FLEXSPACE.KV.SLOT_BLOCKS (and in the
-// memtable/WAL before flush). The VLOG header HLC is NOT authoritative.
-// It is only consulted by VacuumVLOG when rewriting entries, at which point
-// the KV128's HLC should be used instead. This design avoids bloating the
-// VLOG with duplicate value bytes just because the HLC changed.
-//
-// The two-CRC design allows validating the header (HLC + lengths + codec +
-// blake3) without reading the value bytes.
+// The header has its own CRC, so it (HLC, lengths, codec and the value
+// CRCs) can be validated without reading the value bytes.
 //
 // The KV encoding in FlexSpace stores a "value pointer" (VPtr) instead of inline
 // value bytes when the value is in VLOG. VPtr is 16 bytes: 8-byte offset + 8-byte length.
@@ -102,21 +92,19 @@ type valueLog struct {
 	// scan's readahead buffer never serves bytes from a previous file.
 	gen atomic.Int64
 
-	// Group commit for concurrent writers (appendDedupGroupSync): every
+	// Group commit for concurrent writers (appendGroupSync): every
 	// byte below syncedTo has been fsynced, and syncMu, taken before mu,
 	// lets one fsync run at a time. syncedTo is reset when the file is
 	// replaced, and each time the exclusive FlexDB lock is released.
 	syncMu   sync.Mutex
 	syncedTo atomic.Int64
 
-	batchBuf        []byte
-	batchB3s        [][32]byte
-	batchDedup      []bool
-	headerBatchBufs [][]byte // per worker of markBatchDedupHits
-	batchStored     [][]byte
-	batchCodecs     []CompressCodec
-	batchArenas     [][]byte // per compressing worker
-	compBuf         []byte   // compressed bytes of a single append
+	batchBuf    []byte
+	batchStored [][]byte
+	batchCodecs []CompressCodec
+	batchCRCs   [][2]uint32 // valCRC, rawCRC
+	batchArenas [][]byte    // per compressing worker
+	compBuf     []byte      // compressed bytes of a single append
 
 	// A batch commit's fsync, run in the background while the commit goes
 	// on (startSync), and its result (waitSync). An error stays: a failed
@@ -125,12 +113,6 @@ type valueLog struct {
 	syncPending bool
 	syncResult  chan error
 	syncErr     error
-
-	// Blake3 dedup header reads of batch commits, and the most of them
-	// that ran at once (markBatchDedupHits; for tests).
-	dedupReads            atomic.Int64
-	dedupReadsInFlight    atomic.Int64
-	dedupReadsMaxInFlight atomic.Int64
 
 	// Write-byte counter (accessed atomically)
 	VLOGBytesWritten int64
@@ -268,15 +250,10 @@ func (vl *valueLog) append(value []byte, hlc HLC) (VPtr, error) {
 
 // appendLocked appends a value while mu is already held.
 func (vl *valueLog) appendLocked(value []byte, hlc HLC) (VPtr, error) {
-	return vl.appendLockedWithHash(value, hlc, blake3checksum32(value))
-}
-
-// appendLockedWithHash is like appendLocked but accepts a pre-computed blake3
-// hash to avoid recomputing it when the caller already has it (e.g., dedup path).
-func (vl *valueLog) appendLockedWithHash(value []byte, hlc HLC, b3 [32]byte) (VPtr, error) {
 	var stored []byte
 	var codec CompressCodec
 	vl.compBuf, stored, codec = vlogStore(vl.compBuf[:0], value, vl.codec)
+	valCRC, rawCRC := vlogCRCs(value, stored, codec)
 	if cap(vl.compBuf) > vlogMaxRetainedBatchBuf {
 		defer func() { vl.compBuf = nil }()
 	}
@@ -287,7 +264,7 @@ func (vl *valueLog) appendLockedWithHash(value []byte, hlc HLC, b3 [32]byte) (VP
 		if err := vl.flushBufLocked(); err != nil {
 			return VPtr{}, err
 		}
-		if err := vl.writeEntryDirect(len(value), stored, codec, hlc, b3, offset); err != nil {
+		if err := vl.writeEntryDirect(len(value), stored, codec, hlc, valCRC, rawCRC, offset); err != nil {
 			return VPtr{}, err
 		}
 		vl.wbufOff.Store(offset + int64(entrySize))
@@ -305,7 +282,7 @@ func (vl *valueLog) appendLockedWithHash(value []byte, hlc HLC, b3 [32]byte) (VP
 				vl.wbuf = make([]byte, 0, vlogWriteBufCap)
 			}
 		}
-		vl.wbuf = appendVLOGEntryToBuffer(vl.wbuf, len(value), stored, codec, hlc, b3)
+		vl.wbuf = appendVLOGEntryToBuffer(vl.wbuf, len(value), stored, codec, hlc, valCRC, rawCRC)
 	}
 	atomic.AddInt64(&vl.VLOGBytesWritten, int64(entrySize))
 	vl.tail = offset + int64(entrySize)
@@ -328,9 +305,9 @@ const vlogDirectWrite = 256 << 10
 // writeEntryDirect writes an entry at off: the header, then the stored
 // bytes from where they are. Like a buffered entry, a torn write is caught
 // by the header and value checksums on read.
-func (vl *valueLog) writeEntryDirect(vlen int, stored []byte, codec CompressCodec, hlc HLC, b3 [32]byte, off int64) error {
+func (vl *valueLog) writeEntryDirect(vlen int, stored []byte, codec CompressCodec, hlc HLC, valCRC, rawCRC uint32, off int64) error {
 	var hdr [vlogEntryHeaderSize]byte
-	encodeVLOGHeader(hdr[:], vlen, stored, codec, hlc, b3)
+	encodeVLOGHeader(hdr[:], vlen, stored, codec, hlc, valCRC, rawCRC)
 	if err := writeAtFull(vl.fd, hdr[:], off, "vlog header"); err != nil {
 		return err
 	}
@@ -338,13 +315,13 @@ func (vl *valueLog) writeEntryDirect(vlen int, stored []byte, codec CompressCode
 }
 
 // appendVLOGEntryToBuffer appends an entry; buf must have room for it.
-func appendVLOGEntryToBuffer(buf []byte, vlen int, stored []byte, codec CompressCodec, hlc HLC, b3 [32]byte) []byte {
+func appendVLOGEntryToBuffer(buf []byte, vlen int, stored []byte, codec CompressCodec, hlc HLC, valCRC, rawCRC uint32) []byte {
 	start := len(buf)
 	entrySize := vlogEntryHeaderSize + len(stored)
 	buf = buf[:start+entrySize]
 	entry := buf[start : start+entrySize]
 
-	encodeVLOGHeader(entry[:vlogEntryHeaderSize], vlen, stored, codec, hlc, b3)
+	encodeVLOGHeader(entry[:vlogEntryHeaderSize], vlen, stored, codec, hlc, valCRC, rawCRC)
 	copy(entry[vlogEntryHeaderSize:], stored)
 	return buf
 }
@@ -373,45 +350,22 @@ func (vl *valueLog) appendAndSyncLocked(value []byte, hlc HLC, skipSync bool) (V
 	return vp, nil
 }
 
-// appendDedupAndSync checks if the new value matches the old VLOG entry at
-// oldVP (by comparing the blake3 checksums in the headers). If the value
-// is unchanged, it returns the old VPtr without writing anything. Otherwise
-// it appends the new value normally.
-//
-// The caller provides the pre-computed blake3 of the new value to avoid
-// computing it twice (once here, once in appendLocked).
-//
-// See "HLC STALENESS IN VLOG HEADERS" comment at the top of this file:
-// when dedup reuses an old VPtr, the VLOG header HLC becomes stale.
-// The authoritative HLC lives in KV.SLOT_BLOCKS / memtable / WAL.
-// If x is true, the caller holds exclusive database access and vl.mu is elided.
-func (vl *valueLog) appendDedupAndSync(value []byte, hlc HLC, oldVP VPtr, skipSync bool, x bool) (VPtr, bool, error) {
-	newB3 := blake3checksum32(value)
-
-	if !x {
-		vl.mu.Lock()
-		defer vl.mu.Unlock()
-	}
-	return vl.appendDedupAndSyncLocked(value, hlc, oldVP, skipSync, newB3)
-}
-
-// appendDedupGroupSync is appendDedupAndSync for one of many concurrent
-// writers. The append is under mu; the fsync is not, and one fsync serves
-// every writer whose entry it covers, so N writers cost about one fsync
-// instead of N in turn.
-func (vl *valueLog) appendDedupGroupSync(value []byte, hlc HLC, oldVP VPtr, skipSync bool) (VPtr, bool, error) {
-	newB3 := blake3checksum32(value)
+// appendGroupSync is appendAndSync for one of many concurrent writers.
+// The append is under mu; the fsync is not, and one fsync serves every
+// writer whose entry it covers, so N writers cost about one fsync instead
+// of N in turn.
+func (vl *valueLog) appendGroupSync(value []byte, hlc HLC, skipSync bool) (VPtr, error) {
 	vl.mu.Lock()
-	vp, reused, err := vl.appendDedupAndSyncLocked(value, hlc, oldVP, true, newB3)
+	vp, err := vl.appendLocked(value, hlc)
 	end := vl.tail
 	vl.mu.Unlock()
-	if err != nil || reused || skipSync {
-		return vp, reused, err
+	if err != nil || skipSync {
+		return vp, err
 	}
 	if err := vl.syncThrough(end); err != nil {
-		return vp, false, fmt.Errorf("vlog: sync: %w", err)
+		return vp, fmt.Errorf("vlog: sync: %w", err)
 	}
-	return vp, false, nil
+	return vp, nil
 }
 
 // syncThrough returns once every byte below end has been fsynced.
@@ -440,96 +394,31 @@ func (vl *valueLog) syncThrough(end int64) error {
 	return nil
 }
 
-func (vl *valueLog) appendDedupAndSyncLocked(value []byte, hlc HLC, oldVP VPtr, skipSync bool, newB3 [32]byte) (VPtr, bool, error) {
-	// Check if old entry has the same blake3. Length match is implied by
-	// the caller only calling us when oldVP.Length == len(value).
-	if oldVP.Length > 0 {
-		oldB3, err := vl.readBlake3Locked(oldVP)
-		if err == nil && newB3 == oldB3 {
-			// Value unchanged - reuse old VPtr, skip VLOG write.
-			return oldVP, true, nil
-		}
-	}
-
-	// Value changed (or old entry unreadable) - append new entry.
-	vp, err := vl.appendLockedWithHash(value, hlc, newB3)
-	if err != nil {
-		return vp, false, err
-	}
-	if !skipSync {
-		if err := vl.syncFile(); err != nil {
-			return vp, false, fmt.Errorf("vlog: sync: %w", err)
-		}
-	}
-	return vp, false, nil
-}
-
-// appendBatchDedupAndSync is like appendBatchAndSync but skips VLOG writes
-// for values whose blake3 matches the existing entry at oldVPs[i].
-// An oldVP with Length==0 means "no previous entry" (always append).
-// Returns one VPtr per value and the count of dedup hits.
+// appendBatchOneHLCAndSync appends values, all with the same hlc, in
+// one go: they are compressed and checksummed on several cores, and
+// written with as few writes as possible. Returns one VPtr per value.
 // If x is true, the caller holds exclusive database access and vl.mu is elided.
-func (vl *valueLog) appendBatchDedupAndSync(values [][]byte, hlc HLC, oldVPs []VPtr, skipSync bool, x bool) ([]VPtr, int, error) {
+func (vl *valueLog) appendBatchOneHLCAndSync(values [][]byte, hlc HLC, skipSync bool, x bool) ([]VPtr, error) {
 	if !x {
 		vl.mu.Lock()
 		defer vl.mu.Unlock()
 	}
-	return vl.appendBatchDedupAndSyncLocked(values, hlc, oldVPs, skipSync)
+	return vl.appendBatchOneHLCAndSyncLocked(values, hlc, skipSync)
 }
 
-func (vl *valueLog) appendBatchDedupAndSyncLocked(values [][]byte, hlc HLC, oldVPs []VPtr, skipSync bool) ([]VPtr, int, error) {
-	if cap(vl.batchB3s) < len(values) {
-		vl.batchB3s = make([][32]byte, len(values))
-	} else {
-		vl.batchB3s = vl.batchB3s[:len(values)]
-	}
-	b3s := vl.batchB3s
-
-	// The old headers are read from the file: nothing stays buffered.
+func (vl *valueLog) appendBatchOneHLCAndSyncLocked(values [][]byte, hlc HLC, skipSync bool) ([]VPtr, error) {
+	// The batch is written at the tail, after anything buffered.
 	if err := vl.flushBufLocked(); err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	ptrs := make([]VPtr, len(values))
-	dedupHits := 0
 	startOffset := vl.tail
-	hasDedupCandidates := false
-	for i, v := range values {
-		if oldVPs[i].Length == uint64(len(v)) && oldVPs[i].Length > 0 {
-			hasDedupCandidates = true
-		}
-	}
-	var dedup []bool
-	if hasDedupCandidates {
-		if cap(vl.batchDedup) < len(values) {
-			vl.batchDedup = make([]bool, len(values))
-		} else {
-			vl.batchDedup = vl.batchDedup[:len(values)]
-			clear(vl.batchDedup)
-		}
-		dedup = vl.batchDedup
-	}
-	// Each worker hashes its values and, for those that may be the same
-	// as the key's old value, reads the old header to compare checksums:
-	// the reads go to random places in the file, a pread each, so they
-	// are spread over the workers too.
-	workers := batchWorkers(values)
-	for len(vl.headerBatchBufs) < workers {
-		vl.headerBatchBufs = append(vl.headerBatchBufs, nil)
-	}
-	forValueChunks(values, workers, func(w, lo, hi int) {
-		for i := lo; i < hi; i++ {
-			b3s[i] = blake3checksum32(values[i])
-		}
-		if dedup != nil {
-			vl.headerBatchBufs[w] = vl.markBatchDedupHits(values[lo:hi], b3s[lo:hi], oldVPs[lo:hi], dedup[lo:hi], vl.headerBatchBufs[w])
-		}
-	})
-	vl.storeBatch(values, dedup)
+	vl.storeBatch(values)
 	defer vl.releaseBatchStored()
-	stored, codecs := vl.batchStored, vl.batchCodecs
+	stored, codecs, crcs := vl.batchStored, vl.batchCodecs, vl.batchCRCs
 	writeBufLen := 0
-	for i, s := range stored {
-		if (dedup == nil || !dedup[i]) && len(s) <= vlogDirectWrite { // larger ones are written directly
+	for _, s := range stored {
+		if len(s) <= vlogDirectWrite { // larger ones are written directly
 			writeBufLen += vlogEntryHeaderSize + len(s)
 		}
 	}
@@ -555,30 +444,24 @@ func (vl *valueLog) appendBatchDedupAndSyncLocked(values [][]byte, hlc HLC, oldV
 		return nil
 	}
 	for i, v := range values {
-		if hasDedupCandidates && dedup[i] {
-			ptrs[i] = oldVPs[i]
-			dedupHits++
-			continue
-		}
-		// Append new entry.
 		ptrs[i] = VPtr{Offset: uint64(at), Length: uint64(len(v))}
 		s := stored[i]
 		if len(s) > vlogDirectWrite {
 			if err := flush(); err != nil {
-				return nil, dedupHits, err
+				return nil, err
 			}
-			if err := vl.writeEntryDirect(len(v), s, codecs[i], hlc, b3s[i], at); err != nil {
-				return nil, dedupHits, err
+			if err := vl.writeEntryDirect(len(v), s, codecs[i], hlc, crcs[i][0], crcs[i][1], at); err != nil {
+				return nil, err
 			}
 			at += vlogEntryHeaderSize + int64(len(s))
 			bufAt = at
 			continue
 		}
-		writeBuf = appendVLOGEntryToBuffer(writeBuf, len(v), s, codecs[i], hlc, b3s[i])
+		writeBuf = appendVLOGEntryToBuffer(writeBuf, len(v), s, codecs[i], hlc, crcs[i][0], crcs[i][1])
 		at += vlogEntryHeaderSize + int64(len(s))
 	}
 	if err := flush(); err != nil {
-		return nil, dedupHits, err
+		return nil, err
 	}
 	vl.batchBuf = writeBuf[:0]
 	if cap(vl.batchBuf) > vlogMaxRetainedBatchBuf {
@@ -592,146 +475,10 @@ func (vl *valueLog) appendBatchDedupAndSyncLocked(values [][]byte, hlc HLC, oldV
 	}
 	if written > 0 && !skipSync {
 		if err := vl.syncFile(); err != nil {
-			return nil, dedupHits, fmt.Errorf("vlog: batch sync: %w", err)
-		}
-	}
-	return ptrs, dedupHits, nil
-}
-
-// markBatchDedupHits sets dedup[i] when values[i] is the same as the
-// entry at oldVPs[i], by its checksum b3s[i]. It reads headers into buf,
-// and returns it to be used again. It may run on several goroutines at
-// once, for different values, while the append buffer is empty.
-func (vl *valueLog) markBatchDedupHits(values [][]byte, b3s [][32]byte, oldVPs []VPtr, dedup []bool, buf []byte) []byte {
-	const minCoalesceHeaders = 8
-	const maxCoalescedOverread = 4
-
-	for i := 0; i < len(values); {
-		if oldVPs[i].Length != uint64(len(values[i])) || oldVPs[i].Length == 0 {
-			i++
-			continue
-		}
-
-		start := i
-		spanStart := oldVPs[i].Offset
-		spanEnd := oldVPs[i].Offset + vlogEntryHeaderSize
-		prev := oldVPs[i]
-		i++
-		for i < len(values) &&
-			oldVPs[i].Length == uint64(len(values[i])) &&
-			oldVPs[i].Length > 0 &&
-			// The next entry starts within prev's longest possible extent
-			// (stored bytes are at most the value length).
-			oldVPs[i].Offset > prev.Offset &&
-			oldVPs[i].Offset <= prev.Offset+uint64(vlogEntryHeaderSize)+prev.Length {
-			spanEnd = oldVPs[i].Offset + vlogEntryHeaderSize
-			prev = oldVPs[i]
-			i++
-		}
-
-		count := i - start
-		headerBytes := count * vlogEntryHeaderSize
-		spanLen64 := spanEnd - spanStart
-		maxInt := int(^uint(0) >> 1)
-		if count >= minCoalesceHeaders &&
-			spanLen64 <= uint64(maxInt) &&
-			int(spanLen64) <= headerBytes*maxCoalescedOverread {
-			spanLen := int(spanLen64)
-			if cap(buf) < spanLen {
-				buf = make([]byte, spanLen)
-			} else {
-				buf = buf[:spanLen]
-			}
-			vl.dedupReadBegin()
-			err := readAtFull(vl.fd, buf, int64(spanStart), "vlog batch readBlake3")
-			vl.dedupReadEnd()
-			if err == nil {
-				for j := start; j < i; j++ {
-					off := int(oldVPs[j].Offset - spanStart)
-					if vlogHeaderMatchesB3(buf[off:off+vlogEntryHeaderSize], oldVPs[j], b3s[j]) {
-						dedup[j] = true
-					}
-				}
-				continue
-			}
-		}
-
-		for j := start; j < i; j++ {
-			vl.dedupReadBegin()
-			oldB3, err := vl.readBlake3Locked(oldVPs[j])
-			vl.dedupReadEnd()
-			if err == nil && b3s[j] == oldB3 {
-				dedup[j] = true
-			}
-		}
-	}
-	return buf
-}
-
-// dedupReadBegin and dedupReadEnd bracket a dedup header read, counting
-// it and how many run at once. A pread costs far more than these.
-func (vl *valueLog) dedupReadBegin() {
-	vl.dedupReads.Add(1)
-	n := vl.dedupReadsInFlight.Add(1)
-	for {
-		most := vl.dedupReadsMaxInFlight.Load()
-		if n <= most || vl.dedupReadsMaxInFlight.CompareAndSwap(most, n) {
-			return
-		}
-	}
-}
-
-func (vl *valueLog) dedupReadEnd() { vl.dedupReadsInFlight.Add(-1) }
-
-func vlogHeaderMatchesB3(hdr []byte, vp VPtr, b3 [32]byte) bool {
-	_ = hdr[vlogEntryHeaderSize-1]
-	if ok, _, _ := vlogHeaderCRCOK(hdr); !ok {
-		return false
-	}
-	if binary.LittleEndian.Uint64(hdr[vlogHdrLen:]) != vp.Length {
-		return false
-	}
-	return equal32(hdr[vlogHdrB3:vlogEntryHeaderSize], b3[:])
-}
-
-// appendBatchAndSync writes multiple values to the VLOG with a single fsync.
-// Returns one VPtr per value. Thread-safe unless x is true, in which case the
-// caller must already hold exclusive database access.
-func (vl *valueLog) appendBatchAndSync(values [][]byte, hlcs []HLC, skipSync bool, x bool) ([]VPtr, error) {
-	if !x {
-		vl.mu.Lock()
-		defer vl.mu.Unlock()
-	}
-	return vl.appendBatchAndSyncLocked(values, hlcs, skipSync)
-}
-
-func (vl *valueLog) appendBatchAndSyncLocked(values [][]byte, hlcs []HLC, skipSync bool) ([]VPtr, error) {
-	ptrs := make([]VPtr, len(values))
-	for i, v := range values {
-		vp, err := vl.appendLocked(v, hlcs[i])
-		if err != nil {
-			return nil, err
-		}
-		ptrs[i] = vp
-	}
-	if !skipSync {
-		if err := vl.syncFile(); err != nil {
 			return nil, fmt.Errorf("vlog: batch sync: %w", err)
 		}
 	}
 	return ptrs, nil
-}
-
-// equal32 compares a 32-byte slice with a 32-byte array without allocating.
-func equal32(a []byte, b []byte) bool {
-	_ = a[31]
-	_ = b[31]
-	for i := 0; i < 32; i++ {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }
 
 var ErrTomb = fmt.Errorf("error tombstone found")
@@ -757,7 +504,8 @@ var vlogReadPool = sync.Pool{New: func() any { return new([]byte) }}
 const vlogReadPoolMax = 64 << 10
 
 // read reads a value from the VLOG at the given VPtr, checking the header
-// and value CRCs and the value's blake3. The value is a fresh slice.
+// CRC, and the value CRCs of its stored and decoded bytes. The value is a
+// fresh slice.
 // Thread-safe (uses pread).
 func (vl *valueLog) read(vp VPtr) ([]byte, error) {
 	if err := validateVPtrForRead(vp); err != nil {
@@ -780,7 +528,7 @@ func (vl *valueLog) read(vp VPtr) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	out, _, err := vlogAppendEntryValue(make([]byte, 0, vp.Length), buf[:n], vp, true)
+	out, _, err := vlogAppendEntryValue(make([]byte, 0, vp.Length), buf[:n], vp)
 	if err != nil {
 		return nil, err
 	}
@@ -815,54 +563,11 @@ func (vl *valueLog) readLarge(vp VPtr) ([]byte, error) {
 		if val, err = vlogDecodeAppend(make([]byte, 0, vp.Length), stored, h, vp); err != nil {
 			return nil, err
 		}
-	}
-	b3 := blake3checksum32(val)
-	if !equal32(hdr[vlogHdrB3:], b3[:]) {
-		return nil, fmt.Errorf("vlog: blake3 mismatch at offset %d", vp.Offset)
+		if err := vlogCheckRawCRC(val, h, vp); err != nil {
+			return nil, err
+		}
 	}
 	return val, nil
-}
-
-// Blake3_OnScan selects whether scans (iterator value reads, through
-// vlogReadahead) verify each VLOG value's blake3 hash in addition to its
-// header and value CRC32Cs. Point reads (Get, FetchLarge) always check
-// blake3. Off because blake3 of a 256-byte value costs ~420ns, about 77%
-// of a full-scan row, while the CRC32Cs cost ~26ns and still detect
-// on-disk corruption; turning it on cut full-scan throughput from ~10.9M
-// to ~1.9M rows/s (1M keys, 256B values).
-const Blake3_OnScan = false
-
-// readBlake3 reads just the header of a VLOG entry and returns the
-// 32-byte blake3 checksum without reading the value bytes. This is used for
-// dedup checks: if the blake3 of the new value matches, we can skip the write.
-func (vl *valueLog) readBlake3(vp VPtr) ([32]byte, error) {
-	var hdr [vlogEntryHeaderSize]byte
-	if err := vl.readAt(hdr[:], int64(vp.Offset), "vlog readBlake3"); err != nil {
-		return [32]byte{}, err
-	}
-	return vlogHeaderBlake3(hdr[:], vp)
-}
-
-// readBlake3Locked is readBlake3 for callers holding mu or the exclusive
-// FlexDB lock.
-func (vl *valueLog) readBlake3Locked(vp VPtr) ([32]byte, error) {
-	var hdr [vlogEntryHeaderSize]byte
-	if err := vl.readAtLocked(hdr[:], int64(vp.Offset), "vlog readBlake3"); err != nil {
-		return [32]byte{}, err
-	}
-	return vlogHeaderBlake3(hdr[:], vp)
-}
-
-func vlogHeaderBlake3(hdr []byte, vp VPtr) ([32]byte, error) {
-	var b3 [32]byte
-
-	// Verify hdrCRC before trusting the blake3 bytes.
-	if ok, _, _ := vlogHeaderCRCOK(hdr); !ok {
-		return b3, fmt.Errorf("vlog: readBlake3 hdrCRC mismatch at offset %d", vp.Offset)
-	}
-
-	copy(b3[:], hdr[vlogHdrB3:vlogEntryHeaderSize])
-	return b3, nil
 }
 
 // sync fsyncs the VLOG file.
@@ -983,9 +688,8 @@ func (vl *valueLog) reopen(path string) error {
 // up to vlogReadaheadMax, and later values are served from one large read.
 // A non-sequential access drops back to single-entry reads, so a scattered
 // VLOG is never over-read. Every entry's length, header CRC and value CRC
-// are verified before its value is returned, and its blake3 hash only if
-// Blake3_OnScan is set. Not safe for concurrent use: one per
-// iterator.
+// are verified before its value is returned, and a decoded value's CRC
+// too. Not safe for concurrent use: one per iterator.
 type vlogReadahead struct {
 	buf       []byte
 	off       int64 // file offset of buf[0]
@@ -1105,10 +809,9 @@ func (vl *valueLog) readAheadAppend(dst []byte, vp VPtr, ra *vlogReadahead, back
 }
 
 // readAheadServe verifies the entry at the start of e (which may run past
-// it), appends its value to dst and records where the entry lies. It
-// serves scans, so it checks blake3 only if Blake3_OnScan.
+// it), appends its value to dst and records where the entry lies.
 func (vl *valueLog) readAheadServe(dst, e []byte, vp VPtr, ra *vlogReadahead, start int64) ([]byte, error) {
-	out, entryLen, err := vlogAppendEntryValue(dst, e, vp, Blake3_OnScan)
+	out, entryLen, err := vlogAppendEntryValue(dst, e, vp)
 	if err != nil {
 		return dst, err
 	}

@@ -267,8 +267,8 @@ func TestKeyCountersConcurrentReaders(t *testing.T) {
 // while the flush merges the same keys into the same pages in key order
 // anyway. A flush must apply the corrections from its own merge: no
 // separate lookup pass. Covers every writer that defers: Put, Delete,
-// Merge, small batches, and large-value batches whose dedup lookup found
-// the FlexSpace version.
+// Merge, small batches, and large-value batches whose old-state lookup
+// found the FlexSpace version.
 func TestFlushAppliesDeferredCountsWithoutLookupPass(t *testing.T) {
 	fs, dir := newTestFS(t)
 	db, err := OpenFlexDB(dir, &Config{FS: fs, OmitMemWalFsync: true, DisableBackgroundFlush: true})

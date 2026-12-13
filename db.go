@@ -509,8 +509,6 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 
 	// Write large values to VLOG with a single batch fsync. The WAL then
 	// stores VPtrs (not full values), so large values are written exactly once.
-	// Blake3 dedup: if the old VLOG entry has the same checksum, reuse the
-	// old VPtr and skip the write. See "HLC STALENESS IN VLOG HEADERS" in vlog.go.
 	var largeIndices []int
 	var largeOldStates []keyState
 	if db.vlog != nil {
@@ -518,98 +516,75 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 		// in key order below so random-key batches do not thrash the interval
 		// cache. Results stay indexed by the original batch order.
 		var largeValues [][]byte
-		var oldVPs []VPtr
 		for i, kv := range s.puts {
 			if kv.Value != nil && len(kv.Value) > vlogInlineThreshold {
 				largeIndices = append(largeIndices, i)
 				largeValues = append(largeValues, kv.Value)
 			}
 		}
-		if len(largeIndices) > 0 {
-			oldVPs = make([]VPtr, len(largeIndices))
-			if useBulkInitial && db.ff.Size() == 0 {
-				// Pristine initial load: there is no old VLOG entry to dedup.
+		// The old state of each key (for the live counts) is looked up
+		// here, before any insert; a bulk initial load does not need it.
+		if len(largeIndices) > 0 && !useBulkInitial {
+			var nh memSparseIndexTreeHandler
+			largeOldStates = make([]keyState, len(largeIndices))
+			lookupOrder := make([]int, 0, len(largeIndices))
+			if db.keyBloomComplete && db.keyBloom != nil {
+				// A key the bloom filter has not seen is new: add
+				// it now. The probes miss the cache, so a large
+				// batch spreads them over the cores, as it does its
+				// checksums; the filter takes concurrent adds. A key
+				// twice in the batch may then look new both times;
+				// either way its lookup, done before any insert,
+				// would find nothing, and the memtable insert of the
+				// second copy reports the first as replaced.
+				forValueChunks(largeValues, batchWorkers(largeValues), func(_, lo, hi int) {
+					add := keyBloomAdder{b: db.keyBloom}
+					for j := lo; j < hi; j++ {
+						h1, h2 := keyBloomHashes(s.puts[largeIndices[j]].Key)
+						if !db.keyBloom.mayContainHashes(h1, h2) {
+							add.add(h1, h2)
+							largeOldStates[j] = ksNotExistsKeyBloomAdded
+						}
+					}
+					add.done()
+				})
+				for j := range largeIndices {
+					if largeOldStates[j] != ksNotExistsKeyBloomAdded {
+						lookupOrder = append(lookupOrder, j)
+					}
+				}
 			} else {
-				var nh memSparseIndexTreeHandler
-				if useBulkInitial {
-					lookupOrder := make([]int, len(largeIndices))
-					for i := range lookupOrder {
-						lookupOrder[i] = i
-					}
-					sort.Slice(lookupOrder, func(i, j int) bool {
-						return s.puts[largeIndices[lookupOrder[i]]].Key < s.puts[largeIndices[lookupOrder[j]]].Key
-					})
-					for _, j := range lookupOrder {
-						oldVPs[j] = db.lookupOldFlexSpaceVPtrWithHint(s.puts[largeIndices[j]].Key, &nh, x)
-					}
-				} else {
-					largeOldStates = make([]keyState, len(largeIndices))
-					lookupOrder := make([]int, 0, len(largeIndices))
-					if db.keyBloomComplete && db.keyBloom != nil {
-						// A key the bloom filter has not seen is new: add
-						// it now. The probes miss the cache, so a large
-						// batch spreads them over the cores, as it does its
-						// checksums; the filter takes concurrent adds. A key
-						// twice in the batch may then look new both times;
-						// either way its lookup, done before any insert,
-						// would find nothing, and the memtable insert of the
-						// second copy reports the first as replaced.
-						forValueChunks(largeValues, batchWorkers(largeValues), func(_, lo, hi int) {
-							add := keyBloomAdder{b: db.keyBloom}
-							for j := lo; j < hi; j++ {
-								h1, h2 := keyBloomHashes(s.puts[largeIndices[j]].Key)
-								if !db.keyBloom.mayContainHashes(h1, h2) {
-									add.add(h1, h2)
-									largeOldStates[j] = ksNotExistsKeyBloomAdded
-								}
-							}
-							add.done()
-						})
-						for j := range largeIndices {
-							if largeOldStates[j] != ksNotExistsKeyBloomAdded {
-								lookupOrder = append(lookupOrder, j)
-							}
-						}
+				for j, idx := range largeIndices {
+					if db.keyBloomMayExistLocked(s.puts[idx].Key, x) {
+						lookupOrder = append(lookupOrder, j)
 					} else {
-						for j, idx := range largeIndices {
-							if db.keyBloomMayExistLocked(s.puts[idx].Key, x) {
-								lookupOrder = append(lookupOrder, j)
-							} else {
-								largeOldStates[j] = ksNotExists
-							}
-						}
+						largeOldStates[j] = ksNotExists
 					}
-					sort.Slice(lookupOrder, func(i, j int) bool {
-						return s.puts[largeIndices[lookupOrder[i]]].Key < s.puts[largeIndices[lookupOrder[j]]].Key
-					})
-					for _, j := range lookupOrder {
-						// Batch commits keep full dedup (unlike single-key
-						// Put): re-loading the same data yields adjacent old
-						// VPtrs whose headers markBatchDedupHits reads in
-						// coalesced spans, so identical reloads stay cheap and
-						// do not grow the VLOG.
-						oldKV, oldFound, oldVP, _ := db.lookupOldKVAndVPtrWithHintNoBloom(s.puts[largeIndices[j]].Key, &nh, x)
-						oldVPs[j] = oldVP
-						if oldFound {
-							largeOldStates[j] = kvToState(oldKV)
-						} else {
-							largeOldStates[j] = ksNotExists
-						}
-					}
+				}
+			}
+			sort.Slice(lookupOrder, func(i, j int) bool {
+				return s.puts[largeIndices[lookupOrder[i]]].Key < s.puts[largeIndices[lookupOrder[j]]].Key
+			})
+			for _, j := range lookupOrder {
+				oldKV, oldFound, _, _ := db.lookupOldKVAndVPtrWithHintNoBloom(s.puts[largeIndices[j]].Key, &nh, x)
+				if oldFound {
+					largeOldStates[j] = kvToState(oldKV)
+				} else {
+					largeOldStates[j] = ksNotExists
 				}
 			}
 		}
 		if len(largeValues) > 0 {
 			s.allValuesAliasKeys = false
-			// Batch write with blake3 dedup. Its fsync runs while the
-			// commit goes on with the memtable and the MEMWAL record, which
-			// need no I/O: the MEMWAL write waits for it (flushVLOGBuf),
-			// and so does the commit before it returns.
-			ptrs, dedupHits, err := db.vlog.appendBatchDedupAndSync(largeValues, curHLC, oldVPs, true, x)
+			// The batch's fsync runs while the commit goes on with the
+			// memtable and the MEMWAL record, which need no I/O: the
+			// MEMWAL write waits for it (flushVLOGBuf), and so does the
+			// commit before it returns.
+			ptrs, err := db.vlog.appendBatchOneHLCAndSync(largeValues, curHLC, true, x)
 			if err != nil {
 				return HLCInterval{}, nil, fmt.Errorf("flexdb: vlog batch append: %w", err)
 			}
-			if !db.cfg.OmitMemWalFsync && dedupHits < len(largeValues) {
+			if !db.cfg.OmitMemWalFsync {
 				if err := db.vlog.startSync(); err != nil {
 					return HLCInterval{}, nil, err
 				}
@@ -1709,42 +1684,6 @@ func (db *FlexDB) writeLockHeldKeyState(key string) keyState {
 	return kvToState(kv)
 }
 
-// lookupOldVPtr searches for an existing VPtr for the given key.
-// Checks the active memtable, inactive memtable, and FlexSpace (in that order).
-// Returns a zero VPtr if the key doesn't exist or doesn't have a VLOG value.
-// Used by the VLOG dedup path to avoid writing duplicate large values.
-// Caller must hold topMutRW.Lock().
-func (db *FlexDB) lookupOldVPtr(key string, x bool) VPtr {
-	_, _, vp := db.lookupOldKVAndVPtr(key, x)
-	return vp
-}
-
-func (db *FlexDB) lookupOldKVAndVPtr(key string, x bool) (KV, bool, VPtr) {
-	if !db.keyBloomMayExistLocked(key, x) {
-		return KV{}, false, VPtr{}
-	}
-	return db.lookupOldKVAndVPtrNoBloom(key, x)
-}
-
-func (db *FlexDB) lookupOldKVAndVPtrNoBloom(key string, x bool) (KV, bool, VPtr) {
-	// Check the memtables first (most likely hit for repeated overwrites).
-	if kv, ok := db.memGet(key, x); ok {
-		if kv.HasVPtr() {
-			return kv, true, kv.Vptr
-		}
-		return kv, true, VPtr{}
-	}
-	// Check FlexSpace (loads interval cache if needed).
-	if db.ff.Size() == 0 {
-		return KV{}, false, VPtr{}
-	}
-	kv, ok, _ := db.getPassthroughKV(key, x)
-	if ok && kv.HasVPtr() {
-		return kv, true, kv.Vptr
-	}
-	return kv, ok, VPtr{}
-}
-
 // lookupOldKVAndVPtrWithHintNoBloom returns the key's current version from
 // the memtable or else FlexSpace; fromMem reports which.
 func (db *FlexDB) lookupOldKVAndVPtrWithHintNoBloom(key string, nh *memSparseIndexTreeHandler, x bool) (kv KV, found bool, vp VPtr, fromMem bool) {
@@ -1764,40 +1703,6 @@ func (db *FlexDB) lookupOldKVAndVPtrWithHintNoBloom(key string, nh *memSparseInd
 		return kv, true, kv.Vptr, false
 	}
 	return kv, ok, VPtr{}, false
-}
-
-// lookupOldFlexSpaceVPtr searches only the already-materialized FlexSpace.
-// Pre-AllowReads batch ingest keeps new writes in an append-only bulk builder;
-// asking that builder for old VPtrs forces a large transient index and defeats
-// the load path. During pristine initial bulk loads there is no old FlexSpace
-// value anyway, and during reload/merge loads this still permits dedup against
-// the previously materialized database.
-func (db *FlexDB) lookupOldFlexSpaceVPtr(key string, x bool) VPtr {
-	if db.ff.Size() == 0 {
-		return VPtr{}
-	}
-	if !db.keyBloomMayExistLocked(key, x) {
-		return VPtr{}
-	}
-	kv, ok, _ := db.getPassthroughKV(key, x)
-	if ok && kv.HasVPtr() {
-		return kv.Vptr
-	}
-	return VPtr{}
-}
-
-func (db *FlexDB) lookupOldFlexSpaceVPtrWithHint(key string, nh *memSparseIndexTreeHandler, x bool) VPtr {
-	if db.ff.Size() == 0 {
-		return VPtr{}
-	}
-	if !db.keyBloomMayExistLocked(key, x) {
-		return VPtr{}
-	}
-	kv, ok, _ := db.getPassthroughKVWithHint(key, nh, x)
-	if ok && kv.HasVPtr() {
-		return kv.Vptr
-	}
-	return VPtr{}
 }
 
 // Len returns the total number of live (non-tombstone) keys in the database.
@@ -2818,8 +2723,8 @@ func (db *FlexDB) vacuumVLOGXLocked() (*VacuumVLOGStats, error) {
 	// is no garbage to reclaim, and copying the whole VLOG plus rewriting
 	// every interval would be pure write amplification (the audit measured
 	// 13-17s on 1M x 256B values for zero bytes reclaimed). Exact equality
-	// is required: shared VPtrs (dedup) make the sum exceed the file size,
-	// and dead entries make it fall short; both take the full path.
+	// is required: shared VPtrs make the sum exceed the file size, and
+	// dead entries make it fall short; both take the full path.
 	// The full path also lays live values out in key order, which lets
 	// scans read the VLOG sequentially in large chunks (vlogReadahead).
 	// A garbage-free VLOG is not rewritten just to reorder it: that costs
@@ -3481,8 +3386,8 @@ func (db *FlexDB) extraAnchorTagsInInterval(anchorLoff uint64, psize uint64) []u
 //     and is readable and kv128-decodable
 //  6. Sorted keys: keys within each decoded interval are in sorted order
 //  7. Anchor coverage: anchor loff+psize spans tile the FlexSpace without gaps/overlaps
-//  8. VLOG blake3: for every KV with a VPtr, read the VLOG entry and verify
-//     hdrCRC, valCRC, and blake3 checksum of value bytes
+//  8. VLOG values: for every KV with a VPtr, read the VLOG entry and verify
+//     its hdrCRC, valCRC (stored bytes) and rawCRC (decoded value)
 //
 // Returns nil if no errors found.
 func (db *FlexDB) CheckIntegrity() []IntegrityError {
@@ -3654,21 +3559,21 @@ func (db *FlexDB) CheckIntegrity() []IntegrityError {
 	ffSize := ff.Size()
 	vlogChecked := 0
 
-	// checkVlogBlake3 verifies a single KV's VLOG entry if it has a VPtr.
-	checkVlogBlake3 := func(kv *KV, anchorIdx int, anchorKey string) {
+	// checkVlogValue verifies a single KV's VLOG entry if it has a VPtr.
+	checkVlogValue := func(kv *KV, anchorIdx int, anchorKey string) {
 		if !kv.HasVPtr() {
 			return
 		}
 		if db.vlog == nil {
-			addErr("vlog_blake3",
+			addErr("vlog_value",
 				fmt.Sprintf("anchor %d (key=%q): KV %q has VPtr but no VLOG file",
 					anchorIdx, anchorKey, kv.Key), false)
 			return
 		}
-		// read() verifies hdrCRC, valCRC, and blake3 of the value bytes.
+		// read() verifies the hdrCRC, valCRC and rawCRC.
 		_, err := db.vlog.read(kv.Vptr)
 		if err != nil {
-			addErr("vlog_blake3",
+			addErr("vlog_value",
 				fmt.Sprintf("anchor %d (key=%q): KV %q VPtr{Off=%d,Len=%d}: %v",
 					anchorIdx, anchorKey, kv.Key, kv.Vptr.Offset, kv.Vptr.Length, err), false)
 			return
@@ -3758,7 +3663,7 @@ func (db *FlexDB) CheckIntegrity() []IntegrityError {
 						}
 						prevKey = kvs[ki].Key
 						hasPrev = true
-						checkVlogBlake3(&kvs[ki], anchorCount, anchor.key)
+						checkVlogValue(&kvs[ki], anchorCount, anchor.key)
 					}
 					src = src[consumed:]
 				}
@@ -4141,18 +4046,7 @@ func (db *FlexDB) writeLockHeldPutWithHook(beforeWrite func() error, key string,
 	}
 
 	if db.vlog != nil && value != nil && len(value) > vlogInlineThreshold {
-		// Blake3 dedup against the old VLOG entry is attempted only when the
-		// old version is still in the memtable (a hot rewrite). An old
-		// version already flushed to FlexSpace is not deduped: reading its
-		// VLOG header costs a random read on every overwrite to save a write
-		// only in the rare unchanged-value case; an unchanged rewrite there
-		// leaves a dead VLOG entry that VacuumVLOG reclaims.
-		// See "HLC STALENESS IN VLOG HEADERS" in vlog.go.
-		var oldVP VPtr
-		if memOld, ok := db.mt.get(key, x); ok && memOld.HasVPtr() {
-			oldVP = memOld.Vptr
-		}
-		vp, _, err := db.vlog.appendDedupAndSync(value, hlcVal, oldVP, db.cfg.OmitMemWalFsync, x)
+		vp, err := db.vlog.appendAndSync(value, hlcVal, db.cfg.OmitMemWalFsync, x)
 		if err != nil {
 			return 0, fmt.Errorf("flexdb: vlog append: %w", err)
 		}

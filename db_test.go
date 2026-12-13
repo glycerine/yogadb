@@ -1388,9 +1388,9 @@ func TestFlexDB_CheckIntegrity_Clean(t *testing.T) {
 	}
 }
 
-// TestFlexDB_CheckIntegrity_VLOGBlake3 verifies that CheckIntegrity validates
-// blake3 checksums of VLOG entries for keys with large values.
-func TestFlexDB_CheckIntegrity_VLOGBlake3(t *testing.T) {
+// TestFlexDB_CheckIntegrity_VLOGValues verifies that CheckIntegrity validates
+// the checksums of VLOG entries for keys with large values.
+func TestFlexDB_CheckIntegrity_VLOGValues(t *testing.T) {
 	fs, dir := newTestFS(t)
 	db := openTestDBAt(fs, t, dir, nil)
 
@@ -1402,10 +1402,10 @@ func TestFlexDB_CheckIntegrity_VLOGBlake3(t *testing.T) {
 	db.Sync()
 	mustCheckIntegrity(t, db)
 
-	// Overwrite half with same values (dedup) and half with new values.
+	// Overwrite half with same values and half with new values.
 	for i := 0; i < 25; i++ {
 		key := fmt.Sprintf("vlog_b3_%04d", i)
-		mustPut(t, db, key, makeTestValue(200+i)) // same value, dedup
+		mustPut(t, db, key, makeTestValue(200+i)) // same value
 	}
 	for i := 25; i < 50; i++ {
 		key := fmt.Sprintf("vlog_b3_%04d", i)

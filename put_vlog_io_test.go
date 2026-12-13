@@ -39,7 +39,7 @@ func bigVal(key string, gen int) []byte {
 
 // Audit finding: an online Put of a 256B value took 10-12us. Overwriting a
 // key whose old version was flushed probed FlexSpace for the old VPtr, then
-// read that VLOG entry's header (a random pread) for blake3 dedup, then did
+// read that VLOG entry's header (a random pread) for value dedup, then did
 // a pwrite for the new entry, and finally probed FlexSpace a second time
 // for the key counters. An overwrite with a new value must not read the
 // VLOG at all, and Puts must not each cost a VLOG write syscall.

@@ -108,24 +108,15 @@ func (db *FlexDB) snapshotLookup(key string) (KV, bool, error) {
 
 // Append directly from the caller buffer. Large values can span many
 // segments without a second value-sized allocation.
-func (db *FlexDB) snapshotAppendValue(value []byte, hlc HLC, old VPtr, force bool) (VPtr, error) {
+func (db *FlexDB) snapshotAppendValue(value []byte, hlc HLC, force bool) (VPtr, error) {
 	vl := db.vlog
-	digest := blake3checksum32(value)
-	if old.Length == uint64(len(value)) {
-		previous, err := vl.readBlake3(old)
-		if err != nil {
-			return VPtr{}, err
-		}
-		if previous == digest {
-			return old, nil
-		}
-	}
 	if int64(len(value)) > math.MaxInt64-vlogEntryHeaderSize-vl.tail {
 		return VPtr{}, errors.New("snapshot VLOG exceeds file address space")
 	}
 	_, stored, codec := vlogStore(nil, value, vl.codec)
 	var hdr [vlogEntryHeaderSize]byte
-	encodeVLOGHeader(hdr[:], len(value), stored, codec, hlc, digest)
+	valCRC, rawCRC := vlogCRCs(value, stored, codec)
+	encodeVLOGHeader(hdr[:], len(value), stored, codec, hlc, valCRC, rawCRC)
 	values := db.snap.values
 	start, err := values.write(hdr[:])
 	if err == nil {
@@ -158,11 +149,7 @@ func (db *FlexDB) appendSnapshotKV(key string, value []byte, typ uint64, del boo
 		kv.Vptr = VPtr{Length: rawVlenTombstone}
 		kv.Value = nil
 	} else if len(value) > vlogInlineThreshold {
-		var oldPtr VPtr
-		if found && old.HasVPtr() {
-			oldPtr = old.Vptr
-		}
-		kv.Vptr, err = db.snapshotAppendValue(value, hlc, oldPtr, forceValue)
+		kv.Vptr, err = db.snapshotAppendValue(value, hlc, forceValue)
 		if err != nil {
 			return err
 		}

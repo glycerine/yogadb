@@ -240,7 +240,7 @@ func (s *vlogScatter) readChunk(c int) {
 		from := len(arena)
 		if err := readAtFull(s.vl.fd, e, int64(vp.Offset), "vlog scatter"); err != nil {
 			s.errs[i] = err
-		} else if out, elen, err := vlogAppendEntryValue(arena, e, vp, Blake3_OnScan); err != nil {
+		} else if out, elen, err := vlogAppendEntryValue(arena, e, vp); err != nil {
 			s.errs[i] = err
 		} else {
 			arena = out

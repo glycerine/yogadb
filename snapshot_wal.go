@@ -13,7 +13,6 @@ import (
 	"math"
 	"path/filepath"
 
-	"github.com/glycerine/blake3"
 	"github.com/glycerine/vfs"
 )
 
@@ -246,8 +245,8 @@ func (r *walImportReader) Read(p []byte) (int, error) {
 // from r to w, checking it is a valid entry for a value of length bytes,
 // and returns the entry's length. A raw value, even of many gigabytes,
 // streams through the fixed-size buf; a compressed one (at most one codec
-// block) is decoded in memory to check its blake3.
-// The HLC in a deduplicated value header can precede the record's HLC.
+// block) is decoded in memory to check its CRCs.
+// The HLC in a value header need not be the record's HLC.
 func validateSnapshotValue(r io.Reader, w io.Writer, length uint64, buf []byte) (int64, error) {
 	if length <= vlogInlineThreshold || length > math.MaxInt64-vlogEntryHeaderSize {
 		return 0, errors.New("invalid WAL value length")
@@ -277,7 +276,7 @@ func validateSnapshotValue(r io.Reader, w io.Writer, length uint64, buf []byte) 
 			return 0, err
 		}
 		entry := append(hdr[:], stored...)
-		if _, _, err := vlogAppendEntryValue(nil, entry, vp, true); err != nil {
+		if _, _, err := vlogAppendEntryValue(nil, entry, vp); err != nil {
 			return 0, errors.New("snapshot value checksum mismatch")
 		}
 		if _, err := w.Write(stored); err != nil {
@@ -286,15 +285,14 @@ func validateSnapshotValue(r io.Reader, w io.Writer, length uint64, buf []byte) 
 		return entryLen, nil
 	}
 	crc := crc32.New(crc32cTable)
-	b3 := blake3.New(32, nil)
-	n, err := io.CopyBuffer(io.MultiWriter(w, crc, b3), io.LimitReader(r, int64(length)), buf)
+	n, err := io.CopyBuffer(io.MultiWriter(w, crc), io.LimitReader(r, int64(length)), buf)
 	if err != nil {
 		return 0, err
 	}
 	if n != int64(length) {
 		return 0, io.ErrUnexpectedEOF
 	}
-	if crc.Sum32() != h.valCRC || !bytes.Equal(b3.Sum(nil), hdr[vlogHdrB3:]) {
+	if crc.Sum32() != h.valCRC {
 		return 0, errors.New("snapshot value checksum mismatch")
 	}
 	return entryLen, nil
