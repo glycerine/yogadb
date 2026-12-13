@@ -340,7 +340,11 @@ func (db *FlexDB) endWrite(w uint32, h HLC) {
 	// Move the version floor up, if writers are keeping versions for
 	// want of it. Never waits.
 	if db.mvcc.lagging.Load() {
-		db.mvcc.advanceGrace()
+		if h != 0 {
+			db.mvcc.advanceGraceAt(int64(h))
+		} else {
+			db.mvcc.advanceGrace()
+		}
 	}
 }
 

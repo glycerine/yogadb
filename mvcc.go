@@ -144,7 +144,14 @@ func (m *mvccState) noteKept() {
 const graceGap = 50 * time.Microsecond
 
 func (m *mvccState) advanceGrace() {
-	now := time.Now().UnixNano()
+	m.advanceGraceAt(time.Now().UnixNano())
+}
+
+// advanceGraceAt is advanceGrace for a caller that knows the time: now, in
+// Unix nanoseconds. A writer passes its HLC, whose upper 48 bits are the
+// time it was taken (to 65us), which saves a clock read on every Put while
+// the floor lags.
+func (m *mvccState) advanceGraceAt(now int64) {
 	if now < m.nextGrace.Load() || !m.graceBusy.CompareAndSwap(false, true) {
 		return
 	}
