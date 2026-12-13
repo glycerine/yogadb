@@ -588,9 +588,37 @@ the memtables are published together, after the lower layer
 (`publishMemSet`; the reader takes them in one step, as `rVer` does),
 and maintenance closes a gate (`fastGate`, in `Lock`) and waits for the
 fast Gets under way before it sweeps. A Get whose interval is not
-cached still takes a stripe and reads FlexSpace under it: the FlexTree
-and physical reuse are still to do (parts 3 and 4), and iterators still
-read under stripes.
+cached still takes a stripe and reads FlexSpace under it, unless its
+page has a published location (below).
+
+(4) **Pages on disk with no lock** (`lowerMiss`). Rather than make the
+FlexTree copy-on-write (part 3), a reader skips it: each anchor carries
+`seq`, bumped whenever its interval is rewritten (`storeFce` of a dirty
+entry, which also clears `loc`), and `loc`, the page's physical extents
+stamped with the `seq` and FlexSpace's `gcGen` (bumped by each GC) they
+were computed at. The extents are computed under the writer's lock, at
+the end of a sweep (`publishLocs`), for anchors evicted from the cache
+or read in place: never for bytes still in the log buffer or in an
+unwritten block. A reader checks seq, gcGen and the stamp, preads, and
+checks seq and gcGen again; if any changed it falls back to a stripe.
+Physical bytes are rewritten only by a rewrite of the interval (seq) or
+by GC (gcGen), so a read whose checks hold read the page as it was when
+published (`Seq.lean`, `accepted_reads_published`). When the cache has
+room the reader declines, so the striped path caches the interval.
+
+(5) **A View's iterators** read the lower layer with no stripe
+(`iter_lockfree.go`): the cursor finds intervals in the published index
+and reads each interval's rows as a slice (a view, or a page read as in
+(4)), never written while held, since every change to an interval's rows
+is copy-on-write. It moves to the next interval by key, past the last row
+it read, in the index published then, and starts a seek again if the
+index changed while it read an interval (a split's shorter left view
+read with the older index, which lacks the right anchor, would skip the
+right interval's rows: `TestLockFreeScanAcrossSplit`). Only an interval
+neither cached nor located is loaded under a stripe. A full scan against
+a flush no longer pauses the flusher (563 pauses to none in one flush);
+the flush still waits for a View begun before the rotation (G2).
+Iterators outside a View, and the flusher's sweeps, remain.
 
 Proofs: `Split.lean`, `split_lookup_newest`: a reader that found nothing
 visible in its memtables and reads the lower layer any number of steps
