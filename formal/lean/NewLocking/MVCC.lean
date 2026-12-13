@@ -162,6 +162,11 @@ structure St (W R K Sh : Type) where
   fcand : Nat
   lower : K → Option Nat
   hist : K → Nat → Prop
+  /-- (ghost) The epoch when generation `g` was dropped, and the epoch when
+  the last grace period, of a flush or a reclaim, ended: a dropped
+  memtable's memory may be reused once `dropE g < doneE` (`reuse_safe`). -/
+  dropE : Nat → Nat
+  doneE : Nat
 
 variable {W R K Sh : Type} [DecidableEq W] [DecidableEq R] [DecidableEq K] [DecidableEq Sh]
 
@@ -318,13 +323,14 @@ inductive Step : St W R K Sh → St W R K Sh → Prop
       s.fl = .wait F → Step s { s with fl := .wait (fun _ => True) }
   | fWaitDone (s : St W R K Sh) (F : Sh → Prop) :
       s.fl = .wait F → (∀ x, ¬ F x) →
-      Step s { s with fl := .inst (fun _ => False), floor := max s.floor s.fcand }
+      Step s { s with fl := .inst (fun _ => False), floor := max s.floor s.fcand, doneE := s.epoch }
   | fInst (s : St W R K Sh) (D : K → Prop) (k : K) (lw : K → Option Nat) :
       s.fl = .inst D → ¬ D k → NewLower s k lw →
       Step s { s with fl := .inst (fun x => x = k ∨ D x), lower := lw }
   | fDone (s : St W R K Sh) (D : K → Prop) :
       s.fl = .inst D → (∀ k, D k) → Step s { s with fl := .drop }
-  | fDrop (s : St W R K Sh) : s.fl = .drop → Step s { s with fl := .idle, lo := s.lo + 1 }
+  | fDrop (s : St W R K Sh) : s.fl = .drop →
+      Step s { s with fl := .idle, lo := s.lo + 1, dropE := set s.dropE s.lo s.epoch }
   /- A reclaim grace period: the same flip and drain, with no install after
   it; at its end the floor moves up to the watermark as it was at the flip. -/
   | fRStart (s : St W R K Sh) : s.fl = .idle →
@@ -337,14 +343,14 @@ inductive Step : St W R K Sh → St W R K Sh → Prop
       s.fl = .rwait F → Step s { s with fl := .rwait (fun _ => True) }
   | fRDone (s : St W R K Sh) (F : Sh → Prop) :
       s.fl = .rwait F → (∀ x, ¬ F x) →
-      Step s { s with fl := .idle, floor := max s.floor s.fcand }
+      Step s { s with fl := .idle, floor := max s.floor s.fcand, doneE := s.epoch }
 
 def Init (s : St W R K Sh) : Prop :=
   (∀ w, (s.w w).ph = .idle) ∧ (∀ r, (s.r r).ph = .idle) ∧ s.rot = .idle ∧ s.fl = .idle ∧
   s.clock = 0 ∧ s.visible = 0 ∧ s.retMax = 0 ∧ s.epoch = 0 ∧ s.act = 0 ∧ s.lo = 0 ∧
   s.floor = 0 ∧ s.fcand = 0 ∧
   (∀ g k h, ¬ s.mem g k h) ∧ (∀ g k h, ¬ s.gone g k h) ∧
-  (∀ k, s.lower k = none) ∧ (∀ k h, ¬ s.hist k h)
+  (∀ k, s.lower k = none) ∧ (∀ k h, ¬ s.hist k h) ∧ s.doneE = 0
 
 inductive Reach : St W R K Sh → Prop
   | init (s : St W R K Sh) : Init s → Reach s
@@ -1132,9 +1138,9 @@ theorem inv_fl {s : St W R K Sh} (hi : Inv s) (fl' : FPh K Sh) (ep fc fo : Nat)
       (g < s.lo ∨ (g = s.lo ∧ fl'.installing)) → s.mem g k h → h ≤ (s.r r).S)
     (hcv : fc ≤ s.visible)
     (hcc : ∀ r, (s.r r).ph.hasS → (s.r r).e = ep → fc ≤ (s.r r).S)
-    (hfo : s.Floor fo) :
-    Inv { s with fl := fl', epoch := ep, fcand := fc, floor := fo } := by
-  have ii := inst_congr (s := s) (s' := { s with fl := fl', epoch := ep, fcand := fc, floor := fo })
+    (hfo : s.Floor fo) (dn : Nat := s.doneE) :
+    Inv { s with fl := fl', epoch := ep, fcand := fc, floor := fo, doneE := dn } := by
+  have ii := inst_congr (s := s) (s' := { s with fl := fl', epoch := ep, fcand := fc, floor := fo, doneE := dn })
     rfl rfl hd
   exact { hi with
     floor_ok := hfo
@@ -1224,12 +1230,12 @@ theorem floor_up {s : St W R K Sh} (hi : Inv s)
 the flip, so its snapshot covers the generation about to be installed. -/
 theorem inv_fWaitDone {s : St W R K Sh} (hi : Inv s) (F : Sh → Prop) (h1 : s.fl = .wait F)
     (h2 : ∀ x, ¬ F x) :
-    Inv { s with fl := .inst (fun _ => False), floor := max s.floor s.fcand } := by
+    Inv { s with fl := .inst (fun _ => False), floor := max s.floor s.fcand, doneE := s.epoch } := by
   have cur : ∀ r, (s.r r).ph.isPassed → (s.r r).e = s.epoch := fun r hr => by
     rcases hi.passed_e r hr with h | ⟨_, F', hF, hs⟩
     · exact h
     · rw [h1, FPh.waits_wait] at hF; subst hF; exact absurd hs (h2 _)
-  have := inv_fl hi (.inst (fun _ => False)) s.epoch s.fcand (max s.floor s.fcand) (Nat.le_refl _)
+  have := inv_fl hi (.inst (fun _ => False)) s.epoch s.fcand (max s.floor s.fcand) (dn := s.epoch) (Nat.le_refl _)
     (by rw [h1]; simp [FPh.done])
     (fun _ => hi.lo_act.2 (by rw [h1]; trivial))
     (fun r hr => Or.inl (cur r hr))
@@ -1321,9 +1327,9 @@ theorem inv_fDone {s : St W R K Sh} (hi : Inv s) (D : K → Prop) (h1 : s.fl = .
   exact this
 
 theorem inv_fDrop {s : St W R K Sh} (hi : Inv s) (h1 : s.fl = .drop) :
-    Inv { s with fl := .idle, lo := s.lo + 1 } := by
+    Inv { s with fl := .idle, lo := s.lo + 1, dropE := set s.dropE s.lo s.epoch } := by
   have busy := hi.lo_act.2 (by rw [h1]; trivial)
-  have ii : ∀ k h, ({ s with fl := .idle, lo := s.lo + 1 } : St W R K Sh).Inst k h ↔ s.Inst k h := by
+  have ii : ∀ k h, ({ s with fl := .idle, lo := s.lo + 1, dropE := set s.dropE s.lo s.epoch } : St W R K Sh).Inst k h ↔ s.Inst k h := by
     intro k h
     simp only [St.Inst, FPh.done, h1, true_and]
     constructor
@@ -1405,12 +1411,12 @@ theorem inv_fRRestart {s : St W R K Sh} (hi : Inv s) (F : Sh → Prop) (h1 : s.f
 /-- A reclaim grace period is over: the floor moves up to the candidate. -/
 theorem inv_fRDone {s : St W R K Sh} (hi : Inv s) (F : Sh → Prop) (h1 : s.fl = .rwait F)
     (h2 : ∀ x, ¬ F x) :
-    Inv { s with fl := .idle, floor := max s.floor s.fcand } := by
+    Inv { s with fl := .idle, floor := max s.floor s.fcand, doneE := s.epoch } := by
   have cur : ∀ r, (s.r r).ph.isPassed → (s.r r).e = s.epoch := fun r hr => by
     rcases hi.passed_e r hr with h | ⟨_, F', hF, hs⟩
     · exact h
     · rw [h1, FPh.waits_rwait] at hF; subst hF; exact absurd hs (h2 _)
-  have := inv_fl hi .idle s.epoch s.fcand (max s.floor s.fcand) (Nat.le_refl _)
+  have := inv_fl hi .idle s.epoch s.fcand (max s.floor s.fcand) (dn := s.epoch) (Nat.le_refl _)
     (by rw [h1]; simp [FPh.done]) (by simp [FPh.busy])
     (fun r hr => Or.inl (cur r hr))
     (by simp [FPh.grace])
@@ -1486,7 +1492,7 @@ theorem inv_step {s s' : St W R K Sh} (hi : Inv s) (hs : Step s s') : Inv s' := 
   | fRDone F h1 h2 => exact inv_fRDone hi F h1 h2
 
 theorem inv_init {s : St W R K Sh} (h : Init s) : Inv s := by
-  obtain ⟨hw, hr, hrot, hfl, hc, hv, hret, _, hact, hlo, hfloor, hfc, hmem, hgone, hlow, hhist⟩ := h
+  obtain ⟨hw, hr, hrot, hfl, hc, hv, hret, _, hact, hlo, hfloor, hfc, hmem, hgone, hlow, hhist, _⟩ := h
   have nomem : ∀ k h, ¬ s.Inst k h := by
     rintro k h (⟨g, _, hm⟩ | ⟨_, hm⟩) <;> exact hmem _ _ _ hm
   exact {
@@ -1785,6 +1791,141 @@ theorem readers_never_wait (s : St W R K Sh) (r : R) :
   | snapped => exact ⟨_, Step.rVer s r hp⟩
   | ready => exact ⟨_, Step.rUnreg s r hp⟩
 
+/-! ## Reusing a dropped memtable
+
+A View keeps the memtables of the version it loaded (`vlo .. vact`) for
+its lifetime, and reads them after the flusher has dropped them. The code
+reuses a dropped memtable's memory for a later active one, so it must not
+do that while a reader may still have it in its version. The rule: reuse
+generation `g` only once a grace period that began after `g`'s drop has
+ended (`dropE g < doneE`). `reuse_safe`: then no ready reader has `g` in
+its version. -/
+
+/-- The bookkeeping behind the reuse rule, on top of `Inv`. -/
+structure Inv2 (s : St W R K Sh) : Prop where
+  done_le : s.doneE ≤ s.epoch
+  /-- Every reader past its check registered at or after the end of the
+  last grace period. -/
+  passed_done : ∀ r, (s.r r).ph.isPassed → s.doneE ≤ (s.r r).e
+  /-- A ready reader that has a dropped generation in its version
+  registered no later than that drop. -/
+  ready_drop : ∀ r, (s.r r).ph = .ready → ∀ g, (s.r r).vlo ≤ g → g < s.lo →
+    (s.r r).e ≤ s.dropE g
+
+/-- `Inv2` reads only the readers, `lo`, the epoch and the two ghosts. -/
+theorem inv2_congr {s s' : St W R K Sh} (hr : s'.r = s.r) (hlo : s'.lo = s.lo)
+    (he : s'.epoch = s.epoch) (hd : s'.doneE = s.doneE) (hdr : s'.dropE = s.dropE)
+    (h2 : Inv2 s) : Inv2 s' := by
+  refine ⟨?_, ?_, ?_⟩
+  · rw [hd, he]; exact h2.done_le
+  · intro r hp; rw [hr] at hp ⊢; rw [hd]; exact h2.passed_done r hp
+  · intro r hp g h1 h3; rw [hr] at hp h1 ⊢; rw [hlo] at h3; rw [hdr]
+    exact h2.ready_drop r hp g h1 h3
+
+/-- A step that changes only reader `r0`, keeping its epoch and its loaded
+version if it was past its check, or putting it before its check. -/
+theorem inv2_reader {s : St W R K Sh} (_hi : Inv s) (h2 : Inv2 s) (r0 : R) (v : Rd K Sh)
+    (hp : v.ph.isPassed → s.doneE ≤ v.e)
+    (hrd : v.ph = .ready → ∀ g, v.vlo ≤ g → g < s.lo → v.e ≤ s.dropE g) :
+    Inv2 { s with r := set s.r r0 v } := by
+  refine ⟨h2.done_le, fun r hr => ?_, fun r hr g h1 h3 => ?_⟩
+  · by_cases e : r = r0
+    · subst e; simp only [set_same] at hr ⊢; exact hp hr
+    · simp only [set_ne _ _ e] at hr ⊢; exact h2.passed_done r hr
+  · by_cases e : r = r0
+    · subst e; simp only [set_same] at hr h1 ⊢; exact hrd hr g h1 h3
+    · simp only [set_ne _ _ e] at hr h1 ⊢; exact h2.ready_drop r hr g h1 h3
+
+/-- At the end of a grace period every reader past its check registered in
+the current epoch. -/
+theorem passed_cur {s : St W R K Sh} (hi : Inv s) {F : Sh → Prop} (h1 : s.fl.waits F)
+    (h2 : ∀ x, ¬ F x) : ∀ r, (s.r r).ph.isPassed → (s.r r).e = s.epoch := fun r hr => by
+  rcases hi.passed_e r hr with h | ⟨_, F', hF, hs⟩
+  · exact h
+  · rcases h1 with h1 | h1 <;> rcases hF with hF | hF <;> rw [h1] at hF <;>
+      simp at hF <;> subst hF <;> exact absurd hs (h2 _)
+
+theorem inv2_step {s s' : St W R K Sh} (hi : Inv s) (h2 : Inv2 s) (hs : Step s s') : Inv2 s' := by
+  cases hs with
+  | rLoad r h1 => exact inv2_reader hi h2 r _ (by simp [RPh.isPassed]) (by simp)
+  | rInc r sh h1 => exact inv2_reader hi h2 r _ (by simp [RPh.isPassed]) (by simp)
+  | rOk r h1 he => exact inv2_reader hi h2 r _ (fun _ => by rw [he]; exact h2.done_le) (by simp)
+  | rFail r _ _ => exact inv2_reader hi h2 r _ (by simp [RPh.isPassed]) (by simp)
+  | rSnap r h1 =>
+    have hp : (s.r r).ph.isPassed := by rw [h1]; trivial
+    exact inv2_reader hi h2 r _ (fun _ => h2.passed_done r hp) (by simp)
+  | rVer r h1 =>
+    have hp : (s.r r).ph.isPassed := by rw [h1]; trivial
+    exact inv2_reader hi h2 r _ (fun _ => h2.passed_done r hp)
+      (fun _ g h3 h4 => by simp at h3; omega)
+  | rLook r k res h1 _ =>
+    have hp : (s.r r).ph.isPassed := by rw [h1]; trivial
+    exact inv2_reader hi h2 r _ (fun _ => h2.passed_done r hp)
+      (fun _ => h2.ready_drop r h1)
+  | rUnreg r _ => exact inv2_reader hi h2 r _ (by simp [RPh.isPassed]) (by simp)
+  | fFlip h1 =>
+    exact ⟨by have := h2.done_le; dsimp only; omega, h2.passed_done, h2.ready_drop⟩
+  | fRStart h1 =>
+    exact ⟨by have := h2.done_le; dsimp only; omega, h2.passed_done, h2.ready_drop⟩
+  | fWaitDone F h1 h3 =>
+    have cur := passed_cur hi (Or.inl h1) h3
+    exact ⟨Nat.le_refl _, fun r hr => by dsimp only at hr ⊢; have := cur r hr; omega, h2.ready_drop⟩
+  | fRDone F h1 h3 =>
+    have cur := passed_cur hi (Or.inr h1) h3
+    exact ⟨Nat.le_refl _, fun r hr => by dsimp only at hr ⊢; have := cur r hr; omega, h2.ready_drop⟩
+  | fDrop h1 =>
+    refine ⟨h2.done_le, h2.passed_done, fun r hr g h3 h4 => ?_⟩
+    dsimp only at hr h3 h4 ⊢
+    by_cases e : g = s.lo
+    · subst e; simp only [set_same]
+      exact hi.epoch_le r (Or.inl (by rw [hr]; trivial))
+    · rw [set_ne _ _ e]; exact h2.ready_drop r hr g h3 (by omega)
+  | vDrop => exact inv2_congr (s := s) rfl rfl rfl rfl rfl h2
+  | wStart => exact inv2_congr (s := s) rfl rfl rfl rfl rfl h2
+  | wReserve => exact inv2_congr (s := s) rfl rfl rfl rfl rfl h2
+  | wApply => exact inv2_congr (s := s) rfl rfl rfl rfl rfl h2
+  | wFinish => exact inv2_congr (s := s) rfl rfl rfl rfl rfl h2
+  | wSkip => exact inv2_congr (s := s) rfl rfl rfl rfl rfl h2
+  | wFound => exact inv2_congr (s := s) rfl rfl rfl rfl rfl h2
+  | wChanged => exact inv2_congr (s := s) rfl rfl rfl rfl rfl h2
+  | wEarly => exact inv2_congr (s := s) rfl rfl rfl rfl rfl h2
+  | wPub => exact inv2_congr (s := s) rfl rfl rfl rfl rfl h2
+  | wRet => exact inv2_congr (s := s) rfl rfl rfl rfl rfl h2
+  | rtStart => exact inv2_congr (s := s) rfl rfl rfl rfl rfl h2
+  | rtWait => exact inv2_congr (s := s) rfl rfl rfl rfl rfl h2
+  | rtVis => exact inv2_congr (s := s) rfl rfl rfl rfl rfl h2
+  | rtSwap => exact inv2_congr (s := s) rfl rfl rfl rfl rfl h2
+  | rtRel => exact inv2_congr (s := s) rfl rfl rfl rfl rfl h2
+  | fStart => exact inv2_congr (s := s) rfl rfl rfl rfl rfl h2
+  | fScan => exact inv2_congr (s := s) rfl rfl rfl rfl rfl h2
+  | fRestart => exact inv2_congr (s := s) rfl rfl rfl rfl rfl h2
+  | fInst => exact inv2_congr (s := s) rfl rfl rfl rfl rfl h2
+  | fDone => exact inv2_congr (s := s) rfl rfl rfl rfl rfl h2
+  | fRScan => exact inv2_congr (s := s) rfl rfl rfl rfl rfl h2
+  | fRRestart => exact inv2_congr (s := s) rfl rfl rfl rfl rfl h2
+
+theorem reach_inv2 {s : St W R K Sh} (h : Reach s) : Inv s ∧ Inv2 s := by
+  induction h with
+  | init _ h =>
+    refine ⟨inv_init h, ?_⟩
+    obtain ⟨_, hr, _, _, _, _, _, he, _, _, _, _, _, _, _, _, hd⟩ := h
+    refine ⟨by omega, ?_, ?_⟩
+    · intro r hp; rw [hr r] at hp; cases hp
+    · intro r hp; rw [hr r] at hp; cases hp
+  | step _ _ _ hs ih => exact ⟨inv_step ih.1 hs, inv2_step ih.1 ih.2 hs⟩
+
+/-- A dropped generation whose drop came before the start of a grace period
+that has ended is in no ready reader's version: its memory may be reused. -/
+theorem reuse_safe {s : St W R K Sh} (h : Reach s) {g : Nat} (hg : g < s.lo)
+    (hd : s.dropE g < s.doneE) {r : R} (hr : (s.r r).ph = .ready) : g < (s.r r).vlo := by
+  obtain ⟨_, h2⟩ := reach_inv2 h
+  have hp : (s.r r).ph.isPassed := by rw [hr]; trivial
+  have := h2.passed_done r hp
+  rcases Nat.lt_or_ge g (s.r r).vlo with hc | hc
+  · exact hc
+  · have := h2.ready_drop r hr g hc hg
+    omega
+
 #print axioms snapshot_reads
 #print axioms readers_never_wait
 #print axioms lookup_exists
@@ -1795,5 +1936,6 @@ theorem readers_never_wait (s : St W R K Sh) (r : R) :
 #print axioms scan_complete
 #print axioms scan_sound
 #print axioms cand_stable
+#print axioms reuse_safe
 
 end NewLocking.MVCC

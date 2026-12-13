@@ -3,6 +3,7 @@ package yogadb
 import (
 	"fmt"
 	"runtime"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -582,12 +583,28 @@ func intervalCacheEntryFindKeyEQ(fce *intervalCacheEntry, key string) (int, bool
 	return intervalCacheEntryFindKeyGE(fce, key)
 }
 
+// cow reports that an entry's rows must be changed copy-on-write: a View
+// is open, and one of its iterators may hold a slice of them (MVCC.md,
+// step 3c). An array's rows below the greatest count it was published
+// with are then never written again.
+func (p *intervalCachePartition) cow() bool {
+	return p.db != nil && p.db.openViews.Load() > 0
+}
+
 func (p *intervalCachePartition) cacheEntryInsert(fce *intervalCacheEntry, kv KV, idx int) {
 	slotWasValid := fce.slotValid
 	oldBaseHLC := fce.baseHLC
-	fce.kvs = append(fce.kvs, KV{})
-	copy(fce.kvs[idx+1:], fce.kvs[idx:])
-	fce.kvs[idx] = kv
+	if p.cow() {
+		kvs := make([]KV, fce.count+1)
+		copy(kvs, fce.kvs[:idx])
+		kvs[idx] = kv
+		copy(kvs[idx+1:], fce.kvs[idx:fce.count])
+		fce.kvs = kvs
+	} else {
+		fce.kvs = append(fce.kvs, KV{})
+		copy(fce.kvs[idx+1:], fce.kvs[idx:])
+		fce.kvs[idx] = kv
+	}
 	approx := kvSizeApprox(&kv)
 	fce.size += approx
 	fce.count++
@@ -605,6 +622,9 @@ func (p *intervalCachePartition) cacheEntryReplace(fce *intervalCacheEntry, kv K
 	old := fce.kvs[idx]
 	oldSz := kvSizeApprox(&old)
 	newSz := kvSizeApprox(&kv)
+	if p.cow() {
+		fce.kvs = slices.Clone(fce.kvs[:fce.count])
+	}
 	fce.kvs[idx] = kv
 	diff := newSz - oldSz
 	fce.size += diff
@@ -646,8 +666,15 @@ func intervalCacheEntryPreviewUpsert(fce *intervalCacheEntry, kv KV, idx int, eq
 func (p *intervalCachePartition) cacheEntryDelete(fce *intervalCacheEntry, idx int) {
 	old := fce.kvs[idx]
 	sz := kvSizeApprox(&old)
-	copy(fce.kvs[idx:], fce.kvs[idx+1:fce.count])
-	fce.kvs = fce.kvs[:fce.count-1]
+	if p.cow() {
+		kvs := make([]KV, fce.count-1)
+		copy(kvs, fce.kvs[:idx])
+		copy(kvs[idx:], fce.kvs[idx+1:fce.count])
+		fce.kvs = kvs
+	} else {
+		copy(fce.kvs[idx:], fce.kvs[idx+1:fce.count])
+		fce.kvs = fce.kvs[:fce.count-1]
+	}
 	fce.size -= sz
 	fce.count--
 	fce.slotValid = false

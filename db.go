@@ -1560,9 +1560,22 @@ type FlexDB struct {
 	// FlexSpace. See NEW_LOCKING.md and memtable_frozen.go.
 	frozen *memtable
 
-	// spare is a dropped frozen memtable, emptied and kept for the next
-	// rotation so its buffers are reused.
-	spare *memtable
+	// spare is a dropped frozen memtable, kept for a later rotation so its
+	// buffers are reused. A View may still be reading it: it is emptied
+	// and reused only once a grace period begun after spareDropE, the
+	// epoch read after it was dropped, has ended (reuse_safe in
+	// formal/lean/NewLocking/MVCC.lean); until then a rotation makes a
+	// new memtable. spareDropE is 0 for one no reader ever had.
+	spare      *memtable
+	spareDropE uint64
+
+	// openViews counts the open ReadOnlyTx: while there are any, the
+	// lower layer's cached rows change copy-on-write (intervalCachePartition.cow).
+	openViews atomic.Int64
+
+	// frozenGraced: the flusher's grace period for the frozen memtable
+	// has ended (MVCC.md 4.7, G2). Cleared by each rotation.
+	frozenGraced bool
 
 	flushSeq      uint64 // incremented on each memtable flush (inline or background)
 	dirSyncNeeded bool
@@ -4688,9 +4701,9 @@ func (db *FlexDB) Get(key string) (value []byte, found bool, vtyp uint64, hlc HL
 
 // getAtSnapshot is Get for a reader that holds a snapshot S, in the view
 // group (so the memtables and the lower layer do not change under it).
-func (db *FlexDB) getAtSnapshot(key string, S HLC) (val []byte, found bool, vtyp uint64, hlc HLC, err error) {
+func (db *FlexDB) getAtSnapshot(v memView, key string, S HLC) (val []byte, found bool, vtyp uint64, hlc HLC, err error) {
 	const x = false
-	if kv, ok := db.memGetAt(key, S, x); ok {
+	if kv, ok := v.getAt(key, S, x); ok {
 		if kv.isTombstone() {
 			return nil, false, 0, 0, nil
 		}
@@ -5890,8 +5903,9 @@ func (db *FlexDB) treeInsertAnchor(nh *memSparseIndexTreeHandler, partition *int
 		newPartition.mu.Unlock()
 	}
 
-	// Update left fce
-	fce.kvs = fce.kvs[:leftCount]
+	// Update left fce. Its capacity is cut, so that an append in place
+	// never writes over rows an iterator's slice of the old array covers.
+	fce.kvs = fce.kvs[:leftCount:leftCount]
 	fce.count = leftCount
 	fce.size = leftSize
 
@@ -6475,6 +6489,12 @@ flush:
 	}
 
 	fz := db.frozen
+	if !db.frozenGraced {
+		// G2: no reader whose snapshot may be below fz's versions is
+		// left before the install starts. Holds flushMu only.
+		db.mvcc.flushGrace()
+		db.frozenGraced = true
+	}
 	for {
 		t0 := time.Now()
 		sawReaders := L.sweepRSawReaders()

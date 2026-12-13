@@ -70,6 +70,9 @@ type mvccState struct {
 	graceOn bool
 	// fcand is the watermark read just before the grace period's flip.
 	fcand int64
+	// doneE is the epoch when the last grace period ended, of a flush or a
+	// reclaim (doneE in formal/lean/NewLocking/MVCC.lean).
+	doneE atomic.Uint64
 }
 
 type paddedInt64 struct {
@@ -147,26 +150,120 @@ func (m *mvccState) advanceGrace() {
 	}
 	defer m.graceBusy.Store(false)
 	if m.graceOn {
-		par := (m.epoch.Load() - 1) & 1
-		for i := range m.rs {
-			if m.rs[i].rc[par].Load() != 0 {
-				return // a reader from before the flip: try later
-			}
+		if !m.drained() {
+			return // a reader from before the flip: try later
 		}
-		m.graceOn = false
-		if m.fcand > m.floor.Load() {
-			m.floor.Store(m.fcand)
-		}
+		m.endGrace()
 	}
 	v := m.visible.Load()
 	if m.floor.Load() >= v {
 		m.lagging.Store(false)
 		return
 	}
-	m.fcand = v
+	m.flip()
+	m.nextGrace.Store(now + int64(graceGap))
+}
+
+// The steps of a grace period. The caller holds graceBusy.
+
+// flip starts a grace period: read the watermark, then flip the epoch
+// (fFlip, fRStart).
+func (m *mvccState) flip() {
+	m.fcand = m.visible.Load()
 	m.epoch.Add(1)
 	m.graceOn = true
-	m.nextGrace.Store(now + int64(graceGap))
+}
+
+// drained reports that every counter of the old parity reads zero, read
+// one at a time (fScan, fRScan).
+func (m *mvccState) drained() bool {
+	par := (m.epoch.Load() - 1) & 1
+	for i := range m.rs {
+		if m.rs[i].rc[par].Load() != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// endGrace ends the grace period: every reader registered before the flip
+// is gone (fWaitDone, fRDone).
+func (m *mvccState) endGrace() {
+	m.graceOn = false
+	if m.fcand > m.floor.Load() {
+		m.floor.Store(m.fcand)
+	}
+	m.doneE.Store(m.epoch.Load())
+}
+
+// flushGrace is the flusher's grace period (MVCC.md 4.7, rule G2): after
+// a rotation, before the frozen memtable's install begins, it flips the
+// epoch and waits for every reader registered before the flip to finish.
+// Every reader registered after it has a snapshot covering the frozen
+// memtable (G1), and so finds each of its keys there, before the lower
+// layer it changes (grace_cur, grace_all). A reclaim grace period in
+// progress is ended first: grace periods are one at a time. It waits for
+// readers only, never for writers.
+func (m *mvccState) flushGrace() {
+	for spins := 0; !m.graceBusy.CompareAndSwap(false, true); spins++ {
+		graceBackoff(spins)
+	}
+	defer m.graceBusy.Store(false)
+	if m.graceOn {
+		m.waitDrained()
+		m.endGrace()
+	}
+	m.flip()
+	m.waitDrained()
+	m.endGrace()
+	m.nextGrace.Store(time.Now().UnixNano() + int64(graceGap))
+}
+
+// waitDrained waits for each old-parity counter in turn to read zero. A
+// reader that counts itself there after its counter was read sees the
+// epoch moved and uncounts (rFail): fScan needs no rescan.
+func (m *mvccState) waitDrained() {
+	par := (m.epoch.Load() - 1) & 1
+	for i := range m.rs {
+		for spins := 0; m.rs[i].rc[par].Load() != 0; spins++ {
+			graceBackoff(spins)
+		}
+	}
+}
+
+func graceBackoff(spins int) {
+	if spins < 50 {
+		runtime.Gosched()
+	} else {
+		time.Sleep(20 * time.Microsecond)
+	}
+}
+
+// graceEndedSince reports whether a grace period begun after epoch e has
+// ended, running, without waiting, as much of one as it can: a dropped
+// memtable whose drop read e may then be reused (reuse_safe).
+func (m *mvccState) graceEndedSince(e uint64) bool {
+	if m.doneE.Load() > e {
+		return true
+	}
+	if !m.graceBusy.CompareAndSwap(false, true) {
+		return false
+	}
+	defer m.graceBusy.Store(false)
+	if m.graceOn {
+		if !m.drained() {
+			return m.doneE.Load() > e
+		}
+		m.endGrace()
+		if m.doneE.Load() > e {
+			return true
+		}
+	}
+	m.flip()
+	if m.drained() {
+		m.endGrace()
+	}
+	return m.doneE.Load() > e
 }
 
 func (m *mvccState) reserve(w uint32, at HLC) {

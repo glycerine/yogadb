@@ -147,9 +147,9 @@ type memCursors struct {
 	a, f memCursor
 }
 
-func (mc *memCursors) seek(db *FlexDB, target string, strict, x bool, S HLC) {
-	mc.a.seek(db.mt, target, strict, x, S)
-	mc.f.seek(db.frozen, target, strict, x, S)
+func (mc *memCursors) seek(v memView, target string, strict, x bool, S HLC) {
+	mc.a.seek(v.a, target, strict, x, S)
+	mc.f.seek(v.f, target, strict, x, S)
 }
 
 // peek returns the current entry, or nil when there is none left.

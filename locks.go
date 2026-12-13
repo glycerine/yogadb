@@ -96,6 +96,9 @@ type dbLocks struct {
 	// of the key-stable memtable reads at its snapshot while writers go
 	// on (MVCC.md, step 3b).
 	viewStopsWriters bool
+
+	// lowerGen counts the sweeps of the read stripes (unsweepR).
+	lowerGen atomic.Uint64
 }
 
 // stripeMutex is a mutex alone on its cache line.
@@ -236,6 +239,11 @@ func (l *dbLocks) flusherMayPause(sawReaders bool) bool {
 }
 
 func (l *dbLocks) unsweepR() {
+	// Whoever swept may have changed the lower layer: a View's iterator
+	// that finds lowerGen moved re-seeks its lower-layer cursor (MVCC.md,
+	// step 3c). Bumped before the stripes go, so a reader that takes one
+	// sees it.
+	l.lowerGen.Add(1)
 	for i := range l.stripes {
 		l.stripes[i].mu.Unlock()
 	}

@@ -618,6 +618,7 @@ the watermark and the snapshot of every reader registered since).
 | `visible_mono` | the watermark never goes down, so a cached watermark is at or below it |
 | `scan_complete`, `scan_sound` | a key has a value at a reader's snapshot exactly when it is a candidate for a scan: it has a version at or below the snapshot in a loaded memtable, or the lower layer has it |
 | `cand_stable` | a candidate stays one through every step while the reader holds its snapshot, installs included, so a scan finds it whenever it gets there |
+| `reuse_safe` | a dropped memtable is in no ready reader's loaded version once a grace period begun after its drop has ended, so its memory may then be reused (`Inv2`: readers past their check registered no earlier than the last grace period's end; a ready reader holding a dropped generation registered no later than its drop) |
 | `readers_never_wait` | from every state, each reader has a step that changes only its own state |
 | `lookup_exists` | every lookup has an answer |
 
@@ -772,12 +773,71 @@ latency while a flush installs.
    writers are as before (20-39M rows/s), except while the flusher works
    off a backlog: a View waits for `flushMu` (3c).
 
-   **3c. Views stop holding `flushMu`.** The flusher gets its grace period
-   (4.7, G2), and installs no longer sweep the read stripes for
-   registered readers. A View then reads the lower layer as it is now
-   (`lookup_newest`, `grace_all`), and an iterator re-finds its place in
-   the lower layer after an install, by key (4.5). Puts inside a View
-   are allowed. Acceptance: YCSB E; a scan running through a flush.
+   **3c. Views stop holding `flushMu`.** A View no longer keeps the
+   flusher out: rotations, installs and drops run while it is open. What
+   it reads, and why that stays right:
+
+   - *The view gate.* The view group's lock becomes `viewGate`, a mutex
+     of its own (the first View in takes it, the last one out lets it
+     go, as with `flushMu` now). Maintenance and everything else that
+     takes the exclusive lock takes `viewGate` first (rank 0, where
+     `exclMu` is in section 6), so it still has the database to itself.
+     The flusher never takes it, and no longer yields to Views. This is
+     in place of the maintenance flag and counter drain of 4.8 (X1): it
+     keeps the exclusion a lock.
+   - *The flusher's grace period* (4.7, G2). After a rotation, before it
+     installs the frozen memtable, the flusher flips the epoch and waits
+     until the old parity's counters all read zero (`fFlip`, `fScan`,
+     `fWaitDone`). Writers' reclaim grace periods (`advanceGrace`) share
+     the epoch: `graceBusy` makes them one at a time, as `fl` does in the
+     model, and the flusher first ends one in progress. The flusher's
+     grace period moves the floor up as a reclaim one does.
+   - *A View's memtables.* A View registers, takes `S`, then loads `V`,
+     the active and frozen memtables, under a read stripe (R1: `rVer`).
+     Its Gets and iterators read the memtables of `V` at `S` and the
+     lower layer as it is now. That is `Lookup` with the loaded version,
+     and `lk_ok`/`lookup_newest` hold in every reachable state, through
+     installs and drops: so a lookup, or a scan's step, gives what the
+     key held at `S` whenever it is made (`cand_stable` for a scan).
+   - *`V`'s memtables stay intact.* A dropped memtable is now reused (as
+     the next active one) only after a grace period whose flip followed
+     its drop; otherwise the rotation allocates a new one and the GC
+     takes the old. Proved: `reuse_safe` (no ready reader has a dropped
+     generation in its version once a grace period begun after the drop
+     has ended).
+   - *The lower layer, one operation at a time.* An iterator, or a Get in
+     a View, reads the lower layer under a read stripe held for that
+     operation only, so an install (which sweeps the read stripes) never
+     runs under it and never waits for it between operations. Each
+     change to the lower layer bumps `lowerGen`, under the sweep. An
+     iterator operation that finds it moved re-seeks the lower-layer
+     cursor from its current key, by key (4.5), and drops its prefetch.
+   - *What an iterator keeps between operations* is its own, or does not
+     change: its memtable cursors (ordered index slices, never written
+     inside their length; `V`'s memtables, intact), and the prefetch
+     spans, slices of interval-cache entries it has pinned (`refcnt`).
+     An install changes a pinned entry copy-on-write: a new `kvs` array,
+     never the one an iterator may hold. Serving a row from a span, the
+     hot path, takes no lock; it loads `lowerGen` to know whether to
+     re-seek. Reading an entry's fields (`kvs`, `count`) and moving to the
+     next interval take the read stripe.
+
+   Not changed: a Batch commit, WriteTx, Merge's exclusive path, an inline
+   flush at a full (1 GB) memtable, and maintenance take the exclusive
+   lock, so they wait for open Views (as in 3b), and one of them inside a
+   View deadlocks (as before MVCC). Puts and Deletes inside a View are
+   allowed. A View opened before a rotation holds up that memtable's
+   install until it ends (its snapshot may be below the memtable's
+   versions); writers go on until the active memtable is full.
+
+   In order, each with its tests: (i) the flusher's grace period and the
+   reuse rule, with the Views still holding `flushMu`; (ii) Views load and
+   keep `V`; (iii) copy-on-write of pinned entries, `lowerGen`, iterator
+   operations under a read stripe, re-seek; (iv) `viewGate` in place of
+   `flushMu`. Tests: a scan running through rotations and installs gives
+   its snapshot; a Put inside a View; a View opened during a flush starts
+   at once. Acceptance: YCSB E; a scan running through a flush; View
+   start latency while the flusher works off a backlog.
 4. **Lock-free memtable reads.** Atomic heads and chain links, sub-table
    arrays published through an atomic pointer, immutable `ord`. Dropped
    versions are unlinked, and their entries reused only after a grace

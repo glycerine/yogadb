@@ -132,6 +132,9 @@ type Iter struct {
 	// S is the snapshot the iterator reads the memtables at (MVCC.md,
 	// step 3b): hlcLatest under a WriteTx or with the writers stopped.
 	S HLC
+	// mem, if set, is the memtables the iterator reads: its View's. Else
+	// it reads the current ones (curMem).
+	mem *memView
 
 	// memEmptyAtS caches, for a read-only iterator, whether the memtables
 	// had nothing when first asked (memEmpty).
@@ -245,9 +248,17 @@ func (it *Iter) memEmpty() bool {
 		return it.db.memEmpty()
 	}
 	if !it.memEmptyKnown {
-		it.memEmptyAtS, it.memEmptyKnown = it.db.memEmpty(), true
+		it.memEmptyAtS, it.memEmptyKnown = it.mems().empty(), true
 	}
 	return it.memEmptyAtS
+}
+
+// mems is the memtables the iterator reads.
+func (it *Iter) mems() memView {
+	if it.mem != nil {
+		return *it.mem
+	}
+	return it.db.curMem()
 }
 
 // releaseIterState releases all stateful cursor resources.
@@ -919,7 +930,7 @@ func (it *Iter) mergedSeekGE(target string, strict bool, x bool) (kv *KV, found 
 		var have [2]bool
 
 		// Memtable: one-shot seek
-		candidates[0], have[0] = db.memSeekGE(target, strict, x, it.S)
+		candidates[0], have[0] = it.mems().seekGE(target, strict, x, it.S)
 
 		// FlexSpace: use stateful cursor
 		it.positionFlexCursorForSeek(target, strict)
@@ -1146,7 +1157,7 @@ func (it *Iter) mergedSeekLE(target string, strict bool, x bool) (kv *KV, found 
 		var candidates [2]KV
 		var have [2]bool
 
-		candidates[0], have[0] = db.memSeekLE(target, strict, x, it.S)
+		candidates[0], have[0] = it.mems().seekLE(target, strict, x, it.S)
 
 		// FlexSpace: use stateful cursor
 		it.positionFlexCursorForSeekLE(target, strict)
@@ -1232,7 +1243,7 @@ func (it *Iter) startMergedForward(target string, strict bool) {
 		it.positionFlexCursorForSeek(target, true)
 	}
 	it.prefetchFillFlexSpaceOnly()
-	it.mc.seek(it.db, target, strict, it.x, it.S)
+	it.mc.seek(it.mems(), target, strict, it.x, it.S)
 	it.memMerge = true
 	it.dir = 1
 	it.mergedNext()

@@ -69,10 +69,12 @@ type txBase struct {
 	// when it began; hlcLatest for a WriteTx, which excludes every other
 	// writer and sees its own writes.
 	S HLC
+	// mem, for a ReadOnlyTx, is the memtables it loaded after taking S.
+	mem *memView
 }
 
 func (tx *txBase) newIter(x bool) *Iter {
-	it := &Iter{db: tx.db, x: x, S: tx.S}
+	it := &Iter{db: tx.db, x: x, S: tx.S, mem: tx.mem}
 	tx.iters = append(tx.iters, it)
 	return it
 }
@@ -708,7 +710,16 @@ type ReadOnlyTx struct {
 // view group. Its snapshot is taken now.
 func (db *FlexDB) beginReadOnlyTx() *ReadOnlyTx {
 	tx := &ReadOnlyTx{txBase: txBase{db: db}}
+	// Counted before it reads anything of the lower layer: an install,
+	// which runs with every read stripe held, then sees it.
+	db.openViews.Add(1)
 	tx.S, tx.regStripe, tx.regEpoch = db.beginSnapshot()
+	// R1: the memtables are loaded after the snapshot is taken, under a
+	// read stripe (a rotation or drop holds them all).
+	i := db.topMutRW.lockRead()
+	v := db.curMem()
+	db.topMutRW.unlockRead(i)
+	tx.mem = &v
 	return tx
 }
 
@@ -717,12 +728,13 @@ func (db *FlexDB) beginReadOnlyTx() *ReadOnlyTx {
 func (roTx *ReadOnlyTx) end() {
 	roTx.closeAll()
 	roTx.db.endSnapshot(roTx.regStripe, roTx.regEpoch)
+	roTx.db.openViews.Add(-1)
 }
 
 // Get retrieves the value for key. Returns (nil, false, nil) if not found
 // or deleted. The returned []byte is a copy, safe to retain.
 func (roTx *ReadOnlyTx) Get(key string) (value []byte, found bool, vtyp uint64, hlc HLC, err error) {
-	return roTx.db.getAtSnapshot(key, roTx.S)
+	return roTx.db.getAtSnapshot(*roTx.mem, key, roTx.S)
 }
 
 // GetKV is equivalent to roTx.Find(Exact, key).

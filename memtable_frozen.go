@@ -60,16 +60,33 @@ func (db *FlexDB) memGet(key string, x bool) (KV, bool) {
 	return KV{}, false
 }
 
+// memView is the memtables a reader reads: the active one, and the frozen
+// one (nil if none). A View loads it once, after taking its snapshot, and
+// reads it for its lifetime (MVCC.md, step 3c; rVer in the Lean model);
+// other readers read the current one (curMem), under a read stripe.
+type memView struct{ a, f *memtable }
+
+func (db *FlexDB) curMem() memView { return memView{a: db.mt, f: db.frozen} }
+
+// empty reports that the memtables hold nothing.
+func (v memView) empty() bool {
+	return v.a.empty.Load() && (v.f == nil || v.f.empty.Load())
+}
+
 // memGetAt is memGet for a reader with snapshot S: in each memtable,
 // key's newest version at or below S. A memtable whose versions of key are
 // all above S is passed over.
 func (db *FlexDB) memGetAt(key string, S HLC, x bool) (KV, bool) {
-	if !db.mt.empty.Load() {
-		if kv, ok := db.mt.getAt(key, S, x); ok {
+	return db.curMem().getAt(key, S, x)
+}
+
+func (v memView) getAt(key string, S HLC, x bool) (KV, bool) {
+	if !v.a.empty.Load() {
+		if kv, ok := v.a.getAt(key, S, x); ok {
 			return kv, true
 		}
 	}
-	if fz := db.frozen; fz != nil {
+	if fz := v.f; fz != nil {
 		return fz.getAt(key, S, x)
 	}
 	return KV{}, false
@@ -80,11 +97,15 @@ func (db *FlexDB) memGetAt(key string, S HLC, x bool) (KV, bool) {
 // S, at that version. If both hold that key so, the active memtable's
 // entry is returned.
 func (db *FlexDB) memSeekGE(target string, strict bool, x bool, S HLC) (KV, bool) {
-	fz := db.frozen
+	return db.curMem().seekGE(target, strict, x, S)
+}
+
+func (v memView) seekGE(target string, strict bool, x bool, S HLC) (KV, bool) {
+	fz := v.f
 	if fz == nil {
-		return db.mt.seekGE(target, strict, x, S)
+		return v.a.seekGE(target, strict, x, S)
 	}
-	a, okA := db.mt.seekGE(target, strict, x, S)
+	a, okA := v.a.seekGE(target, strict, x, S)
 	f, okF := fz.seekGE(target, strict, x, S)
 	if !okF || (okA && a.Key <= f.Key) {
 		return a, okA
@@ -96,11 +117,15 @@ func (db *FlexDB) memSeekGE(target string, strict bool, x bool, S HLC) (KV, bool
 // strict) in the two memtables. An empty target means the largest key. If
 // both hold that key, the active memtable's entry is returned.
 func (db *FlexDB) memSeekLE(target string, strict bool, x bool, S HLC) (KV, bool) {
-	fz := db.frozen
+	return db.curMem().seekLE(target, strict, x, S)
+}
+
+func (v memView) seekLE(target string, strict bool, x bool, S HLC) (KV, bool) {
+	fz := v.f
 	if fz == nil {
-		return db.mt.seekLE(target, strict, x, S)
+		return v.a.seekLE(target, strict, x, S)
 	}
-	a, okA := db.mt.seekLE(target, strict, x, S)
+	a, okA := v.a.seekLE(target, strict, x, S)
 	f, okF := fz.seekLE(target, strict, x, S)
 	if !okF || (okA && a.Key >= f.Key) {
 		return a, okA
@@ -213,8 +238,7 @@ func (db *FlexDB) rotatePrepare() (*memtable, error) {
 		putBack()
 		return nil, fmt.Errorf("create memwal: %w", err)
 	}
-	nm := db.spare
-	db.spare = nil
+	nm := db.takeSpare()
 	if nm == nil {
 		nm = newMemtableWithKind(fd, db.cfg.MemtableKind)
 		nm.mv = &db.mvcc
@@ -246,7 +270,7 @@ func (db *FlexDB) rotatePrepare() (*memtable, error) {
 	if err != nil {
 		fd.Close()
 		nm.memWalFD = nil
-		db.spare = nm
+		db.spare, db.spareDropE = nm, 0 // no reader had it
 		putBack()
 		return nil, fmt.Errorf("start memwal: %w", err)
 	}
@@ -259,6 +283,7 @@ func (db *FlexDB) rotateSwap(nm *memtable) {
 	old := db.mt
 	old.immutable = true
 	db.frozen = old
+	db.frozenGraced = false
 	db.mt = nm
 	db.belowMaybe.Store(true)
 }
@@ -320,12 +345,26 @@ func (db *FlexDB) retireFrozen(fz *memtable) error {
 		return err
 	}
 	fz.memWalFD = nil
+	// A View that loaded fz may still read it: it is emptied when it is
+	// reused (takeSpare). The epoch is read after the drop is published.
+	db.spare, db.spareDropE = fz, db.mvcc.epoch.Load()
+	return nil
+}
+
+// takeSpare returns the spare memtable, emptied, if no reader can have it
+// any more; otherwise nil, and the spare is left to the GC. Caller holds
+// flushMu.
+func (db *FlexDB) takeSpare() *memtable {
+	fz := db.spare
+	db.spare = nil
+	if fz == nil || (db.spareDropE != 0 && !db.mvcc.graceEndedSince(db.spareDropE)) {
+		return nil
+	}
 	fz.immutable = false
 	fz.clearData(true)
 	fz.memWalBuf = fz.memWalBuf[:0]
 	fz.memWalWriteOffset = memWalHeaderSize
-	db.spare = fz
-	return nil
+	return fz
 }
 
 // recycleFrozenMemWAL renames fz's MEMWAL, FLEXDB.MEMWAL.FROZEN, to
