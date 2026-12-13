@@ -615,8 +615,13 @@ installed and dropped, and maintenance finishes (section 12).
 
   | | fill | A | B | C | D | E | F |
   |---|---|---|---|---|---|---|---|
-  | `-omit-wal-sync` | 1.74 / 1.45 | 0.91 / 0.99 | 1.30 / 1.27 | 1.60 / 1.54 | 2.04 / 2.05 | 0.114 / 0.099 | 0.65 / 0.64 |
-  | VLOG fsync per write | 0.89 / 0.85 | 0.0203 / 0.0191 | 0.178 / 0.171 | 1.61 / 1.54 | 0.210 / 0.194 | 0.117 / 0.102 | 0.0158 / 0.0142 |
+  | `-omit-wal-sync` | 1.33 / 1.45 | 1.00 / 0.96 | 1.29 / 1.25 | 1.59 / 1.57 | 2.09 / 2.11 | 0.114 / 0.097 | 0.73 / 0.65 |
+  | VLOG fsync per write | 0.86 / 0.87 | 0.0192 / 0.0199 | 0.179 / 0.171 | 1.61 / 1.59 | 0.214 / 0.205 | 0.119 / 0.104 | 0.0148 / 0.0142 |
+
+  Single runs move by 5 to 10% (fill by more: 1.74 / 1.45 in another
+  run), so within that the two are even on writes and mvcc is ahead on
+  reads and scans. Before `getVisH` (a Get of a hot key registering
+  inside its first lookup) A ran 7% behind with `-omit-wal-sync`.
 
   With the fsync, three things had made mvcc slower than master (A
   0.0118, F 0.0106). `putValueAhead` held a read stripe through its VLOG
