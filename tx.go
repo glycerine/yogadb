@@ -76,6 +76,7 @@ type txBase struct {
 func (tx *txBase) newIter(x bool) *Iter {
 	it := &Iter{db: tx.db, x: x, S: tx.S, mem: tx.mem}
 	it.lease = tx.mem != nil && !tx.db.topMutRW.viewStopsWriters
+	it.fc.lf = it.lease
 	tx.iters = append(tx.iters, it)
 	return it
 }

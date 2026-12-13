@@ -1551,6 +1551,7 @@ type FlexDB struct {
 	// index is stored and after (1) the held views are published;
 	// testHookLowerHit in lowerHit after the anchor is found.
 	testHookPublishLower func(stage int)
+	testHookLfRows       func()
 	testHookLowerHit     func()
 	testHookLowerMiss    func()
 

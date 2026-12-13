@@ -46,6 +46,10 @@ type flexCursor struct {
 	// has them (fce's kvs[:count] when it was positioned).
 	rows       []KV
 	positioned bool // true if cursor has a valid position
+	// lf: a View's cursor, with no lock (iter_lockfree.go); anchor is
+	// the interval rows are of.
+	lf     bool
+	anchor *dbAnchor
 }
 
 // release drops the reference on the currently held cache entry.
@@ -253,7 +257,7 @@ type Iter struct {
 // layer as it is now gives, at S, what it gave before (lookup_newest,
 // cand_stable).
 func (it *Iter) lowerEnter() bool {
-	if !it.lease || it.lowerHeld {
+	if !it.lease || it.lowerHeld || it.fc.lf {
 		return false
 	}
 	l := &it.db.topMutRW
@@ -545,6 +549,9 @@ func (it *Iter) currentValueBytes(src []byte) []byte {
 // callers read the KV directly from fc.rows[fc.kvIdx] (zero-copy).
 // Caller must hold topMutRW.RLock().
 func (db *FlexDB) flexCursorSeekGE(fc *flexCursor, target string, strict bool) error {
+	if fc.lf {
+		return db.lfSeekGE(fc, target, strict)
+	}
 	fc.release()
 	fc.positioned = false
 
@@ -644,6 +651,9 @@ func (db *FlexDB) flexCursorAdvance(fc *flexCursor) error {
 // cache entry and advances to the next anchor. Called when we know kvIdx >= count.
 // Caller must hold topMutRW.RLock().
 func (db *FlexDB) flexCursorNextInterval(fc *flexCursor) error {
+	if fc.lf {
+		return db.lfNextInterval(fc)
+	}
 	// Inline release - skip nil checks since callers ensure fce is set.
 	fc.rows = nil
 	if fc.fce != nil {
@@ -745,6 +755,9 @@ func (db *FlexDB) flexCursorNextInterval(fc *flexCursor) error {
 // callers read the KV directly from fc.rows[fc.kvIdx] (zero-copy).
 // Caller must hold topMutRW.RLock().
 func (db *FlexDB) flexCursorSeekLE(fc *flexCursor, target string, strict bool) error {
+	if fc.lf {
+		return db.lfSeekLE(fc, target, strict)
+	}
 	fc.release()
 	fc.positioned = false
 
@@ -867,6 +880,9 @@ func (db *FlexDB) flexCursorRetreat(fc *flexCursor) error {
 // current cache entry and retreats to the previous anchor. Called when kvIdx < 0.
 // Caller must hold topMutRW.RLock().
 func (db *FlexDB) flexCursorPrevInterval(fc *flexCursor) error {
+	if fc.lf {
+		return db.lfPrevInterval(fc)
+	}
 	// Inline release - skip nil checks since callers ensure fce is set.
 	fc.rows = nil
 	if fc.fce != nil {

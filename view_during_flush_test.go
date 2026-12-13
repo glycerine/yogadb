@@ -74,35 +74,51 @@ func viewScansThroughFlush(t *testing.T, appended bool) {
 	}()
 
 	y0 := db.flushYields.Load()
-	views, through := 0, 0
+	// Several Views at once, so that enough of them overlap the install.
+	var views, through atomic.Int64
+	var failMu sync.Mutex
 	var failed error
-	for !done.Load() && failed == nil {
-		g0 := db.flushGroups.Load()
-		failed = db.View(func(ro *ReadOnlyTx) error {
-			n, last := 0, ""
-			var bad error
-			ro.Ascend("", func(k string, v []byte, _ uint64, _ HLC) bool {
-				if k <= last || string(v) != k || !keys[k] {
-					bad = fmt.Errorf("row %d: key %q value %q after %q", n, k, v, last)
-					return false
+	var vwg sync.WaitGroup
+	for range 4 {
+		vwg.Add(1)
+		go func() {
+			defer vwg.Done()
+			for !done.Load() {
+				g0 := db.flushGroups.Load()
+				err := db.View(func(ro *ReadOnlyTx) error {
+					n, last := 0, ""
+					var bad error
+					ro.Ascend("", func(k string, v []byte, _ uint64, _ HLC) bool {
+						if k <= last || string(v) != k || !keys[k] {
+							bad = fmt.Errorf("row %d: key %q value %q after %q", n, k, v, last)
+							return false
+						}
+						last = k
+						n++
+						return true
+					})
+					if bad != nil {
+						return bad
+					}
+					if n != want {
+						return fmt.Errorf("a View scanned %d keys, want %d", n, want)
+					}
+					return nil
+				})
+				views.Add(1)
+				if db.flushGroups.Load() != g0 {
+					through.Add(1)
 				}
-				last = k
-				n++
-				return true
-			})
-			if bad != nil {
-				return bad
+				if err != nil {
+					failMu.Lock()
+					failed = err
+					failMu.Unlock()
+					return
+				}
 			}
-			if n != want {
-				return fmt.Errorf("a View scanned %d keys, want %d", n, want)
-			}
-			return nil
-		})
-		views++
-		if db.flushGroups.Load() != g0 {
-			through++
-		}
+		}()
 	}
+	vwg.Wait()
 	wg.Wait()
 	if failed != nil {
 		t.Fatal(failed)
@@ -110,8 +126,8 @@ func viewScansThroughFlush(t *testing.T, appended bool) {
 	if y := db.flushYields.Load() - y0; y != 0 {
 		t.Fatalf("the flusher yielded to Views %d times; a View no longer waits for it", y)
 	}
-	t.Logf("%d Views, %d of them scanned while groups were installed", views, through)
-	if through < 3 {
-		t.Fatalf("only %d of %d Views scanned while the flush installed; the test needs more", through, views)
+	t.Logf("%d Views, %d of them scanned while groups were installed", views.Load(), through.Load())
+	if through.Load() < 3 {
+		t.Fatalf("only %d of %d Views scanned while the flush installed; the test needs more", through.Load(), views.Load())
 	}
 }
