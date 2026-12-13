@@ -571,6 +571,27 @@ the read stripes still in place until the last:
    publishing new roots, with no sweep. Maintenance holds readers out at
    the gate (rule X1, step 7) instead of with the stripes.
 
+**As built so far.** (1) Interval views are as above (`publish`; an
+append past the view goes in place, the headers come eight to an
+allocation). (2) The sparse index stays as it was for its writer; the
+readers get their own index instead: the anchors by key in a persistent
+tidwall/btree (`readerindex.go`), kept up to date as anchors are
+inserted (never removed) and published as an `IsoCopy` when each read
+sweep ends (`publishLower`, in `beforeUnsweepR`). A reader finds the
+anchor at or below its key (`floor`) and reads its view (`lowerHit`); a
+split holds its left view's moved rows (`holdView`) until the index
+with the new anchor is published, and a reader that finds a newer index
+published after its read reads again. Readers need no loff, psize or
+shift: a cached interval is read from its view. (3) Gets take no read
+stripe when the key is in a memtable or a cached interval (`getFast`):
+the memtables are published together, after the lower layer
+(`publishMemSet`; the reader takes them in one step, as `rVer` does),
+and maintenance closes a gate (`fastGate`, in `Lock`) and waits for the
+fast Gets under way before it sweeps. A Get whose interval is not
+cached still takes a stripe and reads FlexSpace under it: the FlexTree
+and physical reuse are still to do (parts 3 and 4), and iterators still
+read under stripes.
+
 Proofs: `Split.lean`, `split_lookup_newest`: a reader that found nothing
 visible in its memtables and reads the lower layer any number of steps
 later, with writers, rotations, installs and drops in between, gets the
