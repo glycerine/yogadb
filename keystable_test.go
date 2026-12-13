@@ -161,7 +161,7 @@ func TestKeyStableEnsureHeadmapRebuildSkipsDeletedKeys(t *testing.T) {
 		t.Fatal("delKey(a) = false, want true")
 	}
 
-	s.rebuildIndex(s.nslots)
+	s.rebuildIndex(s.nslots, -1, 0)
 	ha := xxhash.Sum64String("a")
 	hb := xxhash.Sum64String("b")
 	if got, found := s.findSlotByBytes([]byte("a"), ha); found {
@@ -417,8 +417,8 @@ func TestKeyStableClearZerosRetainedKVSlots(t *testing.T) {
 	keys := s.keys[:1]
 	s.clear(x)
 
-	if keys[0] != "" || sl.hash != 0 || sl.head.Load() != 0 {
-		t.Fatalf("clear retained stale slot: %q hash %x head %d", keys[0], sl.hash, sl.head.Load())
+	if keys[0] != "" || sl.hash != 0 {
+		t.Fatalf("clear retained stale slot: %q hash %x", keys[0], sl.hash)
 	}
 	if r := *rec; r.Key != "" || r.Value != nil || r.Vptr != (VPtr{}) || r.Hlc != 0 {
 		t.Fatalf("clear retained stale KV record: %#v", r)

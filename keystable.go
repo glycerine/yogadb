@@ -178,13 +178,15 @@ const (
 	ksLimboKick = 256
 )
 
-// ksSlot is a key's place in a sub-table. hash does not change once the
-// slot is in the index; head names its newest version.
+// ksSlot is a key's place in a sub-table, for the writers and the
+// readers holding mu.
 // The key itself is in keyStable.keys, for the writers and the ordered
-// readers: a lookup compares the key of the head's record.
+// readers: a lookup compares the key of the head's record. The slot's
+// head is in its index entry, ent, which moves only when the index is
+// rebuilt: so a write changes one line of the index, not one here too.
 type ksSlot struct {
 	hash uint64
-	head atomic.Int32 // index+1 of the newest version's record
+	ent  int32 // the slot's entry in the index; under mu
 }
 
 // A record of the version arena is one version of a slot's key: its KV,
@@ -326,7 +328,7 @@ func (s *keyStable) clear(x bool) {
 	for i := 0; i < s.nslots; i++ {
 		sl := s.slot(i)
 		sl.hash = 0
-		sl.head.Store(0)
+		sl.ent = 0
 	}
 	for e := int32(1); int(e) <= s.nvers; e++ {
 		*s.vkv(e) = KV{}
@@ -379,26 +381,25 @@ func (s *keyStable) appendSlot(key string, h uint64, head int32) (slotIdx int) {
 	sl := s.slot(slotIdx)
 	s.keys = append(s.keys, key)
 	sl.hash = h
-	sl.head.Store(head)
 	s.nslots++
 	s.sorted = append(s.sorted, slotIdx)
 	s.sortedDirty = true
-	s.publishSlot(slotIdx)
+	s.publishSlot(slotIdx, head)
 	return slotIdx
 }
 
-// publishSlot adds slot to the index.
-func (s *keyStable) publishSlot(slot int) {
+// publishSlot adds slot, whose head is head, to the index.
+func (s *keyStable) publishSlot(slot int, head int32) {
 	ix := s.ix.Load()
 	if ix == nil || (ix.n+1)*2 > len(ix.ents) {
-		s.rebuildIndex(slot + 1)
+		s.rebuildIndex(slot+1, slot, head)
 		return
 	}
-	ksIndexAdd(ix, s.slot(slot), slot)
+	ksIndexAdd(ix, s.slot(slot), slot, head)
 }
 
-// ksIndexAdd puts slot sl, slot, in ix.
-func ksIndexAdd(ix *ksIndex, sl *ksSlot, slot int) {
+// ksIndexAdd puts slot sl, slot, with head head, in ix.
+func ksIndexAdd(ix *ksIndex, sl *ksSlot, slot int, head int32) {
 	mask := len(ix.ents) - 1
 	i := int(sl.hash) & mask
 	for ix.ents[i].slot1.Load() != 0 {
@@ -406,23 +407,38 @@ func ksIndexAdd(ix *ksIndex, sl *ksSlot, slot int) {
 	}
 	en := &ix.ents[i]
 	en.tag = ksTag(sl.hash)
-	en.head.Store(sl.head.Load())
+	en.head.Store(head)
 	en.slot1.Store(int32(slot + 1))
+	sl.ent = int32(i)
 	ix.n++
 }
 
 // rebuildIndex builds an index of the slots in s.sorted below n, with
-// room to grow, and publishes it. Readers holding the old one go on with
-// it, and look again (lookup).
-func (s *keyStable) rebuildIndex(n int) {
+// room to grow, and publishes it; slot nslot, if among them, has head
+// nhead, the others the heads they have. Readers holding the old one go
+// on with it, and look again (lookup).
+func (s *keyStable) rebuildIndex(n, nslot int, nhead int32) {
+	old := s.ix.Load()
 	c := keyStableBucketCount(max(n, 16)) // at least 4n entries
 	ix := &ksIndex{ents: make([]ksEnt, c)}
 	for _, slot := range s.sorted {
-		if slot < n {
-			ksIndexAdd(ix, s.slot(slot), slot)
+		if slot >= n {
+			continue
 		}
+		var head int32
+		if slot == nslot {
+			head = nhead
+		} else if old != nil {
+			head = old.ents[s.slot(slot).ent].head.Load()
+		}
+		ksIndexAdd(ix, s.slot(slot), slot, head)
 	}
 	s.ix.Store(ix)
+}
+
+// headOf is slot's head, for a caller holding mu (or x).
+func (s *keyStable) headOf(slot int) int32 {
+	return s.ix.Load().ents[s.slot(slot).ent].head.Load()
 }
 
 // newVer returns a record for a new version, as index+1: a free one, one
@@ -691,12 +707,9 @@ func (s *keyStable) removeSlotFromHeadmap(slotIdx int) {
 	if ix == nil {
 		return
 	}
-	for i := range ix.ents {
-		if en := &ix.ents[i]; en.slot1.Load() == int32(slotIdx+1) {
-			en.slot1.Store(-1)
-			en.head.Store(0)
-			return
-		}
+	if en := &ix.ents[s.slot(slotIdx).ent]; en.slot1.Load() == int32(slotIdx+1) {
+		en.slot1.Store(-1)
+		en.head.Store(0)
 	}
 }
 
@@ -768,7 +781,7 @@ func compareStringBytes(a string, b []byte) int {
 
 // internal: slot's newest version.
 func (s *keyStable) kvAt(slotIdx int) KV {
-	if e := s.slot(slotIdx).head.Load(); e > 0 {
+	if e := s.headOf(slotIdx); e > 0 {
 		return *s.vkv(e)
 	}
 	return KV{}
@@ -776,7 +789,7 @@ func (s *keyStable) kvAt(slotIdx int) KV {
 
 // newestHLC is slot's newest version's HLC, for a caller holding mu.
 func (s *keyStable) newestHLC(slotIdx int) HLC {
-	if e := s.slot(slotIdx).head.Load(); e > 0 {
+	if e := s.headOf(slotIdx); e > 0 {
 		return s.vkv(e).Hlc
 	}
 	return 0
@@ -815,7 +828,8 @@ func (s *keyStable) setHV(kv *KV, h uint64, x bool, floor HLC) (old KV, replaced
 	nv := s.ver(e)
 	nkv := s.vkv(e)
 	*nkv = *kv
-	en, slotIdx := s.findEnt(kv.Key, h)
+	nv.pinfo = 0 // its line too
+	en, _ := s.findEnt(kv.Key, h)
 	if en == nil {
 		nv.prev.Store(0)
 		nv.trimF = 0
@@ -823,13 +837,11 @@ func (s *keyStable) setHV(kv *KV, h uint64, x bool, floor HLC) (old KV, replaced
 		s.appendSlot(kv.Key, h, e)
 		return KV{}, false, 0
 	}
-	sl := s.slot(slotIdx)
-	hd := sl.head.Load()
+	hd := en.head.Load()
 	if hd == 0 { // a slot made by addKey (tests)
 		nv.prev.Store(0)
 		nv.trimF = 0
 		nv.pinfo = 0
-		sl.head.Store(e)
 		en.head.Store(e)
 		return KV{}, false, 0
 	}
@@ -858,7 +870,6 @@ func (s *keyStable) setHV(kv *KV, h uint64, x bool, floor HLC) (old KV, replaced
 	nv.trimF = trimF
 	nv.pinfo = ksPinfo(&old, ov.prev.Load())
 	en.head.Store(e)
-	sl.head.Store(e)
 	return old, true, freed
 }
 
@@ -919,7 +930,7 @@ func (s *keyStable) getH(key string, h uint64, x bool) (kv KV, found bool) {
 		defer s.mu.Unlock()
 	}
 	slotIdx, found := s.findSlotByString(key, h)
-	if !found || s.slot(slotIdx).head.Load() == 0 {
+	if !found || s.headOf(slotIdx) == 0 {
 		return KV{}, false
 	}
 	return s.kvAt(slotIdx), true
@@ -978,7 +989,7 @@ func (s *keyStable) slotAt(slot int, S HLC, x bool) (kv KV, found bool) {
 		spinLock(&s.mu)
 		defer s.mu.Unlock()
 	}
-	for e := s.slot(slot).head.Load(); e > 0; {
+	for e := s.headOf(slot); e > 0; {
 		if v := s.vkv(e); v.Hlc <= S {
 			return *v, true
 		}
@@ -1112,7 +1123,6 @@ func (s *keyStable) delKey(needle []byte) (found bool) {
 	}
 	deleted := s.sorted[w]
 	s.removeSlotFromHeadmap(deleted)
-	s.slot(deleted).head.Store(0)
 
 	last := len(s.sorted) - 1
 	if w < last {

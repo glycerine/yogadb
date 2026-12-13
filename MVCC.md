@@ -1008,7 +1008,9 @@ latency while a flush installs.
    after it. Every version shares its slot's first key string, so a
    reader's key compare reads bytes nobody writes. Convoy table (Gets/s,
    8 writers and 8 readers): master 15.0M, before 26.4M, now 27.5M.
-   Puts lost about 10% to the record a write now fills.
+   A slot finds its head through its index entry, so a write changes
+   one index line and its new record. Puts lost about 10% (1 writer:
+   2.0M/s, against 2.22M/s) to the record a write now fills.
 5. **Lower layer, Tier 1.** Interval views, `lowerMu`, no read sweeps; the
    read stripes go. Acceptance: full scan against flush. A scan running
    through a flush should no longer delay it or be delayed by it.
