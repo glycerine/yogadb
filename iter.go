@@ -136,11 +136,10 @@ type Iter struct {
 
 	// memMerge: a forward scan over non-empty memtables (mergedNext).
 	// FlexSpace's rows come from the prefetch spans, as when the
-	// memtables are empty, and memNext is the memtables' smallest entry
-	// not yet served (memHave false: none).
+	// memtables are empty, and the memtables' from mc, which is at the
+	// smallest of their entries not yet served.
 	memMerge bool
-	memHave  bool
-	memNext  KV
+	mc       memCursors
 
 	// Reusable buffers for key/value copies to avoid allocation per Next().
 	keyBuf []byte
@@ -211,7 +210,8 @@ type Iter struct {
 func (it *Iter) releaseIterState() {
 	it.fc.reset()
 	it.snapshotHLC = 0
-	it.memMerge, it.memHave, it.memNext = false, false, KV{}
+	it.memMerge = false
+	it.mc.reset()
 	// Nil out span kvs slices so the GC can collect evicted cache entries
 	// that these spans may be the sole remaining reference to.
 	for i := it.pfSpanIdx; i < it.pfSpanCount; i++ {
@@ -1188,30 +1188,31 @@ func (it *Iter) startMergedForward(target string, strict bool) {
 		it.positionFlexCursorForSeek(target, true)
 	}
 	it.prefetchFillFlexSpaceOnly()
-	it.memNext, it.memHave = it.db.memSeekGE(target, strict, it.x)
+	it.mc.seek(it.db, target, strict, it.x)
 	it.memMerge = true
 	it.dir = 1
 	it.mergedNext()
 }
 
 // mergedNext serves the next row of a memMerge scan: the smaller of
-// the next FlexSpace row and memNext, the memtables' entry when both
-// have the key, skipping tombstones. A FlexSpace row is served in place
+// the next FlexSpace row and the memtables' next, the memtables' entry
+// when both have the key, skipping tombstones. A FlexSpace row is served in place
 // from its span, so its value is read as on the memtables-empty path
 // (and read ahead with the values after it: scatterAhead).
 func (it *Iter) mergedNext() {
 	for {
 		s := it.spanPeek()
-		if s == nil && !it.memHave {
+		mp := it.mc.peek()
+		if s == nil && mp == nil {
 			it.valid, it.pKV = false, nil
 			return
 		}
-		if it.memHave && (s == nil || it.memNext.Key <= s.Key) {
-			if s != nil && s.Key == it.memNext.Key {
+		if mp != nil && (s == nil || mp.Key <= s.Key) {
+			if s != nil && s.Key == mp.Key {
 				it.pfSpans[it.pfSpanIdx].pos++ // shadowed
 			}
-			m := it.memNext
-			it.memNext, it.memHave = it.db.memSeekGE(m.Key, true, it.x)
+			m := *mp
+			it.mc.next(m.Key)
 			if m.isTombstone() {
 				continue
 			}
