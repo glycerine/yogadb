@@ -107,7 +107,7 @@ func AssembleHLC(lc int64, count int64) HLC {
 // nanoseconds. The low 16 bits are always zero
 // on return from this function.
 func PhysicalTime48() HLC {
-	pt := time.Now().UnixNano()
+	pt := physNow()
 
 	// hybrid-logical-clocks (HLC) wants to
 	// round up at the 48th bit.
