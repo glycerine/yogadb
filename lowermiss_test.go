@@ -189,3 +189,29 @@ func TestLowerMissDropsRewrittenPage(t *testing.T) {
 		t.Fatalf("lowerMiss kept a page rewritten while it read: %q ok %v", kv.Value, ok)
 	}
 }
+
+// TestLowerMissAfterInPlaceRead: an interval read in place by a striped
+// Get (never cached) gets its location published at the next sweep's end.
+func TestLowerMissAfterInPlaceRead(t *testing.T) {
+	db := lowerMissDB(t, 20000)
+	defer db.Close()
+	const key = "k0001000"
+	a := db.ridxPub.Load().floor(key)
+	a.loc.Store(nil)
+	if _, _, h := db.lowerMiss(key); h {
+		t.Fatalf("lowerMiss with no location")
+	}
+	L := &db.topMutRW
+	s := L.lockRead()
+	_, ok, _, _, err := db.getPassthrough(key, false)
+	L.unlockRead(s)
+	panicOn(err)
+	if !ok || a.loadFce() != nil {
+		t.Fatalf("striped Get: ok %v, cached %v", ok, a.loadFce() != nil)
+	}
+	db.lockMaint()
+	db.topMutRW.Unlock()
+	if _, ok, h := db.lowerMiss(key); !h || !ok {
+		t.Fatalf("lowerMiss after an in-place read and a sweep: ok %v handled %v", ok, h)
+	}
+}

@@ -160,6 +160,9 @@ func (ri *readerIndex) floor(key string) *dbAnchor {
 // publishLocs. The eviction may come in the middle of a writer's
 // operation, when the anchor's offsets are not yet what they will be.
 func (db *FlexDB) queueLoc(a *dbAnchor) {
+	if !a.queued.CompareAndSwap(false, true) {
+		return
+	}
 	db.locMu.Lock()
 	db.locQ = append(db.locQ, a)
 	db.locMu.Unlock()
@@ -179,6 +182,7 @@ func (db *FlexDB) publishLocs() {
 	ff := db.ff
 	bm := ff.bm
 	for _, a := range q {
+		a.queued.Store(false)
 		if a.loadFce() != nil || a.psize == 0 {
 			continue
 		}

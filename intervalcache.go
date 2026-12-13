@@ -48,6 +48,8 @@ type dbAnchor struct {
 	// a bump of seq, and a reader that sees seq move drops what it read.
 	seq atomic.Uint64
 	loc atomic.Pointer[anchorLoc]
+	// queued: in db.locQ (queueLoc).
+	queued atomic.Bool
 }
 
 // anchorLoc is an anchor's page on disk: its extents, as of seq and the
@@ -920,6 +922,9 @@ func (db *FlexDB) getInPlaceIfUncached(anchor *dbAnchor, anchorLoff uint64, key 
 	kv, found, err = slottedPageFind(buf, key)
 	if err != nil {
 		return KV{}, false, true, fmt.Errorf("flexdb: point lookup slotted page at loff %d psize %d: %w", anchorLoff, psize, err)
+	}
+	if anchor.loc.Load() == nil {
+		db.queueLoc(anchor) // the next read of it needs no stripe
 	}
 	return kv, found, true, nil
 }
