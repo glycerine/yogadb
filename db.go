@@ -4878,19 +4878,29 @@ func (db *FlexDB) publishMemSet() {
 // could not answer (the gate is closed, or the interval is not cached);
 // Get then takes a stripe.
 func (db *FlexDB) getFast(key string) (value []byte, found bool, vtyp uint64, hlc HLC, err error, done bool) {
+	// No defers: with as many returns as this has, the compiler could
+	// not open-code them. Nothing below panics but on a bug.
 	L := &db.topMutRW
 	i := procHint() & L.stripeMask
 	rs := &L.stripes[i]
 	rs.fg.Add(1)
-	defer rs.fg.Add(-1)
 	if L.fastGate.Load() {
+		rs.fg.Add(-1)
 		return
 	}
+	e := db.mvcc.register(i)
+	value, found, vtyp, hlc, err, done = db.getFastIn(key, i)
+	db.mvcc.unregister(i, e)
+	rs.fg.Add(-1)
+	return
+}
+
+// getFastIn is getFast's reads, for a caller counted and registered on
+// stripe i.
+func (db *FlexDB) getFastIn(key string, i uint32) (value []byte, found bool, vtyp uint64, hlc HLC, err error, done bool) {
 	if db.snapshotFault != nil {
 		return nil, false, 0, 0, db.snapshotFault, true
 	}
-	e := db.mvcc.register(i)
-	defer db.mvcc.unregister(i, e)
 	ms := db.mset.Load()
 	if ms == nil {
 		return
