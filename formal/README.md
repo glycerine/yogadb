@@ -225,3 +225,21 @@ chunk.
 - The models have no clock. They say who gets in, not how soon or how
   often.
 - See section 12 of `NEW_LOCKING.md` for what is out of scope.
+
+## MVCC (`../MVCC.md`)
+
+The design in which writers never block readers. Two parts:
+
+- `lean/NewLocking/MVCC.lean` proves safety for any number of writers,
+  readers, keys, counter shards, generations and steps: an inductive
+  invariant (`Inv`, 23 parts) kept by each of the 27 steps of the protocol,
+  and from it `snapshot_reads`, `read_after_return`, `visible_complete`,
+  `vis_stable`, `readers_never_wait` and `lookup_exists`. `lake build`
+  checks it.
+- `tla/MVCC.tla` is the same protocol for TLC, plus maintenance and the
+  shard mutexes. It checks liveness and the seeded bugs, and was where the
+  rotation-order bug (MVCC.md section 4.6) was found. `tla/run_mvcc.sh` runs
+  the configs; `MVCC_Bug_*` are expected to fail and `MVCC_Live*` take
+  `-lncheck final`.
+
+See MVCC.md section 12 for the results.

@@ -1,0 +1,554 @@
+# MVCC: writers never block readers
+
+Status: design, formally checked, not implemented. Branch `mvcc`. This
+document is the specification that `formal/lean/NewLocking/MVCC.lean` and
+`formal/tla/MVCC.tla` are written against (section 12). It replaces the
+reader side of NEW_LOCKING.md; the writer side mostly stays.
+
+## 1. Goal
+
+**Writers never block readers.** A reader is a Get, an exact or ordered
+Find, a View (`ReadOnlyTx`), an iterator, `Len`. A writer is a Put, Delete,
+Merge, Batch commit, WriteTx (`Update`), the rotation of the memtable, and
+the flush.
+
+Precisely, a reader:
+
+- takes no lock that a writer, the rotator or the flusher ever holds, and
+  never waits for a condition one of them controls;
+- touches only two kinds of mutex: leaf mutexes whose every critical
+  section is a bounded amount of in-memory work with no I/O and no nested
+  lock (listed in section 6), and the maintenance gate, which only the
+  exclusive maintenance operations of section 4.8 close.
+
+`readers_never_wait` (Lean) proves the first point for the protocol: from
+every state, whatever every other thread is doing, each reader has a next
+step that changes only its own state, and every lookup has an answer.
+
+The opposite direction is allowed and documented: a long-running reader
+can delay the flush of the memtables frozen after it started (section 4.6),
+and if memory then runs out, writers wait (section 9).
+
+All locking is `sync.Mutex` and `sync/atomic`. No `sync.RWMutex` (only the
+optional wormhole memtable, ported code, still has one inside; section 11).
+
+## 2. What changes
+
+The current design (NEW_LOCKING.md) gives a View a frozen world by stopping
+everything else: it holds `flushMu`, `writeMu` and every write stripe for
+its whole length. A Get holds a read stripe, and the flush sweeps the read
+stripes for every chunk it installs. MVCC replaces stopping the world with
+a snapshot.
+
+| | Now | MVCC |
+|---|---|---|
+| What a reader sees | the state while it holds its locks | the state at its snapshot HLC `S` |
+| Get | read stripe, then `shardMu` | registration counter, `S`, published version; no lock |
+| View, iterator | `flushMu`, `writeMu`, write-stripe sweep, for its whole length | the same as a Get, for its whole length |
+| A Put during a View | waits for the View | runs |
+| The flush during a View | waits for the View | runs; only the install of a memtable frozen after the View started waits (grace period) |
+| The flush against Gets | each chunk sweeps the read stripes | publishes each interval atomically; readers never wait |
+| Memtable entries | one per key, overwritten in place | a version chain per key, appended to; nothing overwritten |
+| Batch commit, WriteTx | the maintenance lock: everyone waits | writers only; readers see the batch all at once or not at all |
+
+Removed: `viewTurn` and rule T1, `viewMu`, `viewCount` and rule L5, the read
+stripes, `sweepGate`, `sweepPending`, `gateWaiters` and rule R1, and the
+flusher's yield and pause machinery (`flushWaiting`, `flushAwaited`,
+`flushAdmits`, `flushWake`): nothing that waits for the flusher is a reader
+any more.
+
+Kept, now for writers only: `writeMu`, the write stripes with `wsweepGate`
+and `wsweepPending`, `shardMu[64]`, `flushMu` (flusher against
+maintenance), and the leaf mutexes.
+
+New: per-writer HLC reservations and the visibility watermark (section
+3.1), the published version (3.3), reader registration with epoch counters
+(3.4), and the maintenance gate (4.8).
+
+## 3. State
+
+### 3.1 The visibility watermark
+
+Every write already carries an HLC, and a Batch's entries share one. Writers
+take HLCs in one order and finish applying them in another, so a reader
+cannot take "the current HLC" as its snapshot: a write below it might still
+be half applied. It takes `visible` instead:
+
+- `pend[i]`, one atomic slot per write stripe (`W` of them): 0, or the
+  reservation of the writer holding stripe `i`.
+- `visible`, an atomic: every write with HLC at or below it is completely
+  applied (**VisibleComplete**).
+
+A writer reserves before it takes its HLC: `pend[i] = hlc.Load()`, then
+`h = hlc.Next()`. So the reservation is below `h`. A reader of
+`min(hlc.Load(), every pend[i] != 0)` that reads the slots one at a time,
+with writers coming and going, still gets a value below every write in
+flight. Either it read that writer's slot, or the writer reserved after the
+reader read the clock, so its HLC is above it. `scan_inv` in the Lean proof
+is the precise form of that argument.
+
+### 3.2 The multi-version memtable
+
+The key-stable memtable keeps its slots (one per key, in arrival order, so
+the ordered index `ord` is unchanged), and each slot gets a version chain:
+
+- `versions []version` per sub-table, append only. A version is the KV
+  plus the index of the version it replaced.
+- `head[slot]`, an atomic index: the key's newest version.
+- The sub-table's arrays are reached through one `atomic.Pointer`. When
+  they grow, the writer copies them, publishes the new pointer, and the old
+  arrays stay valid for readers still using them (Go's GC frees them).
+
+A write appends a version and then stores `head` (publication). A reader
+loads `head` and walks back to the first version at or below `S`. Versions
+are never modified once published, so the walk is safe with no lock. Rule
+O1 (NEW_LOCKING.md: one key's writers hold its `shardMu` from taking the
+HLC to inserting) keeps each chain in HLC order, so the first version at
+or below `S` is the newest one.
+
+The ordered index (`ord`) is built by readers, as now, but published as an
+immutable array through an atomic pointer instead of being sorted in
+place. Two readers that both find it stale both build; the second build is
+discarded (`ordMu` becomes a reader-reader leaf: one builds, the other
+uses the old index plus its own merge of the new keys, never waiting).
+
+Memory: a memtable keeps every version until it is dropped. The memtable's
+size counts versions, so an overwrite-heavy workload rotates sooner.
+
+### 3.3 The published version
+
+`cur`, an `atomic.Pointer[dbVersion]`:
+
+    dbVersion { active *memtable; frozen []*memtable (oldest first); }
+
+Rotation and the drop of a flushed memtable each publish a new
+`dbVersion`; nothing else changes it. A reader loads it once, after it has
+taken `S`, and searches active, then frozen newest first, then the lower
+layer.
+
+### 3.4 Reader registration
+
+Readers count themselves in `rcnt[2][P]`: two parities, and `P` padded
+shards (`P` = a power of two at least GOMAXPROCS), so that readers do not
+share a cache line. `epoch` is an atomic counter, advanced only by the
+flusher.
+
+### 3.5 The lower layer
+
+The lower layer (FlexSpace, the sparse index, the interval cache) stays
+single-version. What changes is how an install becomes visible:
+
+- An interval-cache entry's contents (`kvs`, `count`) become an immutable
+  `intervalView`, reached through an `atomic.Pointer` in the entry. An
+  install builds a new view and publishes it; a reader keeps the view it
+  loaded. The append-in-place optimisation stays: it writes past the old
+  view's `count`, which no reader of the old view reads.
+- The sparse index, the FlexTree and FlexSpace's block map are changed and
+  read under `lowerMu`, a leaf mutex held for one interval's worth of
+  in-memory work (Tier 1), and later replaced by copy-on-write roots so
+  that readers take no mutex there at all (Tier 2, section 8).
+- Physical bytes (FlexSpace blocks, the log buffer, VLOG files) are never
+  reused while a reader might read them: see section 7.
+
+## 4. Protocols
+
+### 4.1 Put, Delete
+
+1. If the value is large: append it to the VLOG and wait for its fsync, as
+   now. Holds no lock a reader takes.
+2. Take a write stripe `i` (as now: fast path `TryLock`; slow path waits at
+   `wsweepGate`). No turnstile.
+3. If the active memtable is full: release the stripe, wait for room
+   (section 9), go to 2.
+4. Lock `shardMu[h(key)]`.
+5. **Reserve, then take the HLC:** `pend[i] = hlc.Load()`; `h = hlc.Next()`.
+6. Append the MEMWAL record (as now).
+7. Append the version; publish `head`.
+8. Unlock the shard. **Clear the reservation** (`pend[i] = 0`). Release
+   the stripe.
+9. **Publish the watermark:** read `t = hlc.Load()`, then every `pend[j]`;
+   `v = min(t, every nonzero pend[j])`; CAS-max `visible` up to `v`.
+10. **Commit wait:** until `visible >= h` (spin, then yield). Then return.
+
+Step 10 is what makes a write that has returned visible to every reader
+that starts afterwards (**read-after-return**). It waits for writers only:
+the ones that took an HLC below `h` and are still applying.
+
+### 4.2 Batch commit
+
+As a Put, with every key of the batch under one HLC: lock the shard
+mutexes of its keys in sub-table index order, reserve once, append every
+version, publish every head, clear the reservation once. A reader whose `S`
+is at or above the batch's HLC sees all of it; any other reader sees none
+of it (this follows from snapshot reads, since every key in the batch has
+the same HLC). A batch over more than a quarter of the sub-tables takes
+`writeMu` and stops the writers instead of locking shards one at a time.
+Readers are not involved either way.
+
+### 4.3 Merge, WriteTx
+
+**Merge** holds its key's `shardMu` from its read to its write, as now.
+That excludes other writers of the key only. It reads the newest applied
+version (not `S`), then writes as a Put from step 5.
+
+**WriteTx** (`Update`) stops the writers (`writeMu`, write-stripe sweep),
+reads the newest applied state, and commits like a Batch. Readers continue
+throughout. Two WriteTx run one at a time. Optimistic or serializable
+snapshot transactions are possible later; they are not needed to keep
+writers from blocking readers.
+
+### 4.4 Get, exact Find
+
+1. **Register:** `e = epoch.Load()`; `rcnt[e&1][p].Add(1)` (p: the
+   goroutine's shard); if `epoch.Load() != e`, undo and go to 1. If the
+   maintenance flag is set, undo and wait at the gate (4.8), then go to 1.
+2. **Snapshot:** `S = visible.Load()`.
+3. **Version:** `V = cur.Load()`.
+4. Look the key up in `V.active`, then `V.frozen` newest first, then the
+   lower layer. In each memtable: the newest version at or below `S`.
+5. **Unregister:** `rcnt[e&1][p].Add(-1)`.
+
+The order of 1, 2, 3 is part of the design. Each seeded bug in section 12
+that gets one of them wrong is caught.
+
+### 4.5 View, iterators, ordered Find, Len
+
+A View registers, takes `S` and `V` (steps 1 to 3 above), runs its
+callback reading everything at `S` through `V`, and unregisters. Gets
+inside it use its `S` and `V`. A Put inside a View is now allowed (it used
+to deadlock); it is not visible to the View.
+
+An iterator does the same for its lifetime, `NewIter` to `Close`. It merges
+the memtables of `V` (multi-version, at `S`) with the lower layer as it is
+now, as the merged scan path does today. At an interval boundary it finds
+the next interval by key in the current index (under `lowerMu` in Tier 1),
+never by a remembered anchor pointer. Section 4.6 is why reading the lower
+layer as it is now gives the right answer.
+
+`Len` and the other counters stop the writers (as now, writers only) and
+register as a reader; they no longer hold a read stripe.
+
+### 4.6 Rotation
+
+1. Stop the writers: `writeMu`, write-stripe sweep. Every reservation is
+   now clear.
+2. Fsync the outgoing MEMWAL (W2, unchanged).
+3. **Publish the watermark:** `visible = max(visible, hlc.Load())`.
+4. **Publish the version:** `cur.Store({active: new, frozen: old.frozen +
+   old.active})`.
+5. Release the writers.
+
+Step 3 must come before step 4 (rule **G1**). Our first draft had them the
+other way round, and TLC found the result. A writer at step 9 of 4.1 has
+cleared its reservation but not yet published the watermark. The rotator
+publishes the new frozen memtable, and the flusher starts on it at once. A
+reader then registers after the flusher's epoch flip with a stale `S`, and
+reads the lower layer while it is being installed with versions above
+`S`.
+
+### 4.7 Flush
+
+For the oldest frozen memtable `F` in `cur`:
+
+1. Lock `flushMu`.
+2. **Grace period:** `old = epoch`; `epoch.Store(old + 1)`; then read every
+   `rcnt[old&1][p]` one at a time, starting again from the first whenever
+   one is non-zero, until a pass reads them all as zero (rule **G2**).
+   After this, every registered reader registered after the flip, so its
+   snapshot is at or above every version in `F` (G1).
+3. **Install**, interval by interval, as now, except that each interval is
+   published atomically (3.5) and nothing sweeps the readers.
+4. Sync the lower layer; delete `F`'s MEMWAL generation (W3, unchanged).
+5. **Drop:** publish `cur` without `F`. Unlock `flushMu`.
+6. Reuse `F`'s memory only after another grace period (section 7).
+
+Why the grace period. A reader whose snapshot is below some of `F`'s
+versions can find a key in `F` with every version above `S`. It then reads
+the lower layer, which must still hold what it held at `S`. Once every
+reader's `S` covers all of `F`, a reader always finds `F`'s keys in `F`
+first. Installing `F` then changes nothing that reader sees: that is
+`view_install` of NEW_LOCKING.md, generalised in `lookup_newest`.
+
+What the grace period waits for: readers that registered before the flip,
+and no others. It ends once those finish. A stream of new readers does
+not hold it up, because they register in the new parity
+(`MVCC_Live_readers`).
+
+### 4.8 Maintenance
+
+Operations that rewrite the lower layer or the VLOG in place, or replace
+the database (vacuum, `Clear`, `DeleteRange`, `MergeFrom`, snapshots and
+restore, `CheckIntegrity` with repair, `Close`, everything before
+`AllowReads`), keep exclusive access:
+
+1. Lock `exclMu`. Set the flag `excl`.
+2. Lock `flushMu`; stop the writers.
+3. Wait until every `rcnt[*][*]` reads zero, one at a time.
+4. Do the operation.
+5. Clear `excl`; release everything; unlock `exclMu`.
+
+A reader counts itself and then looks at `excl` (rule **X1**). If it is
+set, it uncounts and waits at the gate (`exclMu.Lock(); exclMu.Unlock()`).
+Counting first is what makes the drain see it; the other order is a seeded
+bug. These are the only operations a reader ever waits for. Vacuum,
+`Clear` and `DeleteRange` can later become copy-on-write operations with a
+grace period instead.
+
+## 5. Rules
+
+| Rule | Statement | Checked by |
+|---|---|---|
+| V1 | reserve (`pend = clock`) before taking the HLC | `visible_complete`; `MVCC_Bug_reserve` |
+| V2 | clear the reservation only after the last version is published | `hist_done`, `pend_h` |
+| V3 | the watermark is `min(clock read first, every reservation)`, CAS-maxed | `scan_inv`; `inv_wPub` |
+| V4 | a write returns only once `visible >= h` | `read_after_return`; `MVCC_Bug_commitwait` |
+| M1 | versions are appended and never changed | `vis_stable`; `MVCC_Bug_inplace` |
+| O1 | one key's writers hold its `shardMu` from HLC to publication (unchanged) | `PerKeyOrder` (TLA), `Order.lean` |
+| R1 | a reader registers, re-reads the epoch, then takes `S`, then loads `V` | `passed_e`, `ready_v`; `MVCC_Bug_norecheck`, `MVCC_Bug_versionfirst` |
+| G1 | rotation publishes the watermark before the new version | `frozen_vis`; `MVCC_Bug_rotorder` |
+| G2 | the flusher flips the epoch and waits for the old parity before installing | `grace_cur`, `grace_all`; `MVCC_Bug_nograce` |
+| G3 | frozen memtables are installed oldest first, dropped only when installed | `lower_some`, `gen_order` |
+| X1 | a reader counts itself before it looks at the maintenance flag | `MVCC_Bug_maintorder` |
+
+## 6. Locks
+
+Ranks, lowest first, acquired in increasing rank only.
+
+| Rank | Lock | Held by | Guards |
+|---|---|---|---|
+| 0 | `exclMu` | maintenance | the gate; readers lock and unlock it only when `excl` is set |
+| 1 | `flushMu` | the flusher, maintenance | the frozen memtables and the lower layer's writers |
+| 2 | `writeMu` | rotation, WriteTx, large Batch, `Len`, MEMWAL buffer write-out, maintenance | the right to stop all writers |
+| 3 | `wsweepGate` | a writer-stopper | |
+| 4 | `wstripes[W]` | a writer, for its write; a sweep holds all | |
+| 5 | `shardMu[64]` | a writer of that sub-table | its slots, chains, and HLC order (O1) |
+| 6 | leaves | see below | |
+
+Leaves (no lock taken while holding one): `walMu`, `vlogMu`, the VLOG's
+`syncMu`, `pendingMu`, `ordMu` (reader-reader), the interval-cache
+partition mutexes (LRU bookkeeping only: a pointer swap or a counter, never
+a load from disk), and `lowerMu` (Tier 1 only: one interval's index,
+FlexTree and block-map update or lookup, never I/O).
+
+A reader takes only `exclMu` (when maintenance holds it), `ordMu`, a cache
+partition, and `lowerMu`. Each holder of each of those holds it for a
+bounded in-memory critical section. Tier 2 removes `lowerMu` from readers.
+
+## 7. Reclamation
+
+Go's GC frees what readers might still reference on the heap: old version
+arrays, old `dbVersion`s, old interval views, dropped memtables. Some
+things are reused rather than freed, and those wait for a grace period
+(the same flip-and-drain as 4.7, step 2):
+
+- a dropped memtable's arrays, before they are recycled for the next
+  rotation (or don't recycle them);
+- FlexSpace blocks freed by its GC, before they are written again;
+- the FlexSpace log buffer, before it is reused;
+- FlexTree arena slots, before reuse (Tier 2);
+- VLOG files after vacuum (maintenance holds readers out, so none);
+- the VLOG mapping, which already has its own reference count.
+
+## 8. The lower layer: two tiers
+
+**Tier 1 (first).** `lowerMu` is a leaf held for in-memory index work only.
+The flusher writes an interval's bytes (to the log buffer, or to disk
+outside the lock), then takes `lowerMu` to update the FlexTree, the sparse
+index and the block map, then publishes the interval view. A reader that
+misses the cache takes `lowerMu` to turn an anchor into physical extents,
+releases it, and reads the bytes. Those cannot be reused until a grace
+period passes (section 7). A reader never waits for a load the flusher
+started. It loads its own copy instead.
+
+**Tier 2 (if Tier 1's numbers call for it).** Path-copying FlexTree and
+sparse index: the flusher copies the nodes on the path it changes (at most
+7 nodes of 1 KB), publishes a new root, and retires the old nodes to an
+epoch-reclaimed free list. Readers then take no mutex in the lower layer.
+The flusher is the only writer of these structures, so the copying needs
+no locking among writers.
+
+## 9. Contention and liveness
+
+- **Readers** never wait (except the maintenance gate). A reader retries
+  registration only if the epoch moves between its two reads of it: once
+  per flush at most.
+- **Writers** wait for: another writer of the same sub-table (`shardMu`); a
+  writer-stopper (rotation, WriteTx, large Batch, `Len`); earlier writers
+  still applying (commit wait); room in the memtable.
+- **Room.** Writers wait only when the active memtable is full and the
+  frozen list is at its limit (`MaxFrozen`, default 4). The flusher drains
+  the list. It waits only for readers that started before the newest
+  rotation it is flushing. A reader can therefore hold writers up only
+  through memory: by being older than the oldest frozen memtable when the
+  list is full.
+- **A Put inside a View** waits for that View if and only if the list is
+  full and the flusher is waiting for that View: a deadlock. To make it
+  impossible, let the active memtable grow past its target (to a hard cap)
+  when the frozen list is full, and fail the Put with `ErrMemoryFull`
+  rather than wait at the hard cap.
+- **The flush** waits for `flushMu` (maintenance only) and for its grace
+  period. It never waits for a reader that started after the flip.
+
+TLC checks under weak fairness, with readers that loop for ever: every
+write returns, every read finishes, every frozen memtable is eventually
+installed and dropped, and maintenance finishes (section 12).
+
+## 10. Costs
+
+- **Get:** two atomic adds on a padded counter, two loads of `epoch`, one
+  of `visible`, one of `cur`, and a chain walk. That replaces a stripe
+  `TryLock` and `Unlock` plus a `shardMu` lock and unlock. Expected about
+  the same, and no reader-writer cache-line sharing.
+- **Put:** a reservation store and clear on the writer's own stripe slot,
+  plus the watermark computation: read the clock, read `W` slots, one CAS.
+  To keep that off the common path, a writer may skip step 9 when
+  `visible >= h` already. When it is behind, the watermark can be
+  computed by the last writer to clear, found with a count of reservations
+  held. The commit wait is microseconds unless a large Batch is applying.
+- **Memory:** versions until the memtable is flushed; old intervals until
+  readers let go of them.
+- **Long readers:** memory, as above. Nothing else.
+
+## 11. API and behaviour changes
+
+- A View and an iterator are snapshots: they do not see writes made after
+  they started, including their own goroutine's Puts.
+- `Put` inside a View is allowed (section 9 for the one case it can wait).
+- Batch commit and WriteTx no longer stop readers.
+- `Close` waits for registered readers; a leaked iterator makes it wait
+  for ever (as `sync.WaitGroup` would). Use `CloseWithTimeout` if needed.
+- The wormhole memtable (optional) is not multi-version. Under MVCC it
+  keeps today's locking, so it does not get the guarantee. Making it
+  multi-version is separate work.
+
+## 12. Formal verification
+
+Two tools, as for NEW_LOCKING.md:
+
+- **Lean 4** (`formal/lean/NewLocking/MVCC.lean`, core Lean, no Mathlib, no
+  `sorry`) proves safety for **any number** of writers, readers, keys,
+  counter shards, generations and steps. It does not depend on a state-space
+  bound.
+- **TLA+/TLC** (`formal/tla/MVCC.tla`) checks liveness under fairness on
+  small instances, finds bugs quickly, and checks, through seeded bugs,
+  that each rule in section 5 is needed.
+
+### 12.1 What the Lean proof covers
+
+The state machine has 27 steps:
+
+- **Writers:** start, reserve-and-HLC, apply one key, finish, read one
+  reservation slot, publish the watermark, return.
+- **Readers:** load the epoch, count, re-check pass or fail, snapshot, load
+  the version, look up one key, unregister.
+- **Rotator:** stop the writers, wait, publish the watermark, swap, release.
+- **Flusher:** start, flip, read one counter shard as zero, restart the
+  scan, end the grace period, install one key, finish installing, drop.
+
+`Inv` is a 23-part inductive invariant. `inv_init` and `inv_step` show
+that it holds initially and that every one of the 27 steps keeps it.
+`reach_inv` then gives it in every reachable state.
+
+| Theorem | Statement |
+|---|---|
+| `snapshot_reads` | every lookup a reader has made returned the write of its key with the greatest HLC at or below the reader's snapshot, among all writes that have taken an HLC, finished or not; so a batch is seen whole or not at all |
+| `lookup_newest` | from the invariant, a lookup (memtables newest first, then the lower layer as it is now) returns exactly that |
+| `read_after_return` | a snapshot includes every write that returned before it was taken |
+| `visible_complete` | no write at or below `visible` is still being applied |
+| `vis_stable` | the versions at or below a held snapshot never change, so a lookup may read the memtables over many steps |
+| `readers_never_wait` | from every state, each reader has a step that changes only its own state |
+| `lookup_exists` | every lookup has an answer |
+
+`snapshot_reads` depends only on the standard axioms (`propext`,
+`Classical.choice`, `Quot.sound`); `readers_never_wait` on `propext` only.
+`lake build` checks the proof in about 2 seconds.
+
+Abstractions in the Lean model: a reader counter shard is read as "no
+reader counted there" (the counter's value is the number of readers
+counted, each changing it by one for itself). Lookups take the newest
+version at or below `S` by HLC rather than walking a chain, which is the
+same thing under O1. O1 itself is in `PerKeyOrder` (TLA) and in
+`Order.lean`.
+
+### 12.2 TLC results
+
+`cd formal/tla; ./run_mvcc.sh`. Safety configs use symmetry; liveness
+configs cannot.
+
+| Config | Instance | Distinct states | Result |
+|---|---|---|---|
+| `MVCC_Commit` | 2 writers, 1 reader, 3 writes (Puts and Batches), no rotation | 7,767,179 | pass |
+| `MVCC_Grace` | 1 writer, 1 reader, 3 writes, 2 rotations | 17,079,717 | pass |
+| `MVCC_Live` | 2 writers, 1 looping reader, 2 writes, 2 rotations | see README | liveness |
+| `MVCC_Live_readers` | 1 writer, 2 looping readers, 2 rotations | see README | liveness |
+| `MVCC_Live_maint` | 1 writer, 1 looping reader, 1 maintenance | 41,634 | pass, including `MaintDone` |
+
+Liveness properties: `WritesReturn`, `ReadsFinish`, `FlushDrains` (every
+frozen memtable is eventually dropped), `MaintDone`.
+
+### 12.3 Seeded bugs
+
+Each switch turns one rule off. Every one is caught.
+
+| Config | Rule off | TLC reports |
+|---|---|---|
+| `MVCC_Bug_reserve` | V1 | `VisibleComplete`: the watermark passes a write still being applied |
+| `MVCC_Bug_commitwait` | V4 | `ReadAfterReturn`: a returned write is not in a later snapshot |
+| `MVCC_Bug_inplace` | M1 | `SnapshotReads`: a reader loses the version its snapshot needs |
+| `MVCC_Bug_versionfirst` | R1, order of `S` and `V` | `SnapshotReads`: a write in a memtable the reader never loaded |
+| `MVCC_Bug_norecheck` | R1, the epoch re-check | `SnapshotReads`, after two rotations: a reader counted in the wrong parity is not waited for |
+| `MVCC_Bug_rotorder` | G1 | `SnapshotReads`: the bug of section 4.6 |
+| `MVCC_Bug_nograce` | G2 | `SnapshotReads`: an old reader reads an install above its snapshot |
+| `MVCC_Bug_maintorder` | X1 | `SnapshotReads`: a reader reads in the middle of a rewrite |
+
+### 12.4 Not covered
+
+- Crash recovery. The MEMWAL protocol is unchanged, and the
+  NEW_LOCKING.md models (W1 to W4) still apply.
+- Go memory-model questions inside one component: the race detector checks
+  those.
+- The inside of an interval install, of `lowerMu`'s critical sections, and
+  of maintenance operations.
+- The live-key counters (C1 to C4). `Len` keeps stopping the writers.
+- Merge and WriteTx: writer against writer, unchanged by MVCC.
+- How long anything takes.
+
+## 13. Implementation plan
+
+Each step keeps the full test suite and the race detector green, and is
+measured against the previous one with: the convoy table
+(`TestLockingConvoyTable`), YCSB A, B, E and F (`yogabench ycsb`), full
+scan against flush (`zz_fullscan_test.go`, made permanent), and Get p99
+latency while a flush installs.
+
+1. **Watermark and commit wait.** `pend[]`, `visible`, steps 5 and 8 to 10
+   of 4.1. Readers keep today's locks and also check `visible`. Tests: a
+   torture test with N writers and batches, asserting every reader sees
+   whole batches and every returned write.
+2. **Multi-version memtable.** Version chains, atomic heads, published
+   sub-table arrays, immutable `ord`. Gets stop taking `shardMu`. Tests:
+   the same torture test, plus Gets racing overwrites under the race
+   detector.
+3. **Snapshots for readers.** `cur`, reader registration, the epoch.
+   Rotation publishes the watermark, then the version (G1). Views and
+   iterators stop taking `flushMu` and `writeMu`. The flusher gets its
+   grace period, but still sweeps a read-stripe stand-in for installs.
+   Acceptance: YCSB E, and a scan that no longer holds up Puts.
+4. **Lower layer, Tier 1.** Interval views, `lowerMu`, no read sweeps; the
+   read stripes go. Acceptance: full scan against flush. A scan running
+   through a flush should no longer delay it or be delayed by it.
+5. **Batch commit and WriteTx** move off the maintenance lock (4.2, 4.3).
+6. **The maintenance gate** replaces `dbLocks.Lock`.
+7. **Tier 2**, only if step 4's measurements show `lowerMu` in profiles.
+
+Reverting is per step: each is a commit, or a few, on `mvcc`.
+
+## 14. Open questions
+
+- The cost of the watermark under many writers: if `visible` becomes a
+  hot line, compute it every N microseconds in one goroutine, and make the
+  commit wait a park on that goroutine's broadcast.
+- Whether to let `Len` and ordered Find use a snapshot count instead of
+  stopping the writers. This needs C1 to C4 redone with versions.
+- Range tombstones would turn `DeleteRange` and `Clear` into writes and
+  take them out of the maintenance class.
