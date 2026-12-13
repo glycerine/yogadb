@@ -430,6 +430,31 @@ func (p *intervalCachePartition) installCleanEntryWithSizeMaybeOwned(anchor *dbA
 	p.calibrate()
 	p.mu.Unlock()
 }
+
+// installRead caches kvs, anchor a's rows as a reader with no lock read
+// them from its page when a's seq was seq. It does so only if a is still
+// uncached and its seq unchanged: a page's bytes change only while its
+// interval is cached (a write loads it first), and caching it bumps seq
+// (storeFce), so the rows are the page as it is. Never dirty: the
+// writers' paths look only at dirty entries, and a writer that loads a
+// finds this entry, as it would one a striped reader loaded.
+func (p *intervalCachePartition) installRead(a *dbAnchor, kvs []KV, seq uint64) {
+	fce := &intervalCacheEntry{anchor: a, kvs: kvs, count: len(kvs)}
+	for i := range kvs {
+		fce.size += kvSizeApprox(&kvs[i])
+	}
+	fce.publish()
+	p.mu.Lock()
+	if a.loadFce() == nil && a.seq.Load() == seq {
+		a.storeFce(fce)
+		p.insertIntoClock(fce)
+		atomic.StoreInt32(&fce.access, intervalCacheEntryChance)
+		p.size += int64(32 + fce.size)
+		p.calibrate()
+	}
+	p.mu.Unlock()
+}
+
 func (p *intervalCachePartition) insertIntoClock(fce *intervalCacheEntry) {
 	if p.tick == nil {
 		p.tick = fce

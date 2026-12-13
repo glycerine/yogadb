@@ -16,7 +16,9 @@ location's stamp.
 Theorem `accepted_reads_published`, for any number of readers and any
 interleaving: a copy a reader keeps is the location's contents as
 published. No grace period is needed for the space: a reader that may
-have read reused space throws its copy away.
+have read reused space throws its copy away. Theorem
+`installed_reads_current`: a kept copy checked again against the counter
+is the page's contents now, so a reader may cache it.
 
 No Mathlib; core Lean 4 only.
 -/
@@ -243,5 +245,20 @@ theorem accepted_reads_published {s : St R} (h : Reachable s) {x : R}
   have hi := inv_reachable h
   intro y hy
   exact hi.r_kept x hk y hy (by rw [hi.r_todo x (Or.inr hk)]; simp)
+
+/-- **A kept copy, installed while the counter is still the stamp, is the
+page as it is now.** In the code a reader that read an evicted interval
+caches the rows it read (`installRead`) under the partition lock, if the
+anchor's sequence is still the one it read first and the location's: the
+writer bumps it before it changes the page (it caches the interval
+first), so the cached rows are the page's current contents, at any later
+point the counter has not moved. -/
+theorem installed_reads_current {s : St R} (h : Reachable s) {x : R}
+    (hk : (s.r x).ph = .kept) (hc : (s.r x).L.stamp = s.c) :
+    ∀ y, y ∈ (s.r x).L.cells → (s.r x).buf y = s.mem y := by
+  have hi := inv_reachable h
+  intro y hy
+  rw [accepted_reads_published h hk y hy]
+  exact (hi.intact _ (hi.r_pub x (by rw [hk]; intro h; cases h)).1 hc y hy).symm
 
 end NewLocking.Seq

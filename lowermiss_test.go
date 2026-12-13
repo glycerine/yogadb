@@ -9,7 +9,12 @@ import (
 )
 
 func lowerMissDB(t *testing.T, n int) *FlexDB {
-	db, err := OpenFlexDB(t.TempDir(), &Config{OmitMemWalFsync: true, CacheMB: 1})
+	return lowerMissDBCache(t, n, 1)
+}
+
+// lowerMissDBCache is lowerMissDB with a cache of cacheMB.
+func lowerMissDBCache(t *testing.T, n int, cacheMB uint64) *FlexDB {
+	db, err := OpenFlexDB(t.TempDir(), &Config{OmitMemWalFsync: true, CacheMB: cacheMB})
 	panicOn(err)
 	db.AllowReads()
 	for i := 0; i < n; i++ {
@@ -213,5 +218,51 @@ func TestLowerMissAfterInPlaceRead(t *testing.T) {
 	db.topMutRW.Unlock()
 	if _, ok, h := db.lowerMiss(key); !h || !ok {
 		t.Fatalf("lowerMiss after an in-place read and a sweep: ok %v handled %v", ok, h)
+	}
+}
+
+// TestLowerMissCachesWhatItReads: with room in the cache, lowerMiss caches
+// the interval it read, so the next Get of it is a hit.
+func TestLowerMissCachesWhatItReads(t *testing.T) {
+	db := lowerMissDBCache(t, 20000, 256)
+	defer db.Close()
+	const key = "k0001000"
+	a := db.ridxPub.Load().floor(key)
+	if a.loc.Load() == nil || a.loadFce() != nil {
+		t.Fatalf("not evicted and located")
+	}
+	if _, ok, h := db.lowerMiss(key); !h || !ok {
+		t.Fatalf("lowerMiss: ok %v handled %v", ok, h)
+	}
+	if a.loadFce() == nil {
+		t.Fatalf("lowerMiss with room in the cache did not cache the interval")
+	}
+	if kv, ok, h := db.lowerHit(key); !h || !ok || string(kv.Value) != "v100" {
+		t.Fatalf("lowerHit after: %q ok %v handled %v", kv.Value, ok, h)
+	}
+}
+
+// TestLowerMissDoesNotCacheRewrittenRows: an interval rewritten, flushed
+// and evicted again between lowerMiss's read and its install must not be
+// cached with the rows read before.
+func TestLowerMissDoesNotCacheRewrittenRows(t *testing.T) {
+	db := lowerMissDBCache(t, 20000, 256)
+	defer db.Close()
+	const key = "k0001000"
+	db.testHookInstallRead = func() {
+		db.testHookInstallRead = nil
+		_, err := db.Put(key, []byte("w100"), 0)
+		panicOn(err)
+		panicOn(db.Sync())
+		evictAllClean(db)
+	}
+	db.lowerMiss(key)
+	if db.testHookInstallRead != nil {
+		t.Fatalf("lowerMiss did not get to its install")
+	}
+	v, ok, _, _, err := db.Get(key)
+	panicOn(err)
+	if !ok || string(v) != "w100" {
+		t.Fatalf("Get after the rewrite: %q ok %v, want w100", v, ok)
 	}
 }

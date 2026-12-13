@@ -1552,8 +1552,10 @@ type FlexDB struct {
 	// testHookLowerHit in lowerHit after the anchor is found.
 	testHookPublishLower func(stage int)
 	testHookLfRows       func()
-	testHookLowerHit     func()
-	testHookLowerMiss    func()
+	// testHookInstallRead in lowerMiss before it caches the rows it read.
+	testHookInstallRead func()
+	testHookLowerHit    func()
+	testHookLowerMiss   func()
 
 	// hlc must be first field for 64-bit alignment on 32-bit architectures.
 	hlc HLC // hybrid logical clock for timestamping every KV

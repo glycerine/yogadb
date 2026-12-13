@@ -250,16 +250,16 @@ func (db *FlexDB) lowerMiss(key string) (kv KV, ok, handled bool) {
 	if loc == nil || loc.seq != s1 || loc.gcgen != g1 {
 		return
 	}
-	// While the cache has room, the striped path loads and caches the
-	// interval, as it always did.
-	if !db.cache.getPartition(a).wouldEvictToAdmit(loc.psize) {
-		return
-	}
+	// While the cache has room, the interval read is cached (installRead).
+	p := db.cache.getPartition(a)
+	install := !p.wouldEvictToAdmit(loc.psize)
 	if db.testHookLowerMiss != nil {
 		db.testHookLowerMiss()
 	}
 	var buf []byte
-	if loc.psize <= slottedPageMaxSize {
+	if install {
+		buf = make([]byte, loc.psize) // the cached rows alias it
+	} else if loc.psize <= slottedPageMaxSize {
 		pooled := pointLookupPagePool.Get().(*[]byte)
 		defer pointLookupPagePool.Put(pooled)
 		buf = (*pooled)[:loc.psize]
@@ -275,6 +275,21 @@ func (db *FlexDB) lowerMiss(key string) (kv KV, ok, handled bool) {
 	}
 	if a.seq.Load() != s1 || ff.gcGen.Load() != g1 || db.ridxPub.Load() != ri {
 		return
+	}
+	if install {
+		kvs, err := decodeIntervalPage(buf, loc.unsorted)
+		if err != nil {
+			return
+		}
+		if db.testHookInstallRead != nil {
+			db.testHookInstallRead()
+		}
+		p.installRead(a, kvs, s1)
+		idx, eq := intervalViewFindKeyGE(kvs, key)
+		if eq {
+			kv = kvs[idx]
+		}
+		return kv, eq, true
 	}
 	if loc.unsorted == 0 {
 		// The one KV, its value copied out of buf.
