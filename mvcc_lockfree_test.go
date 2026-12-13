@@ -31,7 +31,7 @@ func TestGetDoesNotTakeSubTableLock(t *testing.T) {
 			// The stripe's readers have seen no watermark at or above
 			// the key's version: the Get takes a snapshot.
 			for i := range db.topMutRW.stripes {
-				db.topMutRW.stripes[i].vis = 0
+				db.topMutRW.stripes[i].vis.Store(0)
 			}
 		}
 		done := make(chan string, 1)

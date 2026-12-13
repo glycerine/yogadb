@@ -167,7 +167,13 @@ func TestFlushFairness_ViewRunsBetweenChunks(t *testing.T) {
 	go func() { // a reader, so that the flusher leaves turns we can count
 		defer wg.Done()
 		for i := 0; !stop.Load(); i++ {
-			_, _, _, _, err := db.Get(keys[(i*7919)%n])
+			// A Get that finds its key in a memtable or a cached
+			// interval holds no stripe (getFast); one that reads
+			// FlexSpace does, as this one does.
+			L := &db.topMutRW
+			s := L.lockRead()
+			_, _, _, _, err := db.getPassthrough(keys[(i*7919)%n], false)
+			L.unlockRead(s)
 			panicOn(err)
 		}
 	}()

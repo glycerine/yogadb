@@ -188,6 +188,7 @@ func (tx *WriteTx) rollbackShared() error {
 	L := &db.topMutRW
 	L.sweepR()
 	db.mt = nm
+	db.publishMemSet()
 	db.flushSeq++
 	L.unsweepR()
 	old.memWalFD = nil

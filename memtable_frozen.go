@@ -286,6 +286,7 @@ func (db *FlexDB) rotateSwap(nm *memtable) {
 	db.frozen = old
 	db.frozenGraced = false
 	db.mt = nm
+	db.publishMemSet()
 	db.rotations++
 	db.belowMaybe.Store(true)
 }
@@ -313,6 +314,7 @@ func (db *FlexDB) finishFrozenFlushXLocked() error {
 	db.ff.Sync()
 	fz := db.frozen
 	db.frozen = nil
+	db.publishMemSet()
 	db.flushSeq++
 	return db.retireFrozen(fz)
 }
@@ -358,6 +360,7 @@ func (db *FlexDB) finishFrozenFlush() error {
 	db.ff.truncateTrailingBlocks()
 	fz := db.frozen
 	db.frozen = nil
+	db.publishMemSet()
 	db.flushSeq++
 	L.unsweepR()
 	return db.retireFrozen(fz)

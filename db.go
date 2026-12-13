@@ -1536,6 +1536,8 @@ type PiggybackGCStats struct {
 type FlexDB struct {
 	// ridxPub is the reader index as last published (readerindex.go).
 	ridxPub atomic.Pointer[readerIndex]
+	// mset: the memtables as last published (publishMemSet).
+	mset atomic.Pointer[memSet]
 	// heldViews: entries whose views wait for the next reader index
 	// (holdView). The lower layer's writer's.
 	heldViews []*intervalCacheEntry
@@ -2137,7 +2139,7 @@ func openFlexEngine(path string, cfg Config, fs vfs.FS, passive bool) (*FlexDB, 
 			db.mvcc.advanceGrace()
 		}
 	}
-	db.topMutRW.beforeUnsweepR = db.publishLower
+	db.topMutRW.beforeUnsweepR = db.publishMemSet
 	db.topMutRW.beforeUnlock = func() {
 		db.refreshBelowMaybe()
 		// An exclusive holder may have replaced, truncated or renumbered
@@ -4478,7 +4480,7 @@ func (db *FlexDB) Find(smod SearchModifier, key string) (kvc *KVcloser, exact bo
 		e := db.mvcc.register(stripe)
 		defer db.mvcc.unregister(stripe, e)
 		S = db.visibleHLC()
-		db.topMutRW.stripes[stripe].vis = S
+		db.topMutRW.stripes[stripe].vis.Store(int64(S))
 	}
 	defer recoverIterIOErr(&err)
 	if db.snapshotFault != nil {
@@ -4568,11 +4570,11 @@ func (db *FlexDB) findExact(smod SearchModifier, key string, stripe uint32) (kvc
 	// else the version at a snapshot taken after registering.
 	rs := &db.topMutRW.stripes[stripe]
 	zc, found := db.memGet(key, x)
-	if found && zc.Hlc > rs.vis {
+	if found && zc.Hlc > HLC(rs.vis.Load()) {
 		e := db.mvcc.register(stripe)
 		defer db.mvcc.unregister(stripe, e)
 		S := db.visibleHLC()
-		rs.vis = S
+		rs.vis.Store(int64(S))
 		zc, found = db.memGetAt(key, S, x)
 	}
 	fromMem := found
@@ -4769,6 +4771,9 @@ func (db *FlexDB) GetKV(key string) (kv *KVcloser, err error) {
 // Test_GC1K_write_1k_keys_with_large_values.
 func (db *FlexDB) Get(key string) (value []byte, found bool, vtyp uint64, hlc HLC, err error) {
 	db.requireReadsAllowed()
+	if value, found, vtyp, hlc, err, done := db.getFast(key); done {
+		return value, found, vtyp, hlc, err
+	}
 	stripe := db.topMutRW.lockRead()
 	const x = false
 	defer db.topMutRW.unlockRead(stripe)
@@ -4813,12 +4818,18 @@ func (db *FlexDB) Get(key string) (value []byte, found bool, vtyp uint64, hlc HL
 // its own so that Get keeps few enough defers for the compiler to
 // open-code them.
 func (db *FlexDB) memGetVis(key string, stripe uint32) (KV, bool) {
-	rs := &db.topMutRW.stripes[stripe]
 	e := db.mvcc.register(stripe)
 	defer db.mvcc.unregister(stripe, e)
+	return db.memGetIn(key, stripe, db.mt, db.frozen)
+}
+
+// memGetIn is memGetVis's read of the memtables mt and fz, for a
+// registered caller.
+func (db *FlexDB) memGetIn(key string, stripe uint32, mt, fz *memtable) (KV, bool) {
+	rs := &db.topMutRW.stripes[stripe]
 	snap := func() HLC {
 		S := db.visibleHLC()
-		rs.vis = S
+		rs.vis.Store(int64(S))
 		if db.testHookGetSnap != nil {
 			db.testHookGetSnap()
 		}
@@ -4826,14 +4837,14 @@ func (db *FlexDB) memGetVis(key string, stripe uint32) (KV, bool) {
 	}
 	const x = false
 	var S HLC
-	if !db.mt.empty.Load() {
+	vis := HLC(rs.vis.Load())
+	if !mt.empty.Load() {
 		var kv KV
 		var ok bool
-		if kv, ok, S = db.mt.getVis(key, rs.vis, snap, x); ok {
+		if kv, ok, S = mt.getVis(key, vis, snap, x); ok {
 			return kv, true
 		}
 	}
-	fz := db.frozen
 	if fz == nil {
 		return KV{}, false
 	}
@@ -4842,8 +4853,69 @@ func (db *FlexDB) memGetVis(key string, stripe uint32) (KV, bool) {
 		// has: read the frozen one at the same snapshot.
 		return fz.getAt(key, S, x)
 	}
-	kv, ok, _ := fz.getVis(key, rs.vis, snap, x)
+	kv, ok, _ := fz.getVis(key, vis, snap, x)
 	return kv, ok
+}
+
+// memSet is the memtables a Get reads: the active one and the frozen one,
+// published together (publishMemSet), as a reader takes them in one step
+// (rVer in formal/lean/NewLocking/MVCC.lean).
+type memSet struct {
+	mt, frozen *memtable
+}
+
+// publishMemSet publishes db.mt and db.frozen, after the lower layer: a
+// Get that no longer finds the frozen memtable finds its keys in the
+// reader index it loads after.
+func (db *FlexDB) publishMemSet() {
+	db.publishLower()
+	db.mset.Store(&memSet{mt: db.mt, frozen: db.frozen})
+}
+
+// getFast is Get with no read stripe (MVCC.md, section 8.1): it counts
+// itself for the fast gate, registers, reads the memtables it loads, then
+// the key's interval if it is cached (lowerHit). done is false if it
+// could not answer (the gate is closed, or the interval is not cached);
+// Get then takes a stripe.
+func (db *FlexDB) getFast(key string) (value []byte, found bool, vtyp uint64, hlc HLC, err error, done bool) {
+	L := &db.topMutRW
+	i := procHint() & L.stripeMask
+	rs := &L.stripes[i]
+	rs.fg.Add(1)
+	defer rs.fg.Add(-1)
+	if L.fastGate.Load() {
+		return
+	}
+	if db.snapshotFault != nil {
+		return nil, false, 0, 0, db.snapshotFault, true
+	}
+	e := db.mvcc.register(i)
+	defer db.mvcc.unregister(i, e)
+	ms := db.mset.Load()
+	if ms == nil {
+		return
+	}
+	kv, ok := db.memGetIn(key, i, ms.mt, ms.frozen)
+	if !ok {
+		var handled bool
+		if kv, ok, handled = db.lowerHit(key); !handled {
+			return
+		}
+		if !ok {
+			return nil, false, 0, 0, nil, true
+		}
+	}
+	if kv.isTombstone() {
+		return nil, false, 0, 0, nil, true
+	}
+	val, vt, _, err := db.resolveVPtr(kv, false)
+	if err != nil {
+		return nil, false, 0, 0, err, true
+	}
+	if len(val) == 0 {
+		return nil, true, vt, kv.Hlc, nil, true
+	}
+	return ownValue(kv, val), true, vt, kv.Hlc, nil, true
 }
 
 // getAtSnapshot is Get for a reader that holds a snapshot S and the

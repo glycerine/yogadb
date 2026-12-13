@@ -106,6 +106,12 @@ type dbLocks struct {
 
 	// lowerGen counts the sweeps of the read stripes (unsweepR).
 	lowerGen atomic.Uint64
+
+	// fastGate sends the Gets that hold no stripe (getFast) to the
+	// striped path: set by Lock, which then waits for those under way
+	// (every fg zero) before it sweeps, and cleared by Unlock once the
+	// lower layer is published.
+	fastGate atomic.Bool
 }
 
 // stripeMutex is a mutex alone on its cache line.
@@ -122,10 +128,13 @@ type stripeMutex struct {
 type readStripe struct {
 	mu sync.Mutex
 	rc [2]atomic.Int64 // reader counts, by epoch parity
-	// vis is a watermark a holder of this stripe has read: at or below
-	// the watermark now. Guarded by mu.
-	vis HLC
-	_   [32]byte
+	// vis is a watermark a reader of this stripe has read: at or below
+	// the watermark now.
+	vis atomic.Int64
+	// fg counts the Gets in getFast that count themselves here
+	// (fastGate).
+	fg atomic.Int64
+	_  [24]byte
 }
 
 func (l *dbLocks) init() {
@@ -487,7 +496,20 @@ func (l *dbLocks) Lock() {
 	}
 	l.writeMu.Lock()
 	l.sweepW()
+	l.closeFastGate()
 	l.sweepR()
+}
+
+// closeFastGate keeps new Gets out of getFast and waits for those in it.
+// A Get counts itself, then reads the gate; this sets the gate, then
+// reads the counts.
+func (l *dbLocks) closeFastGate() {
+	l.fastGate.Store(true)
+	for i := range l.stripes {
+		for l.stripes[i].fg.Load() != 0 {
+			runtime.Gosched()
+		}
+	}
 }
 
 // Unlock may be called by a goroutine other than the one that called Lock.
@@ -496,6 +518,7 @@ func (l *dbLocks) Unlock() {
 		l.beforeUnlock()
 	}
 	l.unsweepR()
+	l.fastGate.Store(false)
 	l.unsweepW()
 	l.writeMu.Unlock()
 	l.flushMu.Unlock()
