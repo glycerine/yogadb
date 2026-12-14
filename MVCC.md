@@ -1142,6 +1142,11 @@ The known limits:
 - A WriteTx that needs the exclusive lock, begun inside a View, waits for
   that View (`ViewGate_Known_txexclusive`; the comment on `Update` in
   tx.go says when).
+- A View opened inside a View, and waited for there, never opens if a
+  maintenance operation asks for the database in between: it waits for
+  the outer View and holds the turnstile, which keeps the inner one out.
+  The rule of a `sync.RWMutex` read-locked twice (the comment on `View`
+  in tx.go). No config: the model's Views do not nest.
 - Whoever takes `flushMu` ahead of the waiters, in a stream that never
   lets up, holds a waiter off for ever: an Update inside a View by Syncs
   and ticks in turn (`ViewGate_Known_storm_live`), a maintenance operation

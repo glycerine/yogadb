@@ -1143,8 +1143,21 @@ func (db *FlexDB) beginWriteTxLocked(managedByUpdate bool) (*WriteTx, error) {
 }
 
 // View runs fn inside a read-only transaction. The read lock
-// (topMutRW.RLock()) is held for the duration of fn, blocking
-// writers (including the flush worker) but allowing concurrent readers.
+// (topMutRW.RLock()) is held for the duration of fn. With the default
+// memtable the View reads at a snapshot: writers, point reads and the
+// flush worker go on, and only a maintenance operation waits for it to
+// return. With a memtable that keeps one version of a key
+// (MemtableWormhole) it stops the writers and the flush worker, as before
+// MVCC.
+//
+// Do NOT open a View inside fn and wait for it. A maintenance operation
+// that asks for the database meanwhile (a vacuum, a checkpoint, a Sync or
+// WriteTx in a state that needs everyone out) waits for the outer View
+// and keeps new Views out while it does, the inner one included, which
+// then never opens: fn never returns. It is the rule of a sync.RWMutex
+// read-locked twice by one goroutine, and for the same reason: readers
+// that keep coming must not hold a writer off for ever. An Update inside
+// fn is allowed (see Update).
 //
 // All iterators created within fn via roDB.NewIter() or roDB.FindIt()
 // are automatically closed when fn returns.

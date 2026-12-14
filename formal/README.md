@@ -452,6 +452,11 @@ waited 42ms at most and a Sync 28ms; against one, 22ms and 9ms.
   tick 5 seconds apart does not do. `lockFlushWaiter` counts itself first;
   its look and its wait for `flushMu` are one step, for nothing of its
   state changes between them.
+- Its Views do not nest. A View opened inside a View and waited for
+  there never opens once a maintenance operation waits for the outer one
+  (it holds the turnstile): checked on the code, 2 seconds with no open
+  and then both done when the outer View closed, and written on `View` in
+  tx.go.
 - `VacuumCrash.tla` has the crash and no other error, no passive open
   (`TestRecovery_PassiveOpenAfterCrashInsideVacuumKV`), and neither
   VacuumVLOG nor a merge's install of its tree. The merge was read
