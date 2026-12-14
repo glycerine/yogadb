@@ -1538,7 +1538,21 @@ lock-free readers rely on (new proofs first). Its most possible gain,
 measured with a throwaway hack that gave every new key one shared dummy
 record (no `newVer`, no copy): 1.51M keys/s against 1.46M, about 3% and
 inside the noise, against master's 1.62M. Not worth new proofs; not
-built.
+built. 06118f1 stopped production appending each new key to its
+sub-table's `sorted` slice, which only tests read (`testKeepSorted`,
+set by `makeTestKeyStable` in a test file): in-process the gap went from
+about 9% to 6%. Most of what is left is the first run in a fresh
+process, which is what unified_bench measures (`-isolate-db-processes`):
+there Batch Write runs about 12-15% below master, and later runs in the
+same process near parity. It is fresh memory: about 310K minor page
+faults against 217K, peak RSS about 980MB against 775MB, live heap at
+the last GC 685MB against 607MB (gctrace). The version record is 80 bytes
+a key (a 64-byte KV, its 16-byte ksVer) beside the 32-byte slot; in a
+fresh process the dummy-record hack gains 7% (1.44M keys/s against
+1.35M, master 1.53M), about half the gap, so the 3% above was the warm
+process. Shrinking the record (the KV's Key duplicates the slot's: 16
+bytes) is the lever left; every reader that returns a version's KV
+would fill the key from its slot.
 
 Reverting is per step: each is a commit, or a few, on `mvcc`.
 
