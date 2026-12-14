@@ -884,6 +884,9 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 	}
 
 	largeLookupIdx := 0
+	// Set by a flush partway through the batch: the old states looked
+	// up before it say nothing of what the flush wrote below.
+	largeLookupsStale := false
 	for idx := 0; idx < len(s.puts); idx++ {
 
 		if x && mt.size.Load() >= memtableCap {
@@ -898,6 +901,7 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 			if err := flushFull(); err != nil {
 				return HLCInterval{}, nil, err
 			}
+			largeLookupsStale = true
 			if err := mt.logAppendWalRecordTypeLocked(MEMWAL_BEGIN_TXN); err != nil {
 				return HLCInterval{}, nil, fmt.Errorf("flexdb: batch begin memwal txn: %w", err)
 			}
@@ -909,12 +913,19 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 		largeOldState := ksNotExists
 		largeOldKeyBloomAdded := false
 		if !useBulkInitial && largeLookupIdx < len(largeIndices) && largeIndices[largeLookupIdx] == idx {
-			largeOldState = largeOldStates[largeLookupIdx]
-			if largeOldState == ksNotExistsKeyBloomAdded {
-				largeOldState = ksNotExists
-				largeOldKeyBloomAdded = true
+			// After a flush partway through, the key may have a
+			// version below that its lookup did not see (the same
+			// key earlier in this batch): it goes the way of a key
+			// with no lookup, by the bloom filter, which has every
+			// key the batch has put, to be counted at the next flush.
+			if !largeLookupsStale {
+				largeOldState = largeOldStates[largeLookupIdx]
+				if largeOldState == ksNotExistsKeyBloomAdded {
+					largeOldState = ksNotExists
+					largeOldKeyBloomAdded = true
+				}
+				largeOldLookupDone = true
 			}
-			largeOldLookupDone = true
 			largeLookupIdx++
 		}
 
