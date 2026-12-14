@@ -655,7 +655,13 @@ cache over 30MB of intervals, 8 readers and a writer forcing a flush
 every 100K Puts, 72 of 67.7M Gets did (50 flushes, no FlexSpace GC,
 which runs only below 64 free blocks and makes every location stale).
 So dropping the sweeps, and step 7's gate for readers, would change
-little that readers see now.
+little that readers see now. Again on 2026-12-14, after e8dddc9 and 58b6a4a,
+with a 2MB cache over 1.5M keys, 8 readers and a writer syncing every
+100K Puts: 0 of about 61M Gets per 20s run fell back, in four runs (one
+earlier run had 73 stripe reads, which did not recur and did not come
+through `lowerMiss`). What would still take a stripe: an interval
+evicted with no writer to publish its location since, a page still in
+the write buffer, and the reads named above.
 
 Proofs: `Split.lean`, `split_lookup_newest`: a reader that found nothing
 visible in its memtables and reads the lower layer any number of steps
