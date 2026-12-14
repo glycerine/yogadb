@@ -1441,6 +1441,16 @@ latency while a flush installs.
      3.52-3.66M against 3.40-3.70M, Batch Write at parity, Prefix Scan
      7.16-8.15M against 7.58-8.47M and Batch Random 0.92-1.00M against
      1.00-1.02M, each one low run in master's spread.
+   - Batch Random, pooled over every run since 8727075 (it is the first
+     test, so checkpoints do not touch it): 4 of 20 of ours under 0.97M
+     (0.89-0.97M), none of master's 20 under 1.00M; the rest of ours at
+     1.00-1.04M against master's 1.00-1.04M. Its workload (1M random
+     keys, batches of 1000, 256-byte values, an fsynced commit each, no
+     background flush, all in the 1 GB memtable) run in-process six
+     times on each: no commit over 20 ms on either; 431-480K/s against
+     442-519K/s synced, 577-651K/s against 558-727K/s not synced (means
+     2-4% apart, inside each side's spread); the batch commit is 22% of
+     ours's CPU samples against 33% of master's. No stall or cost found.
 5. **Lower layer, Tier 1.** Interval views, `lowerMu`, no read sweeps; the
    read stripes go. Acceptance: full scan against flush. A scan running
    through a flush should no longer delay it or be delayed by it.
