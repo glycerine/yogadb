@@ -1093,14 +1093,62 @@ Each switch turns one rule off. Every one is caught.
 ### 12.4 Not covered
 
 - Crash recovery. The MEMWAL protocol is unchanged, and the
-  NEW_LOCKING.md models (W1 to W4) still apply.
+  NEW_LOCKING.md models (W1 to W4) still apply. (VacuumKV's: section
+  12.5.)
 - Go memory-model questions inside one component: the race detector checks
   those.
 - The inside of an interval install, of `lowerMu`'s critical sections, and
   of maintenance operations.
 - The live-key counters (C1 to C4). `Len` keeps stopping the writers.
-- Merge and WriteTx: writer against writer, unchanged by MVCC.
+- Merge: writer against writer, unchanged by MVCC. (WriteTx: section
+  12.5.)
 - How long anything takes.
+
+### 12.5 The lock protocol as built
+
+The models above are of the design of sections 2 to 5. The code kept the
+view group and its turnstile (step 3c) and added to them: `flushAwaited`
+and the flusher's yield, `viewsOpen`, the WriteTx and the Sync that run
+with readers going on. A run of bugs came out of those parts, which
+nothing modelled. `formal/tla/ViewGate.tla` now does, from `locks.go`,
+`doFlush`, `beginSharedTx` and `syncShared`, function by function; and
+`TxRange.tla`, `RollbackRead.tla`, `KsLookup.tla` and `VacuumCrash.tla`
+model four other places a bug was found in (a WriteTx's range delete over
+a frozen memtable; a read against a Rollback; the lock-free lookup against
+a writer adding records; VacuumKV against a crash). In Lean,
+`RangeDelete.lean` proves the range delete for any number of keys and
+`LockOrder3c.lean` the lock order with `viewGate`, and which lock guards
+the lower layer's working copy.
+
+`cd formal/tla; ./run_step3c.sh` runs 56 configs: 20 of the code as it
+is, which pass (the largest: `ViewGate`, 2 Views, a writer, a WriteTx, the
+flusher and a Sync, 60,818,060 states); 32 with a bug put back, each
+caught; 4 that state a known limit, and fail as stated.
+`formal/README.md`, "The lock protocol as built", has the properties, the
+tables and what the models leave out.
+
+Two changes to the code came from it. `SyncReturnsWhenDone` failed: with
+its own memtable installed by someone else, a Sync waited for a View that
+only a later memtable's install waited for (08e7850). And a liveness
+counterexample, a stream of callers of `lockFlush` that holds a waiter off
+`flushMu` for ever, led to measuring how long a waiter waits; that showed
+what the first fix cost a Sync under a loop of Updates (10ms to 32ms), and
+Sync now goes ahead of the waiters while counted among them (e06650c).
+
+The known limits:
+
+- `viewsOpen()` says yes while maintenance holds `viewGate` with no View
+  open (`ViewGate_Known_maintprobe`).
+- A WriteTx that needs the exclusive lock, begun inside a View, waits for
+  that View (`ViewGate_Known_txexclusive`; the comment on `Update` in
+  tx.go says when).
+- Whoever takes `flushMu` ahead of the waiters, in a stream that never
+  lets up, holds a waiter off for ever: an Update inside a View by Syncs
+  and ticks in turn (`ViewGate_Known_storm_live`), a maintenance operation
+  by ticks that each land between two instructions of `Lock`
+  (`ViewGate_Known_tickstorm_live`). With a bound on how many start, the
+  waiter gets in. The tick is 5 seconds apart; against four goroutines in
+  a loop of Updates a VacuumKV waited 42ms at most.
 
 ## 13. Implementation plan
 

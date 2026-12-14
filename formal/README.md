@@ -8,7 +8,9 @@ Two tools, used for what each does well:
   stripes, shards and threads: lock ordering, the layered store, the
   counters and recovery. Core Lean only, no Mathlib, no `sorry`.
 
-Neither covers the Go code. They cover the design in `../NEW_LOCKING.md`.
+Neither covers the Go code. They cover the design in `../NEW_LOCKING.md`
+and, in the last two sections, the design of `../MVCC.md` and the lock
+protocol the code has now, modelled from the code.
 
 ## Running
 
@@ -17,6 +19,8 @@ cd formal/tla
 ./run_all.sh                                # every config but the large one
 ./check.sh MCNewLocking Safety_all.cfg      # the large one
 ./check.sh NewLocking Live_views.cfg -lncheck final
+./run_mvcc.sh                               # MVCC.tla
+./run_step3c.sh                             # the lock protocol as built (last section)
 
 cd formal/lean
 lake build
@@ -243,3 +247,214 @@ The design in which writers never block readers. Two parts:
   `-lncheck final`.
 
 See MVCC.md section 12 for the results.
+
+## The lock protocol as built (`../MVCC.md`, step 3c)
+
+`NewLocking.tla` and `MVCC.tla` model two designs. The code has parts of
+both (the view group and its turnstile from the first; snapshots and the
+grace period from the second) and things neither has: `flushAwaited` and
+the flusher's yield, `viewsOpen`, the WriteTx that runs with readers going
+on, the Sync that does. A run of bugs came out of exactly those parts, and
+no model could have shown them. The modules here follow the code, function
+by function; each one's header names the functions it models, the commit
+of each bug it has a switch for, and what it leaves out.
+
+| Module | What it is |
+|---|---|
+| `ViewGate.tla` | `locks.go` from `viewTurn` down to `writeMu`, and the grace period: Views, writers, stoppers, maintenance (`Lock`), `doFlush`, `beginSharedTx`, `syncShared` |
+| `MCViewGate.tla` | adds symmetry for the safety runs |
+| `TxRange.tla`, `MCTxRange.tla` | a WriteTx's Put, Delete, DeleteRange and Clear over the active memtable, the frozen one and FlexSpace |
+| `RollbackRead.tla`, `MCRollbackRead.tla` | a View and a lock-free Get against a WriteTx that rolls back, and the reuse of the memtable it swapped out |
+| `KsLookup.tla` | the lock-free lookup of a memtable sub-table against a writer that adds a chunk of records |
+| `VacuumCrash.tla` | VacuumKV with a crash at any step, and at any step of the recovery |
+| `lean/NewLocking/RangeDelete.lean` | the range delete, for any number of keys |
+| `lean/NewLocking/LockOrder3c.lean` | the lock order with `viewGate`, for any number of stripes and shards, and which lock guards the lower layer's working copy |
+
+```
+cd formal/tla
+TLC_WORKERS=24 TLC_HEAP=40g ./run_step3c.sh     # every config; exit 1 if one is not as expected
+./run_step3c.sh ViewGate_LiveTx_sync KsLookup   # only these
+```
+
+A config named `Bug_*` or `Known_*` must report a violation, and every
+other must pass; the script says which did not. A run gets 30 minutes
+(`TLC_CAP`). The longest here: `ViewGate_Live_sync` and
+`ViewGate_LiveTx_two`, 17 minutes each, `ViewGate_Known_storm_live`, 13,
+and `ViewGate`, 7.5; a liveness check uses one core for most of its time.
+All 56 configs came out as the table says: 20 pass, 32 seeded bugs are
+each caught, 4 known limits fail as stated.
+
+### Properties
+
+`ViewGate.tla`, safety: `GroupOK`, `LocksOK`, `Exclusive`,
+`WritersStopped`, `RoomToRotate`, `GraceOK`; `G2` (no frozen memtable is
+installed under a View open at its rotation); `GateHeldForCause`
+(`viewGate` is held by the view group or by maintenance with work to do,
+which is what `viewsOpen` rests on); `ViewWaitsOnlyForMaint` (a View waits
+to open only while maintenance is pending); `ViewExitNeverWaits` (rule L5's
+side condition); `TxNotFooled`; `NoGraceWaitHoldingLocks` (nobody waits out
+a grace period holding `flushMu` with no yield, or with the writers
+stopped).
+
+`ViewGate.tla`, liveness, under three fairness assumptions. Views need not
+close and a WriteTx need not end: `ViewsOpen`, `TxBegins` (an Update inside
+a View begins or fails though the View stays open), `WritersRun` (a writer
+waits for a WriteTx to end, and for no View). Views need not close, WriteTxs
+end: `SyncReturnsWhenDone` (a Sync returns once what was written before it
+is in FlexSpace, whatever Views stay open). Everything ends: `ViewsFinish`,
+`WritersFinish`, `MaintsFinish`, `TxsFinish`, `FlushersFinish`,
+`MaintGetsIn` (the turnstile).
+
+`TxRange.tla`: `ViewMatches` (what the transaction reads is what a map with
+its writes applied holds), `CountExact` (a range delete returns the number
+of keys it removed), `LowerMatches`. `RollbackRead.tla`: `NoRolledBackRead`,
+`OnlyCommittedRead`, `NoStaleRead`, `ReuseSafe`, `WatermarkOK`.
+`KsLookup.tla`: `InDirectory` (no lookup indexes past the end of the
+directory it loaded), `HeadPublished`. `VacuumCrash.tla`: `Consistent` (with
+the database open, and after any crash once recovery is done, the tree on
+disk is whole and describes the file that has the name), `Opens`,
+`DurableConsistent`.
+
+### Results
+
+Safety configs use symmetry; liveness configs cannot. The configs that
+bound the starts have no writer, and start with or without writes in the
+active memtable (`InitActive`).
+
+| Config | Instance | Distinct states | Result |
+|---|---|---|---|
+| `ViewGate` | 2 Views, a writer, a WriteTx, the flusher, a Sync | 60,818,060 | pass |
+| `ViewGate_maint` | 2 Views, a writer, a stopper, a maintenance operation, a WriteTx, the flusher | 15,433,776 | pass |
+| `ViewGate_two` | a View, two WriteTxs, the flusher | 4,356,582 | pass |
+| `ViewGate_twosync` | two WriteTxs, the flusher, a Sync | 7,764,783 | pass |
+| `ViewGate_syncmaint` | a View, a writer, a maintenance operation, the flusher, two Syncs | 33,436,410 | pass |
+| `ViewGate_Live` | liveness, Views need not close and a WriteTx need not end: a View, a writer, a WriteTx, the flusher | 41,993 | pass |
+| `ViewGate_Live_sync` | liveness, Views need not close and a WriteTx need not end; 3 ticks, Syncs and WriteTxs start, over a memtable that may hold writes: a View, a WriteTx, the flusher, a Sync | 198,557 | pass |
+| `ViewGate_Live_views` | liveness, Views need not close and a WriteTx need not end: 2 Views, a writer, a WriteTx | 34,858 | pass |
+| `ViewGate_LiveTx_sync` | liveness, Views need not close; WriteTxs end: a View, a writer, the flusher, a Sync | 21,165 | pass |
+| `ViewGate_LiveTx_two` | liveness, Views need not close; WriteTxs end; 3 ticks and WriteTxs start, over a memtable that may hold writes: a View, two WriteTxs, the flusher | 279,123 | pass |
+| `ViewGate_LiveAll` | liveness, everything ends; 2 ticks and WriteTxs start, over a memtable that may hold writes: a View, a maintenance operation, a WriteTx, the flusher | 101,664 | pass |
+| `ViewGate_LiveAll_views` | liveness, everything ends: 2 Views and a maintenance operation (the turnstile) | 309 | pass |
+| `ViewGate_LiveAll_writer` | liveness, everything ends: a View, a writer, a maintenance operation | 332 | pass |
+| `TxRange` | 2 keys, 3 operations, every frozen memtable and lower layer | 21,331 | pass |
+| `TxRange_three` | 3 keys, 2 operations | 124,662 | pass |
+| `TxRange_old_nofrozen` | the code before 63d2b49, with no frozen memtable under a transaction: it was right then | 2,641 | pass |
+| `RollbackRead_small` | 2 readers, 3 memtables, 2 writes, 2 grace periods | 3,670,140 | pass |
+| `RollbackRead` | 2 readers, 3 memtables, 3 writes, 2 grace periods | 18,386,271 | pass |
+| `KsLookup` | 2 readers, chunks of 2 records, 5 records | 9,142 | pass |
+| `VacuumCrash` | 2 vacuums, 4 checkpoints, a crash at any step | 1,140 | pass |
+
+### Seeded bugs
+
+Each is the code as it was, or the code now with one part of a fix left
+out, set by one constant. The state count is where TLC stopped; it varies
+with the number of workers.
+
+| Config | What is put back or left out | TLC reports |
+|---|---|---|
+| `ViewGate_Bug_idletick` | an idle tick takes the exclusive lock (before 8f0f57b): a View waits with no maintenance pending | `ViewWaitsOnlyForMaint`, 4,797 states |
+| `ViewGate_Bug_idletick_gate` | an idle tick takes the exclusive lock: viewGate held for nothing | `GateHeldForCause`, 4,845 states |
+| `ViewGate_Bug_idletick_tx` | an idle tick takes the exclusive lock: a WriteTx takes the flusher for a View | `TxNotFooled`, 34,761 states |
+| `ViewGate_Bug_writerturn` | waiting writers hold the turnstile (before 1e9974c): a View waits for a WriteTx | `ViewWaitsOnlyForMaint`, 1,462 states |
+| `ViewGate_Bug_txgrace` | a WriteTx begin waits out a grace period, writers stopped (before 429866a) | `NoGraceWaitHoldingLocks`, 15,608 states |
+| `ViewGate_Bug_sparegrace` | swapToSpare waits out a grace period holding flushMu (before 429866a) | `NoGraceWaitHoldingLocks`, 542 states |
+| `ViewGate_Bug_idletick_live` | an idle tick takes the exclusive lock: with one View open, no other opens | `ViewsOpen`, 564 states |
+| `ViewGate_Bug_writerturn_live` | waiting writers hold the turnstile: no View opens while a WriteTx runs | `ViewsOpen`, 6,771 states |
+| `ViewGate_Bug_waiter_live` | a waiter counts itself after flushWaiting clears (before 429866a): an Update inside a View waits for that View, with a tick queued behind a Sync's own flush | `TxBegins`, 181,935 states |
+| `ViewGate_Bug_waiter_two_live` | a waiter counts itself after flushWaiting clears (before 429866a): an Update inside a View waits for that View, with a WriteTx begun before the View queued | `TxBegins`, 228,004 states |
+| `ViewGate_Bug_txgrace_live` | a WriteTx begin waits out a grace period (before 429866a): a writer waits for a View | `WritersRun`, 36,499 states |
+| `ViewGate_Bug_sparegrace_live` | swapToSpare waits out a grace period holding flushMu (before 429866a): an Update inside a View waits for that View | `TxBegins`, 83,838 states |
+| `ViewGate_Bug_emptygrace_live` | the empty memtable swapToSpare rotates needs a grace period (before 73a35da): a Sync with nothing to flush waits for a View | `SyncReturnsWhenDone`, 185 states |
+| `ViewGate_Bug_syncrot_live` | Sync waits for a rotation (before 73a35da): none comes after a maintenance operation flushed in place | `SyncReturnsWhenDone`, 3,014 states |
+| `ViewGate_Bug_synclater_live` | Sync takes "nothing frozen" for "mine is installed", flushMu by lockFlush (before 08e7850): it waits for a View that a later memtable waits for | `SyncReturnsWhenDone`, 14,626 states |
+| `ViewGate_Bug_maintnoturn_live` | Lock without the turnstile: Views that keep opening hold maintenance off | `MaintGetsIn`, 258 states |
+| `TxRange_Bug_old` | the code before 63d2b49, over a frozen memtable | `ViewMatches`, 363 states |
+| `TxRange_Bug_shadow` | phase 2 asks the active memtable only | `CountExact`, 630 states |
+| `TxRange_Bug_shadow_view` | phase 2 asks the active memtable only: a wrong result, not only a wrong count | `ViewMatches`, 870 states |
+| `TxRange_Bug_frozenall` | the frozen scan does not leave out what the active memtable holds | `CountExact`, 1,932 states |
+| `TxRange_Bug_frozenall_view` | the frozen scan does not leave out what the active memtable holds: a wrong result | `ViewMatches`, 2,132 states |
+| `TxRange_Bug_noscan` | phase 1 does not scan the frozen memtable | `ViewMatches`, 320 states |
+| `RollbackRead_Bug_noflag` | Rollback does not mark the memtable (before 0e99fa8): a Get returns a rolled-back value | `NoRolledBackRead`, 15,538 states |
+| `RollbackRead_Bug_raisefirst` | the watermark rises before the swap: a View reads the rolled-back version | `NoRolledBackRead`, 10,416 states |
+| `RollbackRead_Bug_epoch0` | a spare dropped at epoch 0 is taken for a fresh one (before 8134121): reused under a reader | `ReuseSafe`, 3,670 states |
+| `RollbackRead_Bug_epoch0_read` | a spare dropped at epoch 0 is taken for a fresh one: a Get returns a rolled-back value | `NoRolledBackRead`, 33,946 states |
+| `KsLookup_Bug_dirfirst` | the lookup loads the directory before its probe (before 14e8063): it indexes past its end | `InDirectory`, 206 states |
+| `KsLookup_Bug_headfirst` | the writer stores the head before it publishes the directory | `InDirectory`, 181 states |
+| `VacuumCrash_Bug_norensync` | the rename, then the checkpoint, the directory synced later (before d7f27d1): the new tree over the old file | `Consistent`, 199 states |
+| `VacuumCrash_Bug_renamefirst` | the rename made durable, then the checkpoint (before c4018d0): the old tree over the new file | `Consistent`, 222 states |
+| `VacuumCrash_Bug_slotzero` | the new tree's pages written over the old tree's (before c4018d0): no tree after a crash inside the checkpoint | `Consistent`, 479 states |
+| `VacuumCrash_Bug_discard` | recovery drops the new file and the marker without a sync of the directory: a later checkpoint has the version the marker names | `Consistent`, 1,173 states |
+
+### Known limits, stated as configs that fail
+
+| Config | The limit | TLC reports |
+|---|---|---|
+| `ViewGate_Known_maintprobe` | viewsOpen() is true while maintenance holds viewGate with no View open | `ProbeMeansView`, 9,063 states |
+| `ViewGate_Known_txexclusive` | a WriteTx that needs the exclusive lock, begun inside a View, waits for that View | `TxBegins`, 3,532 states |
+| `ViewGate_Known_storm_live` | Syncs and ticks that never let up hold an Update inside a View off flushMu | `TxBegins`, 525,989 states |
+| `ViewGate_Known_tickstorm_live` | ticks that never let up, each between a Lock's look at flushWaiting and its count, hold maintenance off | `MaintGetsIn`, 387 states |
+
+The two storms are what taking `flushMu` ahead of the waiters means: a
+waiter gets it when nobody who goes ahead wants it. With a bound on how
+many ticks, Syncs and WriteTxs start (`MaxStarts`), the waiter gets in
+whatever the ones ahead do and wherever they stop (`ViewGate_Live_sync`,
+`ViewGate_LiveTx_two`, `ViewGate_LiveAll`). In the code the stream has
+gaps. The flusher's tick comes 5 seconds apart. Measured with fsync off,
+3 seconds each: against four goroutines in a loop of Updates, a VacuumKV
+waited 42ms at most and a Sync 28ms; against one, 22ms and 9ms.
+
+### What it found
+
+- `SyncReturnsWhenDone` failed on the code: with its own memtable installed
+  by someone else, a Sync waited for a View that only a later memtable's
+  install waited for (08e7850).
+- The first fix for that made Sync a waiter at `flushMu`. The storm
+  counterexample above asked how long a waiter waits in practice, and the
+  measurement showed the fix's cost: a Sync against four goroutines in a
+  loop of Updates took 32ms on average where it had taken 10ms. Sync now
+  goes ahead of the waiters and is counted among them (e06650c).
+- Found while `ViewGate.tla` was checked against the code step by step,
+  before any run: three waits for a View by someone holding `flushMu` or
+  the writers (429866a).
+- The other seeded configs were written after their bugs, which tests or
+  a reading of the code had found, so that a model of each part now exists
+  and is known to catch it: `KsLookup.tla` (14e8063), `VacuumCrash.tla`
+  (d7f27d1, c4018d0), `TxRange.tla` (63d2b49), `RollbackRead.tla` (0e99fa8,
+  8134121), and in `ViewGate.tla` 8f0f57b, 1e9974c and 73a35da.
+
+### Lean
+
+| File | Theorem | Statement |
+|---|---|---|
+| `RangeDelete.lean` | `rangeDelImpl_eq` | the three phases of the code write exactly the tombstones of the specification, for any number of keys |
+| | `view_rangeDel`, `rangeDel_removes`, `rangeDel_keeps` | after it every key it was to remove reads as a tombstone, and every other key reads as before |
+| | `written_iff_doomed`, `written_once` | one tombstone for each key removed and none for any other: the count returned is the number removed |
+| | `rangeDelOld_eq_of_no_frozen` | the code before 63d2b49 was right when no transaction ran over a frozen memtable |
+| | `old_wrong`, `shadow_wrong`, `frozen_scan_wrong`, `shadow_overcounts` | with a frozen memtable it was wrong, and so is the fix with either of its other two parts left out |
+| `LockOrder3c.lean` | `plan3_sorted` | every operation of `locks.go` takes its locks in strictly increasing rank, `viewGate` included, for any number of stripes and shards |
+| | `yoga3_no_deadlock` | no deadlock among them, with the view group's exit (L5) as the one exception |
+| | `writer_holds_flushMu`, `writer_holds_stripes`, `reader_holds_guard`, `lower_guarded` | whoever changes the lower layer's working copy holds `flushMu` and every read stripe; whoever reads it in place holds `flushMu` or a read stripe; so no two such operations run at once |
+| | `viewFindLazy_old_unguarded` | the bug of 30258a8: a View's Find(LAZY_SMALL) read the working copy holding neither |
+
+### Limits of these models
+
+- They follow the code by reading it, not by a tool. A change to
+  `locks.go`, `doFlush`, `beginSharedTx`, `syncShared`, `vacuumKVLocked`,
+  `recoverVacuumKV` or `keyStable.lookup` needs the matching change here.
+- `ViewGate.tla` has no data: `active` and `frozen` say only whether each
+  memtable holds anything. It has no read stripes and no fast gate
+  (`NewLocking.tla`, `MVCC.tla`), no `viewStopsWriters` mode, no Close.
+  The states that need the exclusive lock (a snapshot, a restore, an
+  auto-vacuum that is due) are one nondeterministic choice each
+  (`FlusherMayNeedX`, `TxMayNeedX`).
+- `Lock` looks at `flushWaiting` and then counts itself: two steps, as in
+  the code. The tick storm needs a tick between them every time, which a
+  tick 5 seconds apart does not do. `lockFlushWaiter` counts itself first;
+  its look and its wait for `flushMu` are one step, for nothing of its
+  state changes between them.
+- `VacuumCrash.tla` has the crash and no other error, no passive open
+  (`TestRecovery_PassiveOpenAfterCrashInsideVacuumKV`), and neither
+  VacuumVLOG nor a merge's install of its tree. The merge truncates the
+  data file before its checkpoint and has not been examined.
+- `KsLookup.tla` has one key and no replacement of the index.
+- No clock, as before: who gets in, not how soon.
