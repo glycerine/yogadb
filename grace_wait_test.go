@@ -363,3 +363,74 @@ func TestSyncReturnsAfterFlushInPlace(t *testing.T) {
 		t.Errorf("a: %q %v, want 1", v, ok)
 	}
 }
+
+// TestSyncDoesNotWaitForLaterRotation: Sync returns once what was written
+// before it is in FlexSpace. A memtable rotated after that, with what was
+// written later, is not one it waits for, nor are the Views that one's
+// install waits for (formal/tla/ViewGate.tla, SyncReturnsWhenDone).
+//
+// Sync took "nothing frozen" for "mine is installed", and took flushMu
+// with lockFlush. So with its own memtable installed by someone else, and
+// the flusher waiting out a View before the install of the next one, Sync
+// queued behind the flusher, which lets flushMu go only to a counted
+// waiter, and then would have flushed that next memtable itself: it
+// returned when the View closed.
+func TestSyncDoesNotWaitForLaterRotation(t *testing.T) {
+	db, _ := openTestDB(t, &Config{DisableBackgroundFlush: true})
+	_, err := db.Put("a", []byte("1"), 0)
+	panicOn(err)
+	var ro *ReadOnlyTx
+	closed := false
+	closeView := func() {
+		if ro != nil && !closed {
+			closed = true
+			ro.Close()
+		}
+	}
+	defer closeView()
+	flushed := make(chan error, 1)
+	var once sync.Once
+	testHookSyncBeforeFlush = func() {
+		once.Do(func() {
+			// Someone else flushes what Sync started with.
+			panicOn(db.doFlush())
+			// A View opens, a writer writes, and the flusher rotates
+			// that: its install waits for the View.
+			ro = db.BeginView()
+			_, err := db.Put("b", []byte("2"), 0)
+			panicOn(err)
+			go func() { flushed <- db.doFlush() }()
+			waitFrozen(t, db)
+		})
+	}
+	t.Cleanup(func() { testHookSyncBeforeFlush = nil })
+	synced := make(chan error, 1)
+	go func() { synced <- db.Sync() }()
+	select {
+	case err := <-synced:
+		panicOn(err)
+	case <-time.After(3 * time.Second):
+		t.Errorf("Sync did not return in 3s: what it started with is in FlexSpace, and it waits for a View that a later memtable's install waits for")
+		closeView()
+		panicOn(<-synced)
+	}
+	if ro == nil {
+		t.Fatalf("the hook did not run")
+	}
+	// The later memtable is still waiting for the View.
+	if !t.Failed() {
+		select {
+		case err := <-flushed:
+			t.Errorf("the flusher (err %v) did not wait for the View open before its rotation", err)
+			flushed <- err
+		default:
+		}
+	}
+	closeView()
+	panicOn(<-flushed)
+	for k, want := range map[string]string{"a": "1", "b": "2"} {
+		if v, ok, _, _, _ := db.Get(k); !ok || string(v) != want {
+			t.Errorf("%s: %q %v, want %q", k, v, ok, want)
+		}
+	}
+}

@@ -277,51 +277,70 @@ func (tx *WriteTx) rollbackShared() error {
 // exclusive path.
 func (db *FlexDB) syncShared() (ok bool, err error) {
 	L := &db.topMutRW
-	L.lockFlush()
+	// flushMu as a waiter, here and below: a flusher that waits out a
+	// View before an install lets it go to one, and to no other.
+	L.lockFlushWaiter()
 	if !db.sharedSyncOK() || db.cfg.PiggybackGC_on_SyncOrFlush {
 		L.unlockFlush()
 		return false, nil
 	}
 	// The writes before this call are in the active memtable or the
-	// frozen one: wait for the next rotation and the install after it.
-	target := db.rotations + 1
+	// frozen one. Sync returns when they are in neither: by a rotation
+	// and the install after it, or flushed where they are by an
+	// exclusive holder (a vacuum, makeRoom; TestSyncReturnsAfterFlushInPlace).
+	// A memtable is named by its identity and its clearGen: it is used
+	// again, emptied, after its install. What is written after this
+	// call, and rotated after it, is not waited for: its install may
+	// wait for a View that these writes' install did not
+	// (TestSyncDoesNotWaitForLaterRotation; ViewGate.tla,
+	// SyncReturnsWhenDone). "Nothing frozen" was the test before.
 	needRot := !db.mt.empty.Load()
+	m0, g0 := db.mt, db.mt.clearGen
+	var gz uint64
+	fz0 := db.frozen
+	if fz0 != nil {
+		gz = fz0.clearGen
+	}
 	L.unlockFlush()
-	for {
-		L.lockFlush()
-		// An empty active memtable with none frozen: what this call
-		// started with is in FlexSpace, by a rotation or not. An
-		// exclusive holder (a vacuum, makeRoom) that got in after the
-		// look above flushes the memtable in place, with no rotation;
-		// waiting for one then, each doFlush found nothing to do, and
-		// Sync span here until someone wrote again
-		// (TestSyncReturnsAfterFlushInPlace).
-		done := db.frozen == nil && (!needRot || db.rotations >= target || db.mt.empty.Load())
-		L.unlockFlush()
-		if done {
-			break
+	// With flushMu held: m, as it was filled then, is still a memtable.
+	holds := func(m *memtable, g uint64) bool {
+		return m != nil && m.clearGen == g && (db.mt == m || db.frozen == m)
+	}
+	done := func() bool {
+		if db.frozen == nil && db.mt.empty.Load() {
+			return true // nothing is in a memtable
 		}
-		if testHookSyncBeforeFlush != nil {
-			testHookSyncBeforeFlush()
+		return !(needRot && holds(m0, g0)) && !holds(fz0, gz)
+	}
+	// flushUntil flushes until done, entering as a waiter each time.
+	flushUntil := func(done func() bool) error {
+		for {
+			L.lockFlushWaiter()
+			d := done()
+			L.unlockFlush()
+			if d {
+				return nil
+			}
+			if testHookSyncBeforeFlush != nil {
+				testHookSyncBeforeFlush()
+			}
+			L.lockFlushWaiter()
+			if err := db.doFlushHeld(done); err != nil {
+				return err
+			}
 		}
-		if err := db.doFlush(); err != nil {
+	}
+	if err := flushUntil(done); err != nil {
+		return true, err
+	}
+	if em := db.swapToSpare(); em != nil {
+		// The empty memtable it rotated out is dropped.
+		ge := em.clearGen
+		if err := flushUntil(func() bool { return !holds(em, ge) }); err != nil {
 			return true, err
 		}
 	}
-	if db.swapToSpare() {
-		for {
-			L.lockFlush()
-			done := db.frozen == nil
-			L.unlockFlush()
-			if done {
-				break
-			}
-			if err := db.doFlush(); err != nil {
-				return true, err
-			}
-		}
-	}
-	L.lockFlush()
+	L.lockFlushWaiter()
 	defer L.unlockFlush()
 	if !needRot && db.cache != nil && db.cache.hasDirtyPages() {
 		L.sweepR()

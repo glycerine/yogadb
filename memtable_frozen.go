@@ -394,12 +394,13 @@ func (db *FlexDB) retireFrozen(fz *memtable) error {
 // is waited for briefly, for the point reads under way, and never for a
 // View: one still open, which may have opened during the install Sync
 // has just finished, would keep Sync, holding flushMu, until it closed
-// (TestSyncDoesNotWaitForLaterView). Then there is no swap. It reports
-// whether it rotated; the caller then drops the empty frozen memtable
-// (doFlush).
-func (db *FlexDB) swapToSpare() bool {
+// (TestSyncDoesNotWaitForLaterView). Then there is no swap. It returns
+// the memtable it rotated out, now frozen and empty, for the caller to
+// drop (doFlushHeld), or nil. It takes flushMu as a waiter: a flusher
+// waiting out a View lets it go.
+func (db *FlexDB) swapToSpare() *memtable {
 	L := &db.topMutRW
-	L.lockFlush()
+	L.lockFlushWaiter()
 	defer L.unlockFlush()
 	m, sp := db.mt, db.spare
 	ok := func() bool {
@@ -409,28 +410,28 @@ func (db *FlexDB) swapToSpare() bool {
 			m.snapshot == nil && m.bulk.count == 0 && m.empty.Load()
 	}
 	if !ok() {
-		return false
+		return nil
 	}
 	c, cs := m.slotCap(), sp.slotCap()
 	if cs < swapToSpareMin || cs < 4*c {
-		return false
+		return nil
 	}
 	if !db.spareFresh && !db.mvcc.graceEndsSoon(db.spareDropE) {
-		return false
+		return nil
 	}
 	L.flusherStopWriters()
 	defer L.flusherResumeWriters()
 	if !ok() {
-		return false
+		return nil
 	}
 	nm, err := db.rotatePrepare()
 	if err != nil {
-		return false
+		return nil
 	}
 	L.sweepR()
 	db.rotateSwap(nm)
 	L.unsweepR()
-	return true
+	return m
 }
 
 // swapToSpareMin is the fewest slots a spare must have room for to be

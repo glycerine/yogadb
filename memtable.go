@@ -80,6 +80,10 @@ type memtable struct {
 	wslots      [memShardCount]memWriteSlot
 	wslotsDirty atomic.Bool
 	empty       atomic.Bool // true when memtable has no data (freshly created or flushed+cleared)
+	// clearGen counts clearData: with the memtable's identity it names
+	// one filling of it, for a Sync to tell whether the writes it
+	// started with are still in a memtable (syncShared). Under flushMu.
+	clearGen uint64
 
 	// metric to update for observability
 	memWalBytesWritten *int64 // points to FlexDB.WALBytesWritten (nil if standalone)
@@ -175,6 +179,7 @@ func (m *memtable) reset() {
 }
 
 func (m *memtable) clearData(x bool) {
+	m.clearGen++
 	m.resetBacking(x)
 	m.vtypArena = nil
 	m.empty.Store(true)

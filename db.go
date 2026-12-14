@@ -7244,10 +7244,23 @@ func (db *FlexDB) doAutoVacuumLocked() error {
 // stops the writers only for the rotation, and the point reads only for
 // one chunk at a time. NEW_LOCKING.md section 6, "Flush".
 func (db *FlexDB) doFlush() (err error) {
+	db.topMutRW.lockFlush()
+	return db.doFlushHeld(nil)
+}
+
+// doFlushHeld is doFlush for a caller that holds flushMu, which it lets
+// go. stop, if not nil, is asked before anything is flushed, and again
+// each time flushMu was let go to a waiter and taken back: if it says so,
+// nothing more is flushed. A Sync flushes so until its own writes are in
+// FlexSpace, and not the memtable rotated after that.
+func (db *FlexDB) doFlushHeld(stop func() bool) (err error) {
 	L := &db.topMutRW
-	L.lockFlush()
 
 flush:
+	if stop != nil && stop() {
+		L.unlockFlush()
+		return nil
+	}
 	if db.frozen == nil {
 		L.flusherStopWriters()
 		if !db.canRotateXLocked() {
