@@ -1455,6 +1455,19 @@ latency while a flush installs.
 7. **The maintenance gate** replaces `dbLocks.Lock`.
 8. **Tier 2**, only if step 5's measurements show `lowerMu` in profiles.
 
+**Status, 2026-12-14.** Steps 1-6 are done; step 5 closes at Tier 1
+plus total-enough locations (8.1, 8.2): a read takes a stripe only for
+an interval the writer moved, or a GC moved, since its last publish,
+and none did in about 244M Gets under stress. Steps 7 and 8 are not
+triggered: step 7's gate takes the stripes' place only once no read
+needs them, which needs Tier 2 (8.1 part 3), and step 8's condition is
+not met (no stripe or lower-layer lock in read profiles; Random Read
+runs 20-30% ahead of master, Full Scan ahead or even, writes and Prefix
+Scan at parity within master's spread, in both unified_bench
+configurations). They stay designed and unbuilt; the windows they would
+close are recorded in 8.2. Not supported, as on master: `Update` inside
+a View's fn (it waits for that View).
+
 Reverting is per step: each is a commit, or a few, on `mvcc`.
 
 ## 14. Open questions
