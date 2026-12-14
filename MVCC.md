@@ -718,6 +718,18 @@ published uncached anchor has a current location, kept by the writer.
 Cost: far less code than A, and no change to the FlexTree or its
 persistence.
 
+**Model and check.** `formal/tla/TotalLocs.tla` checks B's invariant
+(an anchor not cached has a location good at its seq, naming its
+contents on disk) under installs, edits, buffered writes, the buffer
+reaching disk, place reuse and eviction, given rules (i) and (ii); each
+rule dropped breaks it. `TestTotalLocs` checks the invariant on a
+database at rest after reopen, scans, writes, a flush and Gets, and it
+holds already: evictions happen in the writer's installs, which publish
+the evicted anchors' locations when their sweep ends (`publishLower`),
+and a reader's install (`installRead`) never evicts. So what B would
+still close is the window inside one sweep, between an eviction and the
+sweep's end, and the time a GC's moves wait for that publish.
+
 **Recommendation.** B, if any. A's only gain over B is reads of the
 FlexTree itself with no lock, which no reader needs once locations are
 total. But as measured, neither changes what readers see today; the
