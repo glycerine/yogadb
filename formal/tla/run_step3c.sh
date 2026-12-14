@@ -9,7 +9,7 @@
 # Bug_* or Known_* must report a violation, the others must pass.
 # Arguments: config names, to run only those.
 # TLC_WORKERS and TLC_HEAP are passed on to check.sh; the largest config
-# (ViewGate_two) wants 24 workers and 40g. A run is given TLC_CAP seconds
+# (ViewGate) wants 24 workers and 40g. A run is given TLC_CAP seconds
 # (1800) and counts as not expected if it is not done by then.
 cd "$(dirname "$0")"
 bad=0
@@ -24,13 +24,14 @@ run() { # module config [extra TLC args]
   n=$(echo "$out" | grep -oE '[0-9,]+ distinct states found' | grep -oE '^[0-9,]+' | tail -1 | tr -d ,)
   printf '%-32s %-11s %-13s %s\n' "$c" "${n:--}" "$ok" "$r"
 }
-all="ViewGate ViewGate_maint ViewGate_two ViewGate_syncmaint
+all="ViewGate ViewGate_maint ViewGate_two ViewGate_twosync ViewGate_syncmaint
      ViewGate_Bug_idletick ViewGate_Bug_idletick_gate ViewGate_Bug_idletick_tx
      ViewGate_Bug_writerturn ViewGate_Bug_txgrace ViewGate_Bug_sparegrace
      ViewGate_Known_maintprobe
-     ViewGate_Live ViewGate_Live_sync ViewGate_Live_views ViewGate_LiveTx_sync
-     ViewGate_LiveAll ViewGate_LiveAll_views
-     ViewGate_Bug_idletick_live ViewGate_Bug_writerturn_live ViewGate_Bug_waiter_live
+     ViewGate_Live ViewGate_Live_sync ViewGate_Live_views ViewGate_LiveTx_sync ViewGate_LiveTx_two
+     ViewGate_LiveAll ViewGate_LiveAll_views ViewGate_LiveAll_writer
+     ViewGate_Bug_idletick_live ViewGate_Bug_writerturn_live
+     ViewGate_Bug_waiter_live ViewGate_Bug_waiter_two_live
      ViewGate_Bug_txgrace_live ViewGate_Bug_sparegrace_live ViewGate_Bug_emptygrace_live
      ViewGate_Bug_syncrot_live ViewGate_Bug_synclater_live ViewGate_Bug_maintnoturn_live
      ViewGate_Known_txexclusive ViewGate_Known_storm_live ViewGate_Known_tickstorm_live

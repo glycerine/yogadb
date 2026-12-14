@@ -33,9 +33,11 @@
 (*   WaiterCountsFirst = FALSE. A WriteTx begun with a View open takes    *)
 (*   flushMu as a waiter, counted in flushAwaited, and whoever is waiting *)
 (*   out that View in a grace period lets it in. It counted itself only   *)
-(*   after flushWaiting cleared, and a second caller of lockFlush (a      *)
-(*   Sync) queued behind the grace period keeps flushWaiting set: an      *)
-(*   Update inside a View waited for its own View (fixed in 429866a).     *)
+(*   after flushWaiting cleared, and a second caller of lockFlush queued  *)
+(*   behind the grace period keeps flushWaiting set (a Sync then; now a   *)
+(*   tick behind a Sync's own flush, or a WriteTx begun with no View      *)
+(*   open): an Update inside a View waited for its own View (fixed in     *)
+(*   429866a).                                                            *)
 (*                                                                         *)
 (*   TxWaitsGrace = TRUE. A WriteTx's begin, told no View was open,       *)
 (*   installed what it found or made frozen after a grace period it       *)
@@ -74,6 +76,10 @@
 (* do and wherever they are when they stop. In the code the stream has    *)
 (* gaps: the tick comes 5 seconds apart, and against four goroutines in a *)
 (* loop of Updates a VacuumKV waited 42ms at most.                        *)
+(*                                                                        *)
+(* InitActive lets a run start with writes in the active memtable: what a *)
+(* writer would have put there, without the writer, for the configs that  *)
+(* bound the starts and have none.                                        *)
 (*                                                                         *)
 (* MaintHoldsTurn is the turnstile's remaining use: FALSE lets Views that *)
 (* keep joining hold maintenance off for ever. TxMayNeedX = TRUE admits   *)
@@ -107,7 +113,8 @@ CONSTANTS Views, Writers, Stoppers, Maints, Txs, Flushers, Syncers, Group, None,
           EmptyNeedsGrace,     \* an empty frozen memtable is dropped only after a grace period
           SyncNeedsRotation,   \* Sync is done only after a rotation
           SyncCountsOwn,       \* Sync waits for its own memtables only, counted in flushAwaited
-          MaxStarts            \* at most so many ticks, Syncs and WriteTxs start; 0: any number
+          MaxStarts,           \* at most so many ticks, Syncs and WriteTxs start; 0: any number
+          InitActive           \* the active memtable may hold writes at the start
 
 DoFl  == Flushers \cup Syncers \cup Txs        \* callers of doFlush
 Xers  == Maints \cup DoFl                      \* callers of dbLocks.Lock
@@ -180,7 +187,7 @@ Init ==
   /\ turn = None /\ vmu = None /\ vcount = 0 /\ gate = None
   /\ fmu = None /\ wmu = None /\ wh = {}
   /\ fwaiting = FALSE /\ fawaited = 0 /\ yielders = {}
-  /\ active = FALSE /\ frozen = FALSE
+  /\ active \in (IF InitActive THEN BOOLEAN ELSE {FALSE}) /\ frozen = FALSE
   /\ gOn = FALSE /\ gSet = {} /\ gAfter = FALSE /\ gdone = FALSE
   /\ rotOpen = {} /\ g2bad = FALSE
   /\ fx = [p \in DoFl |-> FALSE] /\ tex = [t \in Txs |-> FALSE]
