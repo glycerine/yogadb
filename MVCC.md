@@ -1198,7 +1198,16 @@ latency while a flush installs.
      so with nothing to flush one open View kept every new View and
      Batch commit waiting until it closed. Now such a tick takes no
      exclusive lock: `flushExclusiveIdle`,
-     `TestIdleFlusherLeavesViewsAlone`.)
+     `TestIdleFlusherLeavesViewsAlone`.) Step 3c also left rule T1 in
+     the writers' slow path and in `stopWriters`: a Put that waited for
+     a write stripe, and a Batch commit, ordered Find or `LenExact` that
+     waited for `writeMu`, held the turnstile while it waited, which 4.1
+     says it does not. What they wait for under MVCC is another writer
+     or a WriteTx, never a View, so the turnstile did nothing for them
+     and kept every new View out until that WriteTx ended. Now they take
+     it only where the view group stops the writers (the wormhole
+     memtable): `holdsTurnWaiting`, `TestViewOpensWhileWritersWait`.
+     Both are in `formal/tla/ViewGate.tla`.
    - *The flusher's grace period* (4.7, G2). After a rotation, before it
      installs the frozen memtable, the flusher flips the epoch and waits
      until the old parity's counters all read zero (`fFlip`, `fScan`,

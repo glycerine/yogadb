@@ -14,9 +14,11 @@ import (
 // Rank, lowest first. A goroutine acquires a lock only if its rank is above
 // every lock it holds (the one exception is unlockView, rule L5):
 //
-//	viewTurn    the turnstile. A View passes through it. Anyone else on
-//	            a slow path holds it until they have the lock they are
-//	            waiting for, which keeps new Views out.
+//	viewTurn    the turnstile. A View passes through it. Maintenance
+//	            holds it until the view group has closed, which keeps
+//	            new Views out. So does anyone else on a slow path, until
+//	            they have the lock they are waiting for, but only where
+//	            the view group stops the writers (holdsTurnWaiting).
 //	viewMu      guards viewCount.
 //	viewGate    held by an open view group (its first View takes it, its
 //	            last lets it go), and by maintenance: it keeps them apart
@@ -350,15 +352,36 @@ func (l *dbLocks) lockWrite() uint32 {
 			}
 		}
 	}
-	// Rule T1: hold the turnstile while waiting, so that an open view
-	// group drains instead of being kept open by Views that keep joining.
-	l.viewTurn.Lock()
+	// Rule T1, where a view group stops the writers: hold the turnstile
+	// while waiting, so that an open view group drains instead of being
+	// kept open by Views that keep joining. Elsewhere no writer waits
+	// for a View, and the turnstile would only make the Views wait for
+	// whoever this writer waits for: a WriteTx, for its whole length
+	// (holdsTurnWaiting).
+	turn := l.holdsTurnWaiting()
+	if turn {
+		l.viewTurn.Lock()
+	}
 	l.wsweepGate.Lock()
 	l.wsweepGate.Unlock()
 	l.wstripes[i].mu.Lock()
-	l.viewTurn.Unlock()
+	if turn {
+		l.viewTurn.Unlock()
+	}
 	return i
 }
+
+// holdsTurnWaiting reports whether a writer, or an operation that stops
+// the writers, holds the turnstile while it waits for its lock (rule T1
+// of NEW_LOCKING.md). It does where the view group holds what they wait
+// for (viewStopsWriters): the turnstile then keeps new Views out until
+// the group has closed and they have run. Under MVCC the group holds
+// viewGate only, which none of them takes, so they keep no View out:
+// a View opens while they wait, whatever they wait for
+// (ViewGate.tla, ViewWaitsOnlyForMaint; TestViewOpensWhileWritersWait).
+// Maintenance, which does wait for the group, holds the turnstile in
+// both (Lock).
+func (l *dbLocks) holdsTurnWaiting() bool { return l.viewStopsWriters }
 
 func (l *dbLocks) unlockWrite(i uint32) {
 	l.wstripes[i].mu.Unlock()
@@ -455,9 +478,13 @@ func (l *dbLocks) unlockStopWriters(i uint32) {
 // stopWriters stops the writers and nothing else. The holder may write the
 // active memtable's MEMWAL buffer to its file.
 func (l *dbLocks) stopWriters() {
-	l.viewTurn.Lock()
-	l.writeMu.Lock()
-	l.viewTurn.Unlock()
+	if l.holdsTurnWaiting() {
+		l.viewTurn.Lock()
+		l.writeMu.Lock()
+		l.viewTurn.Unlock()
+	} else {
+		l.writeMu.Lock()
+	}
 	l.sweepW()
 }
 
