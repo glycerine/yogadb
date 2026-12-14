@@ -5,6 +5,23 @@ YogaDB: a flexible-address-space key-value store in Go (golang)
 Maintenance operations Vacuum, Clear, and DeleteRange do block Readers to avoid
 ballooning disk use.
 
+* 2026 Dec 12 News: performance tuning control knows are available if you
+want to optimize speed or disk footprint. 
+
+- The vlog.go:44 constant vlogInlineThreshold controls what goes into the VLOG versus
+inline in the B-tree nodes. Beware though: if you change this your data is no longer compatible
+on disk. You must discard your previous on-disk data and start fresh.x
+
+- Config.VLOGMinCompressBytes can turn off compression below a certain threshold
+of bytes. This takes up more disk space, but can double the read throughput; it
+is a space/time trade-off.
+
+- Config.VLOGCompression controls which compression codec is used. This is
+another speed/space trade-off. See vlog_codec.go:64 for the available settings.
+
+project summary
+---------------
+
 Bottom line up front: with minor modifications, and some
 sophisticated system design, B-trees can beat LSM-trees 
 on both write throughput and latency. (And B-trees have always 
