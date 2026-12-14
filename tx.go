@@ -834,7 +834,22 @@ func (roTx *ReadOnlyTx) FindIt(smod SearchModifier, key string) (kvc *KVcloser, 
 // values it reads from disk; for inline values it returns kv.Value directly.
 func (roTx *ReadOnlyTx) FetchLarge(kv *KV) (val []byte, vtyp uint64, hlc HLC, err error) {
 	const x = false
-	return roTx.db.lockHeldFetchLarge(kv, x)
+	if roTx.mem == nil { // the View stops the writers (wormhole memtable)
+		return roTx.db.lockHeldFetchLarge(kv, x)
+	}
+	if kv == nil {
+		return nil, 0, 0, fmt.Errorf("flexdb: FetchLarge called with nil KV")
+	}
+	// The View holds no read stripe: the vtyp is looked up as its Get
+	// reads, at its snapshot (getAtSnapshot).
+	val, vtyp, hlc, err = roTx.db.resolveVPtr(*kv, x)
+	if err != nil || !kv.HasVPtr() || len(kv.Value) == 8 {
+		return
+	}
+	if vt, ok := roTx.db.lookupLargeVtypAt(*roTx.mem, roTx.S, *kv); ok {
+		vtyp = vt
+	}
+	return
 }
 
 // NewIter returns a new iterator over the database. It is

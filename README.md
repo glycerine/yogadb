@@ -13,7 +13,7 @@ performance tuning
 
 - The vlog.go:44 constant vlogInlineThreshold controls what goes into the VLOG versus
 inline in the B-tree nodes. Beware though: if you change this your data is no longer compatible
-on disk. You must discard your previous on-disk data and start fresh.x
+on disk. You must discard your previous on-disk data and start fresh.
 
 - Config.VLOGMinCompressBytes can turn off compression below a certain threshold
 of bytes. This takes up more disk space, but can double the read throughput; it

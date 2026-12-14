@@ -10,8 +10,8 @@ import (
 )
 
 // TestFetchLargeDuringRotation: FetchLarge, and KVcloser.Fetch after an
-// ordered Find, while the background flusher rotates and installs the
-// memtables. FetchLarge read the memtables (db.mt, db.frozen) to find
+// ordered Find, on the database and inside Views, while the background
+// flusher rotates and installs the memtables. FetchLarge read the memtables (db.mt, db.frozen) to find
 // the value's vtyp with no read stripe, racing the rotation that replaces
 // them (found by TestYogaDBAPI under -race). Run with -race.
 func TestFetchLargeDuringRotation(t *testing.T) {
@@ -57,6 +57,33 @@ func TestFetchLargeDuringRotation(t *testing.T) {
 				}
 				panicOn(kvc.Fetch())
 				kvc.Close()
+			}
+		}(g)
+	}
+	for g := 0; g < 2; g++ { // the same inside Views, which hold no read stripe
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for j := 0; !stop.Load(); j++ {
+				ro := db.BeginView()
+				for q := 0; q < 20; q++ {
+					kvc, _, err := ro.Find(GTE, key((j*17+q+g)%n))
+					panicOn(err)
+					if kvc == nil {
+						continue
+					}
+					kv := kvc.KV
+					if kv.HasVPtr() {
+						v, _, _, err := ro.FetchLarge(&kv)
+						panicOn(err)
+						if len(v) == 0 {
+							panic("empty large value")
+						}
+					}
+					panicOn(kvc.Fetch())
+					kvc.Close()
+				}
+				ro.Close()
 			}
 		}(g)
 	}

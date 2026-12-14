@@ -3020,6 +3020,35 @@ func (db *FlexDB) lookupLargeVtypFast(kv KV, i uint32) (vtyp uint64, ok, done bo
 	return 0, false, true
 }
 
+// lookupLargeVtypAt is lookupLargeVtypLocked for a View, registered with
+// memtables v and snapshot S and no read stripe: it reads as
+// getAtSnapshot does.
+func (db *FlexDB) lookupLargeVtypAt(v memView, S HLC, kv KV) (uint64, bool) {
+	if kv.Key == "" || !kv.HasVPtr() {
+		return 0, false
+	}
+	cur, ok := v.getAt(kv.Key, S, false)
+	if !ok {
+		var handled bool
+		if cur, ok, handled = db.lowerHit(kv.Key); !handled {
+			if cur, ok, handled = db.lowerMiss(kv.Key); !handled {
+				db.stripeReads.Add(1)
+				stripe := db.topMutRW.lockRead()
+				var err error
+				cur, ok, err = db.getPassthroughKV(kv.Key, false)
+				db.topMutRW.unlockRead(stripe)
+				if err != nil {
+					return 0, false
+				}
+			}
+		}
+	}
+	if ok && cur.HasVPtr() && cur.Vptr == kv.Vptr && cur.Hlc == kv.Hlc {
+		return cur.Vtyp(), true
+	}
+	return 0, false
+}
+
 func (db *FlexDB) lookupLargeVtypLocked(kv KV, x bool) (uint64, bool) {
 	if kv.Key == "" || !kv.HasVPtr() {
 		return 0, false
@@ -4943,7 +4972,10 @@ func (s *KVcloser) Fetch() error {
 
 	var err error
 	if s.lockHeld {
-		val, _, _, err = s.db.lockHeldFetchLarge(&s.KV, s.x)
+		// The vtyp is s's own (below): only the value is read, with no
+		// lookup in the memtables (which a View, holding no read
+		// stripe, could race a rotation for).
+		val, _, _, err = s.db.resolveVPtr(s.KV, s.x)
 	} else {
 		// The vtyp is s's own (below): only the value is read.
 		val, _, _, err = s.db.fetchLarge(&s.KV, false)
