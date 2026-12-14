@@ -1407,6 +1407,16 @@ latency while a flush installs.
    parity; with checkpoints (two pairs) Random Read 1.39-1.48M against
    1.23M, Prefix Scan 7.4-8.5M against 7.4-7.6M, Full Scan 3.37-3.53M
    against 3.59-3.82M.
+   - 8727075 (evicted intervals located at once), with checkpoints,
+     three rounds interleaved with master, 58b6a4a, e8dddc9 and fefd7d5:
+     Random Read 1.39-1.48M against 1.19-1.22M, Full Scan 3.50-3.85M
+     against 3.35-3.50M, Prefix Scan 7.88-7.96M against 7.49-8.71M
+     (master's own spread; no commit since 58b6a4a moves it). Without
+     checkpoints, three pairs: Random Read 2.31-2.57M against
+     1.96-1.99M, Full Scan 0.80-0.83M against 0.70-0.73M, Prefix Scan
+     5.59-5.90M against 3.79-6.23M, Batch Random and Batch Write at
+     parity. A run of two pairs that showed Prefix Scan 7% low with
+     checkpoints did not repeat.
 5. **Lower layer, Tier 1.** Interval views, `lowerMu`, no read sweeps; the
    read stripes go. Acceptance: full scan against flush. A scan running
    through a flush should no longer delay it or be delayed by it.
