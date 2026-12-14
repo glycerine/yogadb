@@ -54,6 +54,15 @@
 (*   If a maintenance operation flushed the memtable in place first, no   *)
 (*   rotation came, and Sync did not return (73a35da).                    *)
 (*                                                                         *)
+(*   SyncCountsOwn = FALSE. Sync took "nothing frozen" for "what I       *)
+(*   started with is installed", and took flushMu with lockFlush. With   *)
+(*   its own memtable installed by someone else, and a flusher waiting   *)
+(*   out a View before the install of the next one, it queued behind     *)
+(*   that flusher, which lets flushMu go to a counted waiter only, and   *)
+(*   returned when the View closed (SyncReturnsWhenDone). Now it takes   *)
+(*   flushMu as a counted waiter, knows its own memtables (ydata: their  *)
+(*   identity and clearGen in the code), and flushes no other.           *)
+(*                                                                         *)
 (* MaintHoldsTurn is the turnstile's remaining use: FALSE lets Views that *)
 (* keep joining hold maintenance off for ever. TxMayNeedX = TRUE admits   *)
 (* the states in which a WriteTx needs the exclusive lock (sharedTxOK     *)
@@ -84,7 +93,8 @@ CONSTANTS Views, Writers, Stoppers, Maints, Txs, Flushers, Syncers, Group, None,
           TxWaitsGrace,        \* a WriteTx that saw no View waits out a grace period, writers stopped
           SpareWaitsGrace,     \* swapToSpare waits out a grace period holding flushMu
           EmptyNeedsGrace,     \* an empty frozen memtable is dropped only after a grace period
-          SyncNeedsRotation    \* Sync is done only after a rotation
+          SyncNeedsRotation,   \* Sync is done only after a rotation
+          SyncCountsOwn        \* Sync waits for its own memtables only, flushMu as a waiter
 
 DoFl  == Flushers \cup Syncers \cup Txs        \* callers of doFlush
 Xers  == Maints \cup DoFl                      \* callers of dbLocks.Lock
@@ -120,7 +130,9 @@ VARIABLES
   need,      \* [Syncers -> the active memtable it started with has yet to rotate]
   swapped,   \* [Syncers -> its swapToSpare rotated]
   sold,      \* [Syncers -> the Views that swapToSpare's grace period waits for]
-  ydata      \* [Syncers -> where what was written before it still is] (ghost): "A", "F"
+  ydata,     \* [Syncers -> where what was written before it still is: "A", "F"; and
+             \*  "E": the empty memtable its swapToSpare rotated is still frozen]
+  ylook      \* [Syncers -> which of its acquisitions of flushMu]
 
 L1 == <<turn, vmu, vcount, gate>>
 L2 == <<fmu, wmu, wh>>
@@ -129,7 +141,7 @@ M  == <<active, frozen>>
 GV == <<gOn, gSet, gAfter, gdone, rotOpen, g2bad>>
 TXa == <<fx, tex>>
 TXb == <<txw, txv, tsaw, tbusy, tph>>
-SY == <<need, swapped, sold, ydata>>
+SY == <<need, swapped, sold, ydata, ylook>>
 vars == <<pc, L1, L2, L3, M, GV, TXa, TXb, SY>>
 
 Rel(p, l) == IF l = p THEN None ELSE l
@@ -156,6 +168,7 @@ Init ==
   /\ tph = [t \in Txs |-> "peek"]
   /\ need = [y \in Syncers |-> FALSE] /\ swapped = [y \in Syncers |-> FALSE]
   /\ sold = [y \in Syncers |-> {}] /\ ydata = [y \in Syncers |-> {}]
+  /\ ylook = [y \in Syncers |-> "first"]
 
 -----------------------------------------------------------------------------
 (* The grace period (mvcc.go). A reader registers in the current epoch's   *)
@@ -184,18 +197,21 @@ PollInstall ==
   /\ gOn' = PollOn /\ gSet' = PollSet /\ gAfter' = FALSE /\ gdone' = FALSE
   /\ rotOpen' = {} /\ g2bad' = (g2bad \/ rotOpen # {})
   /\ frozen' = FALSE
-  /\ ydata' = [y \in Syncers |-> ydata[y] \ {"F"}]
+  /\ ydata' = [y \in Syncers |-> ydata[y] \ {"F", "E"}]
 
 \* A rotation: the active memtable becomes the frozen one. Every Sync
 \* that waited for one has it (db.rotations).
-Rot(empty) ==
+RotBy(empty, who) ==
   /\ frozen' = TRUE /\ active' = FALSE
   /\ gdone' = (empty /\ ~EmptyNeedsGrace) /\ gAfter' = FALSE
   /\ rotOpen' = (IF empty THEN {} ELSE Open)
   /\ UNCHANGED <<gOn, gSet, g2bad>>
   /\ need' = [y \in Syncers |-> FALSE]
   /\ ydata' = [y \in Syncers |->
-                 IF "A" \in ydata[y] THEN (ydata[y] \ {"A"}) \cup {"F"} ELSE ydata[y]]
+                 (IF "A" \in ydata[y] THEN (ydata[y] \ {"A"}) \cup {"F"} ELSE ydata[y])
+                   \cup (IF y = who THEN {"E"} ELSE {})]
+
+Rot(empty) == RotBy(empty, None)
 
 \* With the exclusive lock: both memtables are flushed where they are,
 \* with no rotation and no grace period (no reader is left).
@@ -203,7 +219,7 @@ FlushInPlace(a) ==
   /\ frozen' = FALSE /\ active' = a
   /\ gdone' = FALSE /\ gAfter' = FALSE /\ rotOpen' = {}
   /\ UNCHANGED <<gOn, gSet, g2bad>>
-  /\ ydata' = [y \in Syncers |-> IF a THEN ydata[y] \ {"F"} ELSE {}]
+  /\ ydata' = [y \in Syncers |-> IF a THEN ydata[y] \ {"F", "E"} ELSE {}]
 
 \* The writers' reclaim (advanceGrace): it ends a grace period that has
 \* drained, and begins one.
@@ -254,7 +270,7 @@ VClose(v) ==
   /\ pc[v] = "v_open" /\ Goto(v, "v_xmu")
   /\ gSet' = gSet \ {v} /\ rotOpen' = rotOpen \ {v}
   /\ sold' = [y \in Syncers |-> sold[y] \ {v}]
-  /\ UNCHANGED <<L1, L2, L3, M, gOn, gAfter, gdone, g2bad, TXa, TXb, need, swapped, ydata>>
+  /\ UNCHANGED <<L1, L2, L3, M, gOn, gAfter, gdone, g2bad, TXa, TXb, need, swapped, ydata, ylook>>
 
 \* Rule L5: it waits for viewMu while the group holds viewGate.
 VExitMu(v) ==
@@ -395,7 +411,7 @@ MWork(m) ==
   /\ pc[m] = "x_work" /\ m \in Maints
   /\ \E a \in {active, FALSE} : FlushInPlace(a)
   /\ gate' = None /\ fmu' = None /\ wmu' = None /\ Goto(m, "m_idle")
-  /\ UNCHANGED <<turn, vmu, vcount, wh, L3, TXa, TXb, need, swapped, sold>>
+  /\ UNCHANGED <<turn, vmu, vcount, wh, L3, TXa, TXb, need, swapped, sold, ylook>>
 
 MMove(m) == XLock(m) \/ MWork(m)
 MaintNext(m) == MStart(m) \/ MMove(m)
@@ -408,6 +424,17 @@ MaintNext(m) == MStart(m) \/ MMove(m)
 Done(p) == IF p \in Flushers THEN "f_idle"
            ELSE IF p \in Syncers THEN (IF swapped[p] THEN "y_loop" ELSE "y_peek")
            ELSE "t_acq"
+
+(* Sync, with flushMu: is what it started with in FlexSpace? And has the  *)
+(* empty memtable its swapToSpare rotated been dropped? Before, in both:   *)
+(* is nothing frozen?                                                       *)
+SyncDone(y) ==
+  IF SyncCountsOwn
+    THEN (~frozen /\ ~active) \/ ydata[y] \cap {"A", "F"} = {}
+    ELSE ~frozen /\ (~need[y] \/ (~SyncNeedsRotation /\ ~active))
+SwapDone(y) == IF SyncCountsOwn THEN "E" \notin ydata[y] ELSE ~frozen
+\* doFlushHeld's stop: asked each time it has flushMu, before it flushes.
+StopNow(p) == p \in Syncers /\ SyncCountsOwn /\ (IF swapped[p] THEN SwapDone(p) ELSE SyncDone(p))
 
 \* The flusher's tick.
 FIdle(f) ==
@@ -422,8 +449,10 @@ FTick(p) ==
 
 FFmu(p) ==
   /\ pc[p] = "f_fmu" /\ fmu = None
-  /\ fmu' = p /\ fwaiting' = FALSE
-  /\ Goto(p, IF frozen THEN "f_inst" ELSE "f_wmu")
+  /\ fwaiting' = FALSE
+  /\ IF StopNow(p)
+       THEN Goto(p, Done(p)) /\ UNCHANGED fmu
+       ELSE fmu' = p /\ Goto(p, IF frozen THEN "f_inst" ELSE "f_wmu")
   /\ UNCHANGED <<L1, wmu, wh, fawaited, yielders, M, GV, TXa, TXb, SY>>
 
 FWmu(p) ==
@@ -452,7 +481,7 @@ FLook(p) ==
          ELSE /\ wmu' = None /\ fmu' = None
               /\ Goto(p, IF IdleTickExclusive THEN "x_wnf" ELSE Done(p))
               /\ UNCHANGED <<M, GV, fx, need, ydata>>
-  /\ UNCHANGED <<L1, wh, L3, tex, TXb, swapped, sold>>
+  /\ UNCHANGED <<L1, wh, L3, tex, TXb, swapped, sold, ylook>>
 
 (* doFlushExclusive: it looks again, flushes what there is where it is     *)
 (* (the frozen memtable first), and lets everything go.                    *)
@@ -461,7 +490,7 @@ FXWork(p) ==
   /\ IF fx[p] THEN FlushInPlace(FALSE) ELSE UNCHANGED <<M, GV, ydata>>
   /\ fx' = [fx EXCEPT ![p] = FALSE]
   /\ gate' = None /\ fmu' = None /\ wmu' = None /\ Goto(p, Done(p))
-  /\ UNCHANGED <<turn, vmu, vcount, wh, L3, tex, TXb, need, swapped, sold>>
+  /\ UNCHANGED <<turn, vmu, vcount, wh, L3, tex, TXb, need, swapped, sold, ylook>>
 
 (* The grace period and the install, holding flushMu. In both, whoever is  *)
 (* flushing lets flushMu go to a counted waiter (yieldFlush). The install  *)
@@ -476,7 +505,7 @@ FInst(p) ==
         /\ UNCHANGED <<yielders, active>>
      \/ /\ ~PollDone /\ PollKeep
         /\ UNCHANGED <<pc, fmu, yielders, M, ydata>>
-  /\ UNCHANGED <<L1, wmu, wh, fwaiting, fawaited, TXa, TXb, need, swapped, sold>>
+  /\ UNCHANGED <<L1, wmu, wh, fwaiting, fawaited, TXa, TXb, need, swapped, sold, ylook>>
 
 \* A waiter has been admitted: take flushMu back, ahead of the others.
 FYield(p) ==
@@ -496,51 +525,85 @@ FlusherNext(f) == FMove(f)
 (* memtable for the spare (swapToSpare), a rotation of an empty memtable,  *)
 (* which it then drops with one more flush. Each look is a lockFlush.      *)
 
-YStart(y) ==
-  /\ pc[y] = "y_idle" /\ Goto(y, "y_ffmu")
-  /\ fwaiting' = TRUE
-  /\ swapped' = [swapped EXCEPT ![y] = FALSE]
-  /\ UNCHANGED <<L1, L2, fawaited, yielders, M, GV, TXa, TXb, need, sold, ydata>>
+\* Sync asks for flushMu: as a counted waiter (lockFlushWaiter), or,
+\* before, ahead of the waiters (lockFlush).
+YAsk(y, look) ==
+  /\ ylook' = [ylook EXCEPT ![y] = look]
+  /\ IF SyncCountsOwn
+       THEN fawaited' = fawaited + 1 /\ Goto(y, "y_wflag") /\ UNCHANGED fwaiting
+       ELSE fwaiting' = TRUE /\ Goto(y, "y_fmu") /\ UNCHANGED fawaited
+  /\ UNCHANGED <<L1, L2, yielders, M, GV, TXa, TXb, need, sold, ydata>>
 
+YWFlag(y) ==
+  /\ pc[y] = "y_wflag" /\ ~fwaiting /\ Goto(y, "y_wfmu")
+  /\ UNCHANGED <<L1, L2, L3, M, GV, TXa, TXb, SY>>
+
+\* It got flushMu with flushWaiting set: it lets it go, and starts again.
+YAway(y) ==
+  /\ pc[y] = "y_wfmu" /\ fmu = None /\ fwaiting
+  /\ fawaited' = fawaited - 1 /\ Goto(y, "y_acq")
+  /\ UNCHANGED <<L1, L2, fwaiting, yielders, M, GV, TXa, TXb, SY>>
+
+YAcq(y) ==
+  /\ pc[y] = "y_acq"
+  /\ fawaited' = fawaited + 1 /\ Goto(y, "y_wflag")
+  /\ UNCHANGED <<L1, L2, fwaiting, yielders, M, GV, TXa, TXb, SY>>
+
+\* It has flushMu.
+YGot(y, look) ==
+  /\ ylook[y] = look /\ fmu = None
+  /\ \/ /\ pc[y] = "y_fmu"
+        /\ fwaiting' = FALSE /\ UNCHANGED <<fawaited, yielders>>
+     \/ /\ pc[y] = "y_wfmu" /\ ~fwaiting
+        /\ fawaited' = fawaited - 1 /\ yielders' = {} /\ UNCHANGED fwaiting
+
+YStart(y) ==
+  /\ pc[y] = "y_idle" /\ YAsk(y, "first")
+  /\ swapped' = [swapped EXCEPT ![y] = FALSE]
+
+\* The first look: what there is in the memtables.
 YFirst(y) ==
-  /\ pc[y] = "y_ffmu" /\ fmu = None
-  /\ fwaiting' = FALSE /\ Goto(y, "y_peek")
+  /\ YGot(y, "first") /\ Goto(y, "y_peek")
   /\ need' = [need EXCEPT ![y] = active]
   /\ ydata' = [ydata EXCEPT ![y] = (IF active THEN {"A"} ELSE {}) \cup (IF frozen THEN {"F"} ELSE {})]
-  /\ UNCHANGED <<L1, L2, fawaited, yielders, M, GV, TXa, TXb, swapped, sold>>
+  /\ UNCHANGED <<L1, L2, M, GV, TXa, TXb, swapped, sold, ylook>>
 
 YPeek(y) ==
-  /\ pc[y] = "y_peek"
-  /\ fwaiting' = TRUE /\ Goto(y, "y_pfmu")
-  /\ UNCHANGED <<L1, L2, fawaited, yielders, M, GV, TXa, TXb, SY>>
+  /\ pc[y] = "y_peek" /\ YAsk(y, "peek") /\ UNCHANGED swapped
 
-SyncDone(y) == ~frozen /\ (~need[y] \/ (~SyncNeedsRotation /\ ~active))
-
+(* Not done: doFlush. Now it is entered as a waiter (doFlushHeld), with    *)
+(* flushMu let go in between (the test hook is there).                     *)
 YPeeked(y) ==
-  /\ pc[y] = "y_pfmu" /\ fmu = None
-  /\ fwaiting' = FALSE
-  /\ Goto(y, IF SyncDone(y) THEN "y_spare" ELSE "f_tick")
-  /\ UNCHANGED <<L1, L2, fawaited, yielders, M, GV, TXa, TXb, SY>>
+  /\ YGot(y, "peek")
+  /\ Goto(y, IF SyncDone(y) THEN "y_spare" ELSE IF SyncCountsOwn THEN "y_flush" ELSE "f_tick")
+  /\ UNCHANGED <<L1, L2, M, GV, TXa, TXb, SY>>
+
+YFlush(y) ==
+  /\ pc[y] = "y_flush" /\ YAsk(y, "flush") /\ UNCHANGED swapped
+
+YFlushGot(y) ==
+  /\ YGot(y, "flush")
+  /\ IF StopNow(y)
+       THEN Goto(y, Done(y)) /\ UNCHANGED fmu
+       ELSE fmu' = y /\ Goto(y, IF frozen THEN "f_inst" ELSE "f_wmu")
+  /\ UNCHANGED <<L1, wmu, wh, M, GV, TXa, TXb, SY>>
 
 YSpare(y) ==
-  /\ pc[y] = "y_spare"
-  /\ fwaiting' = TRUE /\ Goto(y, "y_sfmu")
-  /\ UNCHANGED <<L1, L2, fawaited, yielders, M, GV, TXa, TXb, SY>>
+  /\ pc[y] = "y_spare" /\ YAsk(y, "spare") /\ UNCHANGED swapped
 
 (* It has flushMu. Is there a spare worth swapping in, and nothing in the  *)
 (* memtables? Then: may the spare be reused? Whether its grace period has  *)
 (* ended is not waited for (graceEndsSoon): no swap if not. Before 429866a *)
 (* it was waited for, here.                                                 *)
 YSpareFmu(y) ==
-  /\ pc[y] = "y_sfmu" /\ fmu = None
-  /\ fwaiting' = FALSE
+  /\ YGot(y, "spare")
   /\ \/ /\ ~active /\ ~frozen
         /\ fmu' = y
         /\ IF SpareWaitsGrace
              THEN sold' = [sold EXCEPT ![y] = Open] /\ Goto(y, "y_grace")
              ELSE UNCHANGED sold /\ Goto(y, "y_swmu")
      \/ /\ Goto(y, "y_final") /\ UNCHANGED <<fmu, sold>>
-  /\ UNCHANGED <<L1, wmu, wh, fawaited, yielders, M, GV, TXa, TXb, need, swapped, ydata>>
+  /\ UNCHANGED <<L1, wmu, wh, M, GV, TXa, TXb, need, swapped, ydata, ylook>>
 
 YGrace(y) ==
   /\ pc[y] = "y_grace" /\ sold[y] = {} /\ Goto(y, "y_swmu")
@@ -560,36 +623,34 @@ YSwap(y) ==
   /\ pc[y] = "y_swap"
   /\ fmu' = None /\ wmu' = None
   /\ IF ~active
-       THEN /\ Rot(TRUE)
+       THEN /\ RotBy(TRUE, y)
             /\ swapped' = [swapped EXCEPT ![y] = TRUE] /\ Goto(y, "y_loop")
        ELSE /\ Goto(y, "y_final") /\ UNCHANGED <<M, GV, need, swapped, ydata>>
-  /\ UNCHANGED <<L1, wh, L3, TXa, TXb, sold>>
+  /\ UNCHANGED <<L1, wh, L3, TXa, TXb, sold, ylook>>
 
 YLoop(y) ==
-  /\ pc[y] = "y_loop"
-  /\ fwaiting' = TRUE /\ Goto(y, "y_lfmu")
-  /\ UNCHANGED <<L1, L2, fawaited, yielders, M, GV, TXa, TXb, SY>>
+  /\ pc[y] = "y_loop" /\ YAsk(y, "loop") /\ UNCHANGED swapped
 
 YLooked(y) ==
-  /\ pc[y] = "y_lfmu" /\ fmu = None
-  /\ fwaiting' = FALSE
-  /\ Goto(y, IF frozen THEN "f_tick" ELSE "y_final")
-  /\ UNCHANGED <<L1, L2, fawaited, yielders, M, GV, TXa, TXb, SY>>
+  /\ YGot(y, "loop")
+  /\ Goto(y, IF SwapDone(y) THEN "y_final" ELSE IF SyncCountsOwn THEN "y_flush" ELSE "f_tick")
+  /\ UNCHANGED <<L1, L2, M, GV, TXa, TXb, SY>>
 
-\* The last lockFlush: the dirty pages, the directory.
+\* The last acquisition: the dirty pages, the directory.
 YFinal(y) ==
-  /\ pc[y] = "y_final"
-  /\ fwaiting' = TRUE /\ Goto(y, "y_ffin")
-  /\ UNCHANGED <<L1, L2, fawaited, yielders, M, GV, TXa, TXb, SY>>
+  /\ pc[y] = "y_final" /\ YAsk(y, "final") /\ UNCHANGED swapped
 
 YFin(y) ==
-  /\ pc[y] = "y_ffin" /\ fmu = None
-  /\ fwaiting' = FALSE /\ Goto(y, "y_idle")
+  /\ YGot(y, "final") /\ Goto(y, "y_idle")
   /\ ydata' = [ydata EXCEPT ![y] = {}]
-  /\ UNCHANGED <<L1, L2, fawaited, yielders, M, GV, TXa, TXb, need, swapped, sold>>
+  /\ UNCHANGED <<L1, L2, M, GV, TXa, TXb, need, swapped, sold, ylook>>
 
-YMove(y) == YFirst(y) \/ YPeek(y) \/ YPeeked(y) \/ YSpare(y) \/ YSpareFmu(y) \/ YGrace(y)
-            \/ YSwmu(y) \/ YSwait(y) \/ YSwap(y) \/ YLoop(y) \/ YLooked(y) \/ YFinal(y) \/ YFin(y)
+\* It is admitted to flushMu.
+YGotStep(y) == YFirst(y) \/ YPeeked(y) \/ YFlushGot(y) \/ YSpareFmu(y) \/ YLooked(y) \/ YFin(y)
+
+YMove(y) == YWFlag(y) \/ YAway(y) \/ YAcq(y) \/ YGotStep(y)
+            \/ YPeek(y) \/ YFlush(y) \/ YSpare(y) \/ YGrace(y)
+            \/ YSwmu(y) \/ YSwait(y) \/ YSwap(y) \/ YLoop(y) \/ YFinal(y)
             \/ DoFlush(y)
 SyncNext(y) == YStart(y) \/ YMove(y)
 
@@ -709,7 +770,7 @@ TBeginA(t) ==
              ELSE IF ~active THEN Goto(t, "t_rot") /\ UNCHANGED <<fmu, wmu, TXb>>
              ELSE IF txv[t] THEN TRelease(t, "t_idle") /\ TxReset(t)
              ELSE TRelease(t, "t_probe1") /\ UNCHANGED TXb
-  /\ UNCHANGED <<L1, wh, L3, TXa, need, swapped, sold>>
+  /\ UNCHANGED <<L1, wh, L3, TXa, need, swapped, sold, ylook>>
 
 \* flushGrace, as the code no longer calls it here.
 TGrace(t) ==
@@ -718,7 +779,7 @@ TGrace(t) ==
         /\ Goto(t, "t_rot") /\ UNCHANGED active
      \/ /\ ~PollDone /\ PollKeep
         /\ UNCHANGED <<pc, M, ydata>>
-  /\ UNCHANGED <<L1, L2, L3, TXa, TXb, need, swapped, sold>>
+  /\ UNCHANGED <<L1, L2, L3, TXa, TXb, need, swapped, sold, ylook>>
 
 \* What the writers wrote meanwhile is rotated out.
 TBeginB(t) ==
@@ -727,7 +788,7 @@ TBeginB(t) ==
         /\ Goto(t, IF txv[t] THEN "t_body" ELSE "t_inst")
      \/ /\ ~active
         /\ Goto(t, "t_body") /\ UNCHANGED <<M, GV, need, ydata>>
-  /\ UNCHANGED <<L1, L2, L3, TXa, TXb, swapped, sold>>
+  /\ UNCHANGED <<L1, L2, L3, TXa, TXb, swapped, sold, ylook>>
 
 \* With no View seen, it is installed, if that needs no wait.
 TBeginC(t) ==
@@ -737,7 +798,7 @@ TBeginC(t) ==
      \/ /\ ~PollDone /\ PollKeep
         /\ Goto(t, IF TxWaitsGrace THEN "t_grace" ELSE "t_body")
         /\ UNCHANGED <<M, ydata>>
-  /\ UNCHANGED <<L1, L2, L3, TXa, TXb, need, swapped, sold>>
+  /\ UNCHANGED <<L1, L2, L3, TXa, TXb, need, swapped, sold, ylook>>
 
 \* Commit or Rollback, when the caller likes.
 TEnd(t) ==
@@ -752,7 +813,7 @@ TXWork(t) ==
   /\ \E a \in BOOLEAN : FlushInPlace(a)
   /\ tex' = [tex EXCEPT ![t] = FALSE] /\ TxReset(t)
   /\ gate' = None /\ fmu' = None /\ wmu' = None /\ Goto(t, "t_idle")
-  /\ UNCHANGED <<turn, vmu, vcount, wh, L3, fx, need, swapped, sold>>
+  /\ UNCHANGED <<turn, vmu, vcount, wh, L3, fx, need, swapped, sold, ylook>>
 
 TBeginSteps(t) == TBeginA(t) \/ TBeginB(t) \/ TBeginC(t) \/ TGrace(t)
 TMove(t) == TProbe1(t) \/ TAcq(t) \/ TWFlag(t) \/ TFmu(t) \/ TWFmuAdmit(t) \/ TWFmuAway(t)
@@ -786,7 +847,7 @@ Fair ==
   /\ \A m \in Maints : SF_vars(MMove(m)) /\ SF_vars(XFmuAdmit(m))
   /\ \A t \in Txs : SF_vars(TMove(t)) /\ SF_vars(TWFmuAdmit(t)) /\ SF_vars(XFmuAdmit(t))
   /\ \A f \in Flushers : SF_vars(FMove(f)) /\ SF_vars(XFmuAdmit(f))
-  /\ \A y \in Syncers : SF_vars(YMove(y)) /\ SF_vars(XFmuAdmit(y))
+  /\ \A y \in Syncers : SF_vars(YMove(y)) /\ SF_vars(YGotStep(y)) /\ SF_vars(XFmuAdmit(y))
 
 \* A View may stay open for ever, and a WriteTx may never end.
 LiveSpec == Spec /\ Fair
@@ -815,6 +876,8 @@ TypeOK ==
   /\ fawaited \in 0..Cardinality(Procs)
   /\ yielders \subseteq DoFl
   /\ gSet \subseteq Views /\ rotOpen \subseteq Views
+  /\ ylook \in [Syncers -> {"first", "peek", "flush", "spare", "loop", "final"}]
+  /\ \A y \in Syncers : ydata[y] \subseteq {"A", "F", "E"}
 
 InGroupPcs == {"v_open", "v_xmu", "v_xcnt"}
 
@@ -938,8 +1001,10 @@ WritersRun ==
 (* Under LiveTxSpec, where a View need not close. A Sync returns once what *)
 (* was written before it is in FlexSpace: it waits for the Views that its  *)
 (* own writes' install waits for (G2), and for no other.                   *)
+YStarting(y) == pc[y] = "y_idle"
+                \/ (ylook[y] = "first" /\ pc[y] \in {"y_fmu", "y_wflag", "y_wfmu", "y_acq"})
 SyncReturnsWhenDone ==
-  \A y \in Syncers : (pc[y] \notin {"y_idle", "y_ffmu"} /\ ydata[y] = {}) ~> pc[y] = "y_idle"
+  \A y \in Syncers : (~YStarting(y) /\ ydata[y] \cap {"A", "F"} = {}) ~> pc[y] = "y_idle"
 
 (* Under LiveAllSpec: everything that starts, finishes. Maintenance gets   *)
 (* in although Views keep opening (the turnstile). One property for each   *)
@@ -953,7 +1018,7 @@ StoppersFinish == \A s \in Stoppers : pc[s] \in {"s_turn", "s_wmu"} ~> pc[s] = "
 MaintsFinish == \A m \in Maints : pc[m] = "x_wnf" ~> pc[m] = "m_idle"
 TxsFinish == \A t \in Txs : pc[t] = "t_probe1" ~> pc[t] \in {"t_body", "t_idle"}
 FlushersFinish == \A f \in Flushers : pc[f] = "f_tick" ~> pc[f] = "f_idle"
-SyncsFinish == \A y \in Syncers : pc[y] = "y_ffmu" ~> pc[y] = "y_idle"
+SyncsFinish == \A y \in Syncers : pc[y] # "y_idle" ~> pc[y] = "y_idle"
 
 MaintGetsIn == \A m \in Maints : pc[m] = "x_wnf" ~> pc[m] = "x_work"
 =============================================================================

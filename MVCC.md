@@ -901,7 +901,16 @@ installed and dropped, and maintenance finishes (section 12).
   reinitialize the database.
 - `Sync` flushes as the flusher does, with readers going on between its
   install chunks: it waits for the rotation of the memtable it started
-  with and that memtable's install. FlexSpace's fsyncs at the end of an
+  with and that memtable's install, and for no later one. It names the
+  memtables it started with (the active and the frozen one, each by its
+  identity and its `clearGen`), returns when neither is active or frozen
+  any more, however that came about, and takes `flushMu` as a counted
+  waiter, so that a flusher waiting out a View before the install of a
+  later memtable lets it through. Before, it took "nothing frozen" for
+  "mine is installed", and with its own writes in FlexSpace waited for a
+  View that only a later memtable's install waited for
+  (`TestSyncDoesNotWaitForLaterRotation`; found by `ViewGate.tla`,
+  `SyncReturnsWhenDone`). FlexSpace's fsyncs at the end of an
   install run outside the read sweep (`FlexSpace.syncIO`), which only
   covers `truncateTrailingBlocks`. A state that needs the database to
   itself (as for a WriteTx, and with `PiggybackGC_on_SyncOrFlush`) keeps
