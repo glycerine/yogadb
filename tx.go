@@ -742,11 +742,17 @@ func (db *FlexDB) beginReadOnlyTx() *ReadOnlyTx {
 	// which runs with every read stripe held, then sees it.
 	db.openViews.Add(1)
 	tx.S, tx.regStripe, tx.regEpoch = db.beginSnapshot()
-	// R1: the memtables are loaded after the snapshot is taken, under a
-	// read stripe (a rotation or drop holds them all).
-	i := db.topMutRW.lockRead()
-	v := db.curMem()
-	db.topMutRW.unlockRead(i)
+	// R1: the memtables are loaded after the snapshot is taken, in one
+	// step: the set a rotation or drop publishes (rVer in
+	// formal/lean/NewLocking/MVCC.lean, as getFast), with no read stripe.
+	var v memView
+	if ms := db.mset.Load(); ms != nil {
+		v = memView{a: ms.mt, f: ms.frozen}
+	} else {
+		i := db.topMutRW.lockRead()
+		v = db.curMem()
+		db.topMutRW.unlockRead(i)
+	}
 	tx.mem = &v
 	return tx
 }

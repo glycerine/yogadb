@@ -210,3 +210,59 @@ func TestFetchLargeNotBlockedByFlusher(t *testing.T) {
 		t.Fatalf("FetchLarge: %d bytes, not the value", len(v))
 	}
 }
+
+// TestOrderedFindNotBlockedByFlusher: an ordered Find (GTE, LT) returns
+// while the flusher holds every read stripe, reading both the memtable
+// and the lower layer.
+func TestOrderedFindNotBlockedByFlusher(t *testing.T) {
+	db, err := OpenFlexDB(t.TempDir(), &Config{OmitMemWalFsync: true, DisableBackgroundFlush: true})
+	panicOn(err)
+	defer db.Close()
+	db.AllowReads()
+	for i := 0; i < 2000; i++ {
+		_, err := db.Put(fmt.Sprintf("k%05d", i), []byte("v"), 0)
+		panicOn(err)
+	}
+	panicOn(db.Sync())
+	_, err = db.Put("k00100x", []byte("mem"), 0)
+	panicOn(err)
+	L := &db.topMutRW
+	L.lockFlush()
+	L.sweepR()
+	type res struct{ k, v string }
+	done := make(chan res, 3)
+	go func() {
+		for _, q := range []struct {
+			smod SearchModifier
+			key  string
+		}{{GTE, "k00100w"}, {GT, "k00100x"}, {LT, "k00100y"}} {
+			kvc, _, err := db.Find(q.smod, q.key)
+			panicOn(err)
+			if kvc == nil {
+				done <- res{"missing", ""}
+				continue
+			}
+			done <- res{kvc.Key, string(kvc.Value)}
+			kvc.Close()
+		}
+	}()
+	var got []res
+	for len(got) < 3 {
+		select {
+		case r := <-done:
+			got = append(got, r)
+		case <-time.After(3 * time.Second):
+			L.unsweepR()
+			L.unlockFlush()
+			t.Fatalf("an ordered Find waited for the flusher: got %v so far", got)
+		}
+	}
+	L.unsweepR()
+	L.unlockFlush()
+	want := []res{{"k00100x", "mem"}, {"k00101", "v"}, {"k00100x", "mem"}}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("Find %d: got %v, want %v", i, got[i], want[i])
+		}
+	}
+}

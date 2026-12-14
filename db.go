@@ -4487,10 +4487,20 @@ func (db *FlexDB) Find(smod SearchModifier, key string) (kvc *KVcloser, exact bo
 		}
 		return db.findExact(smod, key, stripe)
 	}
-	// An ordered search holds a read stripe, which keeps the lower layer
-	// as it is, and reads the memtables in key order at a snapshot, with
-	// the writers running (MVCC.md, step 3b). With the wormhole memtable,
-	// which keeps one version of a key, it stops the writers instead.
+	// An ordered search is a View's (MVCC.md, section 8.1): it reads at a
+	// snapshot with no read stripe, the writers and the flusher running.
+	if !db.topMutRW.viewStopsWriters {
+		defer recoverIterIOErr(&err)
+		tx := db.BeginView()
+		defer tx.Close()
+		kvc, exact, err = tx.Find(smod, key)
+		if kvc != nil {
+			kvc.lockHeld = false // the View is closed when kvc is used
+		}
+		return
+	}
+	// With the wormhole memtable, which keeps one version of a key, it
+	// stops the writers instead.
 	const x = false
 	S := hlcLatest
 	if db.topMutRW.viewStopsWriters {
