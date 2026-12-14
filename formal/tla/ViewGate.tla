@@ -942,16 +942,18 @@ SyncReturnsWhenDone ==
   \A y \in Syncers : (pc[y] \notin {"y_idle", "y_ffmu"} /\ ydata[y] = {}) ~> pc[y] = "y_idle"
 
 (* Under LiveAllSpec: everything that starts, finishes. Maintenance gets   *)
-(* in although Views keep opening (the turnstile).                         *)
-AllFinish ==
+(* in although Views keep opening (the turnstile). One property for each   *)
+(* kind of process, for TLC refuses a property that is TRUE because its    *)
+(* set is empty.                                                            *)
+ViewsFinish ==
   /\ \A v \in Views : pc[v] = "v_turn" ~> pc[v] = "v_open"
   /\ \A v \in Views : pc[v] = "v_xmu" ~> pc[v] = "v_idle"
-  /\ \A w \in Writers : pc[w] \in {"w_turn", "w_gate"} ~> pc[w] = "w_idle"
-  /\ \A s \in Stoppers : pc[s] \in {"s_turn", "s_wmu"} ~> pc[s] = "s_idle"
-  /\ \A m \in Maints : pc[m] = "x_wnf" ~> pc[m] = "m_idle"
-  /\ \A t \in Txs : pc[t] = "t_probe1" ~> pc[t] \in {"t_body", "t_idle"}
-  /\ \A f \in Flushers : pc[f] = "f_tick" ~> pc[f] = "f_idle"
-  /\ \A y \in Syncers : pc[y] = "y_ffmu" ~> pc[y] = "y_idle"
+WritersFinish == \A w \in Writers : pc[w] \in {"w_turn", "w_gate"} ~> pc[w] = "w_idle"
+StoppersFinish == \A s \in Stoppers : pc[s] \in {"s_turn", "s_wmu"} ~> pc[s] = "s_idle"
+MaintsFinish == \A m \in Maints : pc[m] = "x_wnf" ~> pc[m] = "m_idle"
+TxsFinish == \A t \in Txs : pc[t] = "t_probe1" ~> pc[t] \in {"t_body", "t_idle"}
+FlushersFinish == \A f \in Flushers : pc[f] = "f_tick" ~> pc[f] = "f_idle"
+SyncsFinish == \A y \in Syncers : pc[y] = "y_ffmu" ~> pc[y] = "y_idle"
 
 MaintGetsIn == \A m \in Maints : pc[m] = "x_wnf" ~> pc[m] = "x_work"
 =============================================================================
