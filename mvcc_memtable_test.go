@@ -13,7 +13,7 @@ import (
 // TestKeyStableVersionsAt: an overwrite keeps the version it replaces, and
 // a read at snapshot S finds the newest version at or below S.
 func TestKeyStableVersionsAt(t *testing.T) {
-	s := newKeyStable(4)
+	s := newTestKeyStable(4)
 	put := func(key, val string, h HLC) {
 		s.set(KV{Key: key, Value: []byte(val), Hlc: h}, true)
 	}
@@ -92,7 +92,7 @@ func TestGetNotBlockedByKeyLock(t *testing.T) {
 // or below the floor (every snapshot is at or above it), the older ones are
 // dropped and the slot's old-version entry is reused.
 func TestKeyStableVersionsFloor(t *testing.T) {
-	s := newKeyStable(4)
+	s := newTestKeyStable(4)
 	put := func(val string, h, floor HLC) int {
 		_, _, freed := s.setHV(&KV{Key: "a", Value: []byte(val), Hlc: h}, memHash("a"), true, floor)
 		return freed
@@ -148,7 +148,7 @@ func TestKeyStableVersionsFloor(t *testing.T) {
 func TestKeyStableVersionsModel(t *testing.T) {
 	rng := rand.New(rand.NewSource(7))
 	for trial := 0; trial < 50; trial++ {
-		s := newKeyStable(4)
+		s := newTestKeyStable(4)
 		var mv mvccState
 		mv.init(1, make([]readStripe, 1))
 		s.mv = &mv

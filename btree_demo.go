@@ -1,7 +1,7 @@
 package yogadb
 
 func demo() {
-	tree := makeKeyStable(0)
+	tree := makeKeyStable()
 
 	var seed [32]byte
 	prng := newPRNG(seed)

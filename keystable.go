@@ -142,6 +142,11 @@ type keyStable struct {
 	// sortedLen: s.sorted[:sortedLen] is in key order; entries after it
 	// were appended since the last sort (see ensureSorted).
 	sortedLen int
+	// testKeepSorted: keep sorted. Set only by tests
+	// (makeTestKeyStable), for a sub-table used alone; production never
+	// sets it, as the memtable orders its keys itself (ensureOrdered),
+	// so an insert does not pay for sorted.
+	testKeepSorted bool
 
 	// scratch for ensureSorted, reused across sorts.
 	sortScratch []keyStableSortEnt
@@ -258,13 +263,9 @@ type ksLimbo struct {
 // A sync.Mutex must not be copied after first use, but we
 // return a copy from makeKeyStable, so be sure not
 // to use the the mu during makeKeyStable().
-func makeKeyStable(n int) keyStable {
-	if n <= 0 {
-		n = 256 << 10
-	}
-	return keyStable{
-		sorted: make([]int, 0, n),
-	}
+// (makeTestKeyStable, in a test file, adds sorted to this.)
+func makeKeyStable() keyStable {
+	return keyStable{}
 }
 
 func keyStableBucketCount(n int) int {
@@ -277,11 +278,6 @@ func keyStableBucketCount(n int) int {
 		buckets <<= 1
 	}
 	return buckets
-}
-
-func newKeyStable(n int) *keyStable {
-	s := makeKeyStable(n)
-	return &s
 }
 
 // ksLoc is where entry i of an arena is: chunk c, at off.
@@ -401,8 +397,10 @@ func (s *keyStable) appendSlot(key string, h uint64, head int32) (slotIdx int) {
 	sl.key = key
 	sl.hash = h
 	s.nslots++
-	s.sorted = append(s.sorted, slotIdx)
-	s.sortedDirty = true
+	if s.testKeepSorted {
+		s.sorted = append(s.sorted, slotIdx)
+		s.sortedDirty = true
+	}
 	s.publishSlot(slotIdx, head)
 	return slotIdx
 }
@@ -591,6 +589,9 @@ func (s *keyStable) findKeyString(needle string) (where int, found bool) {
 
 // internal
 func (s *keyStable) ensureSorted() {
+	if !s.testKeepSorted {
+		panic("keyStable: sorted is kept only in tests (testKeepSorted)")
+	}
 
 	if !s.sortedDirty {
 		return

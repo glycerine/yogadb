@@ -139,7 +139,7 @@ func TestLockFreeGetsRaceOverwrites(t *testing.T) {
 func TestUnlinkedVersionWaitsForReaders(t *testing.T) {
 	var mv mvccState
 	mv.init(1, make([]readStripe, 1))
-	s := newKeyStable(4)
+	s := newTestKeyStable(4)
 	s.mv = &mv
 	h := memHash("a")
 	put := func(n int, floor HLC) {
@@ -178,7 +178,7 @@ func TestUnlinkedVersionWaitsForReaders(t *testing.T) {
 // lookup probes the old one, and then writes the key again, writes the
 // new head to the new index only; the lookup looks again and returns it.
 func TestLookupSeesIndexReplaced(t *testing.T) {
-	s := newKeyStable(4)
+	s := newTestKeyStable(4)
 	h := memHash("a")
 	s.setHV(&KV{Key: "a", Value: []byte("old"), Hlc: 1}, h, true, 0)
 	once := false

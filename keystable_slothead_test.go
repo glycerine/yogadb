@@ -35,7 +35,7 @@ func checkSlotHeads(t *testing.T, s *keyStable, when string) {
 // TestKeyStableSlotHeads: through new keys, overwrites, index rebuilds,
 // removals and a clear, each slot's head stays its index entry's.
 func TestKeyStableSlotHeads(t *testing.T) {
-	s := newKeyStable(0)
+	s := newTestKeyStable(0)
 	rng := rand.New(rand.NewSource(7))
 	for round := 0; round < 3; round++ {
 		for i := 0; i < 5000; i++ {
@@ -61,7 +61,7 @@ func TestKeyStableSlotHeads(t *testing.T) {
 // scan of them then reads memory in order (prefix scan, 4.9M items/s to
 // 5.5M, unified_bench without checkpoints).
 func TestKeyStableVersionKeepsItsKey(t *testing.T) {
-	s := newKeyStable(0)
+	s := newTestKeyStable(0)
 	k1 := string([]byte("key-a"))
 	k2 := string([]byte("key-a"))
 	s.set(KV{Key: k1, Value: []byte("1"), Hlc: 1}, true)

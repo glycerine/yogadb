@@ -90,7 +90,7 @@ func memShardOf(h uint64) int {
 func (m *memtable) initShards() {
 	m.shards = make([]*memShard, memShardCount)
 	for i := range m.shards {
-		m.shards[i] = &memShard{ks: makeKeyStable(64)}
+		m.shards[i] = &memShard{ks: makeKeyStable()}
 		m.shards[i].ks.mv = m.mv
 	}
 	m.ord = nil

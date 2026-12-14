@@ -21,7 +21,8 @@ func TestKeyStableAlloc_PerKeyNearWhatItHolds(t *testing.T) {
 	var before, after runtime.MemStats
 	runtime.GC()
 	runtime.ReadMemStats(&before)
-	ks := newKeyStable(64) // as the memtable makes them
+	ks0 := makeKeyStable() // as the memtable makes them
+	ks := &ks0
 	for _, k := range keys {
 		ks.set(KV{Key: k}, true)
 	}

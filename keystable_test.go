@@ -14,7 +14,7 @@ import (
 )
 
 func TestKeyStableAddFindAndSortedOrder(t *testing.T) {
-	s := newKeyStable(16)
+	s := newTestKeyStable(16)
 	model := make(map[string]int)
 	for _, key := range [][]byte{
 		[]byte("delta"),
@@ -62,30 +62,30 @@ func TestKeyStableAddFindAndSortedOrder(t *testing.T) {
 }
 
 func TestKeyStableConstructorsAndCapHints(t *testing.T) {
-	s := makeKeyStable(3)
+	s := makeTestKeyStable(3)
 	if s.Len() != 0 {
 		t.Fatalf("fresh makeKeyStable Len = %d, want 0", s.Len())
 	}
 	if cap(s.sorted) < 3 {
-		t.Fatalf("makeKeyStable(3) capacity sorted=%d, want at least 3", cap(s.sorted))
+		t.Fatalf("makeTestKeyStable(3) capacity sorted=%d, want at least 3", cap(s.sorted))
 	}
 
-	defaultSized := makeKeyStable(0)
+	defaultSized := makeTestKeyStable(0)
 	if got, want := cap(defaultSized.sorted), 256<<10; got < want {
-		t.Fatalf("makeKeyStable(0) sorted cap = %d, want at least %d", got, want)
+		t.Fatalf("makeTestKeyStable(0) sorted cap = %d, want at least %d", got, want)
 	}
 
-	sp := newKeyStable(2)
+	sp := newTestKeyStable(2)
 	if sp == nil {
 		t.Fatal("newKeyStable returned nil")
 	}
 	if cap(sp.sorted) < 2 {
-		t.Fatalf("newKeyStable(2) sorted cap = %d, want at least 2", cap(sp.sorted))
+		t.Fatalf("newTestKeyStable(2) sorted cap = %d, want at least 2", cap(sp.sorted))
 	}
 }
 
 func TestKeyStableCopiesInputBytes(t *testing.T) {
-	s := newKeyStable(1)
+	s := newTestKeyStable(1)
 	key := []byte("mutable")
 	idx := s.addKey(key)
 	for i := range key {
@@ -104,7 +104,7 @@ func TestKeyStableCopiesInputBytes(t *testing.T) {
 }
 
 func TestKeyStableAppendHelpersAndHashChains(t *testing.T) {
-	s := newKeyStable(8)
+	s := newTestKeyStable(8)
 
 	s.ix.Store(nil)
 	h := xxhash.Sum64String("nil-map")
@@ -154,7 +154,7 @@ func TestKeyStableAppendHelpersAndHashChains(t *testing.T) {
 }
 
 func TestKeyStableEnsureHeadmapRebuildSkipsDeletedKeys(t *testing.T) {
-	s := newKeyStable(4)
+	s := newTestKeyStable(4)
 	oldA := s.addKey([]byte("a"))
 	bIdx := s.addKey([]byte("b"))
 	if !s.delKey([]byte("a")) {
@@ -202,7 +202,7 @@ func TestKeyStableCompareStringBytes(t *testing.T) {
 }
 
 func TestKeyStableSetGetAndReplaceKV(t *testing.T) {
-	s := newKeyStable(4)
+	s := newTestKeyStable(4)
 	const x = true
 	for _, kv := range []KV{
 		{Key: "b", Value: []byte("vb"), Vptr: VPtr{Length: 2}, Hlc: 1},
@@ -237,7 +237,7 @@ func TestKeyStableSetGetAndReplaceKV(t *testing.T) {
 }
 
 func TestKeyStableSeekEdges(t *testing.T) {
-	s := newKeyStable(4)
+	s := newTestKeyStable(4)
 	const x = true
 
 	if _, found := s.seekGE("anything", false, x); found {
@@ -291,7 +291,7 @@ func TestKeyStableSeekEdges(t *testing.T) {
 }
 
 func TestKeyStableSeekLEEmptySortsDirtyTable(t *testing.T) {
-	s := newKeyStable(4)
+	s := newTestKeyStable(4)
 	const x = true
 	for _, key := range []string{"m", "z", "a"} {
 		s.set(KV{Key: key, Value: []byte("v-" + key), Vptr: VPtr{Length: 3}, Hlc: 1}, x)
@@ -306,7 +306,7 @@ func TestKeyStableSeekLEEmptySortsDirtyTable(t *testing.T) {
 }
 
 func TestKeyStableIterationMethodsAndEarlyStop(t *testing.T) {
-	s := newKeyStable(4)
+	s := newTestKeyStable(4)
 	const x = true
 	for _, key := range []string{"c", "a", "d", "b"} {
 		s.set(KV{Key: key, Value: []byte("v-" + key), Vptr: VPtr{Length: 3}, Hlc: 1}, x)
@@ -387,7 +387,7 @@ func TestKeyStableIterationMethodsAndEarlyStop(t *testing.T) {
 }
 
 func TestKeyStableClearReusesTable(t *testing.T) {
-	s := newKeyStable(4)
+	s := newTestKeyStable(4)
 	s.addKey([]byte("b"))
 	s.addKey([]byte("a"))
 	s.delKey([]byte("a"))
@@ -408,7 +408,7 @@ func TestKeyStableClearReusesTable(t *testing.T) {
 }
 
 func TestKeyStableClearZerosRetainedKVSlots(t *testing.T) {
-	s := newKeyStable(2)
+	s := newTestKeyStable(2)
 	const x = true
 
 	s.set(KV{Key: "a", Value: []byte("value"), Vptr: VPtr{Length: 5, Offset: 9}, Hlc: 11}, x)
@@ -438,7 +438,7 @@ func TestKeyStableClearZerosRetainedKVSlots(t *testing.T) {
 }
 
 func TestKeyStableSortInterfaceUsesSortedIndexes(t *testing.T) {
-	s := newKeyStable(4)
+	s := newTestKeyStable(4)
 	for _, key := range []string{"b", "a", "c"} {
 		s.addKey([]byte(key))
 	}
@@ -454,7 +454,7 @@ func TestKeyStableSortInterfaceUsesSortedIndexes(t *testing.T) {
 }
 
 func TestKeyStableRandomOperationsAgreeWithMap(t *testing.T) {
-	s := newKeyStable(64)
+	s := newTestKeyStable(64)
 	model := make(map[string]int)
 	rng := rand.New(rand.NewSource(12345))
 	universe := [][]byte{
@@ -504,7 +504,7 @@ func FuzzKeyStableInsertDeleteGet(f *testing.F) {
 	}
 
 	f.Fuzz(func(t *testing.T, data []byte) {
-		s := newKeyStable(0)
+		s := newTestKeyStable(0)
 		model := make(map[string]KV)
 		const x = false
 
@@ -564,7 +564,7 @@ func FuzzKeyStableInsertDeleteGet(f *testing.F) {
 func BenchmarkKeyStableSet(b *testing.B) {
 	keys := benchmarkKeyStableKeys(1 << 16)
 	value := []byte("value")
-	s := makeKeyStable(len(keys))
+	s := makeTestKeyStable(len(keys))
 	const x = true
 
 	b.ReportAllocs()
@@ -586,7 +586,7 @@ func BenchmarkKeyStableSet(b *testing.B) {
 func BenchmarkKeyStableGet(b *testing.B) {
 	keys := benchmarkKeyStableKeys(1 << 16)
 	value := []byte("value")
-	s := makeKeyStable(len(keys))
+	s := makeTestKeyStable(len(keys))
 	x := true
 	for i, key := range keys {
 		s.set(KV{Key: key, Value: value, Vptr: VPtr{Length: uint64(len(value))}, Hlc: HLC(i + 1)}, x)
@@ -612,7 +612,7 @@ func BenchmarkKeyStableEnsureSorted(b *testing.B) {
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
 		b.StopTimer()
-		s := makeKeyStable(len(keys))
+		s := makeTestKeyStable(len(keys))
 		for j, key := range keys {
 			s.set(KV{Key: key, Value: value, Vptr: VPtr{Length: uint64(len(value))}, Hlc: HLC(j + 1)}, x)
 		}
@@ -625,7 +625,7 @@ func BenchmarkKeyStableEnsureSorted(b *testing.B) {
 func BenchmarkKeyStableScan(b *testing.B) {
 	keys := benchmarkKeyStableKeys(4096)
 	value := []byte("value")
-	s := makeKeyStable(len(keys))
+	s := makeTestKeyStable(len(keys))
 	const x = true
 	for i, key := range keys {
 		s.set(KV{Key: key, Value: value, Vptr: VPtr{Length: uint64(len(value))}, Hlc: HLC(i + 1)}, x)
@@ -647,7 +647,7 @@ func BenchmarkKeyStableScan(b *testing.B) {
 func BenchmarkKeyStableAscendOwnedKeys(b *testing.B) {
 	keys := benchmarkKeyStableKeys(4096)
 	value := []byte("value")
-	s := makeKeyStable(len(keys))
+	s := makeTestKeyStable(len(keys))
 	const x = true
 	for i, key := range keys {
 		s.set(KV{Key: key, Value: value, Vptr: VPtr{Length: uint64(len(value))}, Hlc: HLC(i + 1)}, x)
@@ -824,7 +824,7 @@ func randomKeyStableKey(rng *rand.Rand) []byte {
 }
 
 func TestKeyStable_set_then_set(t *testing.T) {
-	s := newKeyStable(0)
+	s := newTestKeyStable(0)
 	const x = true
 	s.set(KV{Key: "a", Value: []byte{1}}, x)
 	kv, found0 := s.get("a", x)
@@ -925,7 +925,7 @@ func benchReadKeys(mask int) []string {
 func BenchmarkKeyStable_Mixed_ReadsWrites(b *testing.B) {
 
 	N := 4096
-	m := makeKeyStable(N)
+	m := makeTestKeyStable(N)
 
 	const x = false
 	initial := benchKVs(N, 0)
@@ -958,7 +958,7 @@ func BenchmarkMemtableInitialLoadThenOrderedScan(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				s := makeKeyStable(n)
+				s := makeTestKeyStable(n)
 				for _, kv := range kvs {
 					s.set(kv, x)
 				}
@@ -1201,7 +1201,7 @@ func TestKeyStableEnsureSortedPrefixTiesAndIncremental(t *testing.T) {
 	rng.Shuffle(len(keys), func(i, j int) { keys[i], keys[j] = keys[j], keys[i] })
 
 	const x = true
-	s := makeKeyStable(16)
+	s := makeTestKeyStable(16)
 	want := map[string]bool{}
 	for i, k := range keys {
 		s.set(KV{Key: k, Hlc: HLC(i + 1)}, x)
@@ -1233,7 +1233,7 @@ func BenchmarkKeyStableEnsureSortedSizes(b *testing.B) {
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
 				b.StopTimer()
-				s := makeKeyStable(len(keys))
+				s := makeTestKeyStable(len(keys))
 				for j, key := range keys {
 					s.set(KV{Key: key, Hlc: HLC(j + 1)}, x)
 				}
