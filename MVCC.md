@@ -1138,6 +1138,21 @@ latency while a flush installs.
    kept, becomes the active memtable, and the empty one is dropped. It
    is a rotation, so the rotation and reuse rules cover it. Batch Write
    after a checkpoint: 1.13-1.16M against master's 1.23-1.25M.
+
+   Against master, same day, unified_bench's sequence (2 runs each):
+   Batch Write 1.17-1.19M against 1.23-1.24M; Random Read 1.12-1.15M
+   against 1.23-1.24M (but 24 goroutines of random Gets in one warm
+   process: mvcc 6.8-7.1M, master 6.2-6.6M); Full Scan within noise;
+   Prefix Scan 5.9-6.0M against 7.6M (local repro, 100-key scans each
+   in its own View: 15M against 18M). The prefix-scan gap is spread
+   thin: per scan, the lock-free cursor's seek (+0.18s per 600K), its
+   prefetch, one more pointer hop per interval (anchor, entry, view
+   header, rows: +0.17s), and resetting a larger Iter (2408 bytes, up
+   from 1824, mostly the cursor's btree iterator: +0.15s). Tried and
+   measured no better, so reverted: the reader index as a tidwall Map
+   (no less-function calls); a seek by floor, with the iterator made
+   only on a step; the first view header inside the cache entry, on
+   the line with rows and loading.
 5. **Lower layer, Tier 1.** Interval views, `lowerMu`, no read sweeps; the
    read stripes go. Acceptance: full scan against flush. A scan running
    through a flush should no longer delay it or be delayed by it.
