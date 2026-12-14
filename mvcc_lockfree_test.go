@@ -203,3 +203,43 @@ func TestLookupSeesIndexReplaced(t *testing.T) {
 		t.Fatalf("lookup returned %q, want new", got)
 	}
 }
+
+// TestLookupSeesRecordsAdded: the records are in chunks, found through a
+// directory that a writer replaces when it adds a chunk. A lookup took
+// the directory once, before its probe, and a head stored after that may
+// name a record in a chunk that directory has not: a new version of a
+// key, the 65th record of its sub-table. The lookup then indexed past
+// the end of the directory it held, and Get panicked
+// (TestFrozen_ConcurrentWithBackgroundFlush, once in many runs).
+func TestLookupSeesRecordsAdded(t *testing.T) {
+	s := newTestKeyStable(4)
+	h := memHash("a")
+	s.setHV(&KV{Key: "a", Value: []byte("old"), Hlc: 1}, h, true, 0)
+	once := false
+	ksTestHookLookupProbe = func() {
+		if once {
+			return
+		}
+		once = true
+		// New versions of the key, until one is in a new chunk. The
+		// index stays as it is: one key.
+		ix, chunks := s.ix.Load(), len(*s.versP.Load())
+		for i := 0; len(*s.versP.Load()) == chunks; i++ {
+			if i > 1<<12 {
+				t.Fatal("no chunk was added")
+			}
+			s.setHV(&KV{Key: "a", Value: []byte("new"), Hlc: HLC(2 + i)}, h, true, 0)
+		}
+		if s.ix.Load() != ix {
+			t.Fatal("the index was replaced: not the case under test")
+		}
+	}
+	defer func() { ksTestHookLookupProbe = nil }()
+	e := s.lookup("a", h)
+	if !once {
+		t.Fatal("hook did not run")
+	}
+	if got := string(s.vkv(e).Value); got != "new" {
+		t.Fatalf("lookup returned %q, want new", got)
+	}
+}

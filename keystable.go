@@ -688,7 +688,9 @@ func (s *keyStable) lookup(key string, h uint64) int32 {
 		if ix == nil {
 			return 0
 		}
-		vd := *s.versP.Load() // after the index: it has every head's record
+		if ksTestHookLookupProbe != nil {
+			ksTestHookLookupProbe()
+		}
 		mask := len(ix.ents) - 1
 		var e int32
 		for i := int(h) & mask; ; i = (i + 1) & mask {
@@ -700,7 +702,12 @@ func (s *keyStable) lookup(key string, h uint64) int32 {
 			if s1 < 0 || en.tag != tag {
 				continue
 			}
-			if hd := en.head.Load(); hd > 0 && ksKVIn(vd, hd).Key == key {
+			// The record directory after the head: it has the head's
+			// record. Taken once before the probe, it had the records
+			// of the heads stored until then, and a head stored after
+			// that may name a record in a chunk added since
+			// (TestLookupSeesRecordsAdded).
+			if hd := en.head.Load(); hd > 0 && ksKVIn(*s.versP.Load(), hd).Key == key {
 				e = hd
 				break
 			}
@@ -713,6 +720,9 @@ func (s *keyStable) lookup(key string, h uint64) int32 {
 		}
 	}
 }
+
+// ksTestHookLookupProbe, in tests, runs in lookup before the probe.
+var ksTestHookLookupProbe func()
 
 // ksTestHookLookup, in tests, runs in lookup between the probe and its
 // check that the index is still the one probed.
