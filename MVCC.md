@@ -1226,6 +1226,24 @@ latency while a flush installs.
    6.4-6.6M to 6.9-7.6M (master 7.8-8.8M). Random Read itself
    allocates 70MB in all; the GC cycles around it are the untimed
    checkpoint flush before it.
+
+   The rest of the prefix-scan gap was cold misses. unified_bench's
+   prefix_scan is 200 queries, each a fresh View, iterator and Seek on
+   a random key, so it measures a cold seek. Three changes:
+   - 419831b: an interval's view is two (pointer, length) slots in the
+     cache entry, not a header object (ViewSlots.tla checks the
+     protocol; TestViewNeverTorn catches the mutant).
+   - 15a8e68: a View keeps its memtables and first iterator in the
+     transaction, three allocations instead of five.
+   - 9b60e19: the reader index is ridxtree.go, a copy-on-write B+tree
+     with keys inline and an 8-byte window per key after the node's
+     common prefix. A cold floor lookup went from 5.9us to 2.5us
+     (master's sparse index: 4.1us); a cold seek is 6.5us against
+     master's 7.1us.
+   unified_bench, three runs each, after these: Random Read 1.43-1.47M
+   against master's 1.20-1.29M, Prefix Scan 7.4-8.7M against 7.1-8.5M,
+   Full Scan and Batch Write level, Batch Random 0.95-0.97M against
+   1.01-1.03M.
 5. **Lower layer, Tier 1.** Interval views, `lowerMu`, no read sweeps; the
    read stripes go. Acceptance: full scan against flush. A scan running
    through a flush should no longer delay it or be delayed by it.
