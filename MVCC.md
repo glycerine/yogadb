@@ -1490,6 +1490,18 @@ and install with its grace period per frozen memtable, oldest first.
 It also needs a MEMWAL file per frozen memtable (there is one
 name, `FLEXDB.MEMWAL.FROZEN`) and recovery replaying them oldest first.
 Not built: it reworks every read path and crash recovery for one case.
+And the list alone would not do: the case arises when the background
+flusher rotates while a View is open, and then the flusher waits out the
+View in its grace period (`flushGrace`) holding `flushMu`, so `Update`
+waits at `lockFlush` before it sees the frozen slot (zz test, goroutine
+dump: flushWorker in `waitDrained`, Update in `lockFlush`). That wait
+also holds every WriteTx and Sync, from any goroutine, behind the oldest
+View for as long as it lives. Closing it needs the flusher to yield
+`flushMu` during the grace period, as it already does between install
+chunks (`flushAwaited`, `yieldFlush`, FYield in NewLocking.tla), which
+needs the grace period to be suspendable (`graceBusy` is held across the
+wait) and the second frozen slot; that is a change to the locking
+protocol, to be modeled in NewLocking.tla first.
 
 Reverting is per step: each is a commit, or a few, on `mvcc`.
 
