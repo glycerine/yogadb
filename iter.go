@@ -185,7 +185,7 @@ type Iter struct {
 	mc       memCursors
 	// gmc is where the gathering of a memMerge scan's batches has got to
 	// in the memtables (gatherVPtrs).
-	gmc memCursors
+	gmc *memCursors
 
 	// Reusable buffers for key/value copies to avoid allocation per Next().
 	keyBuf []byte
@@ -404,9 +404,15 @@ func (it *Iter) mems() memView {
 func (it *Iter) releaseIterState() {
 	it.fc.reset()
 	it.snapshotHLC = 0
+	// mc and gmc hold something only after a merged seek; zeroing them
+	// otherwise would write a dozen lines of a fresh Iter for nothing.
+	if it.memMerge {
+		it.mc.reset()
+		if it.gmc != nil {
+			it.gmc.reset()
+		}
+	}
 	it.memMerge = false
-	it.mc.reset()
-	it.gmc.reset()
 	// Nil out span kvs slices so the GC can collect evicted cache entries
 	// that these spans may be the sole remaining reference to.
 	for i := it.pfSpanIdx; i < it.pfSpanCount; i++ {
@@ -2127,8 +2133,11 @@ func (it *Iter) scatterAhead(gen int64) bool {
 	defer it.lowerExit(took)
 	var gmc *memCursors
 	if it.memMerge {
+		if it.gmc == nil {
+			it.gmc = new(memCursors)
+		}
 		it.gmc.copyFrom(&it.mc)
-		gmc = &it.gmc
+		gmc = it.gmc
 	}
 	if it.pKV != &it.mergedKV || !it.memMerge {
 		if it.pfSpanIdx >= it.pfSpanCount {
@@ -2171,7 +2180,10 @@ func (it *Iter) scatterExtend(gen int64) {
 	}
 	var gmc *memCursors
 	if it.memMerge {
-		gmc = &it.gmc
+		if it.gmc == nil {
+			it.gmc = new(memCursors)
+		}
+		gmc = it.gmc
 	}
 	from := it.prefetchExtend()
 	limit := db.vlog.wbufOff.Load()
