@@ -18,7 +18,11 @@ import (
 // If chunked, the measured flush is the background worker's: the
 // memtable is rotated (before measuring) and installed in many chunks.
 func flushAllocPerKey(t *testing.T, base, more int, appended, chunked bool) (bytesPerKey, allocsPerKey float64) {
-	db, _ := openTestDB(t, nil)
+	// No background flusher: the flush measured below is this test's
+	// own. A tick (every 5s) that fell between the writes and the
+	// measurement, as it does under -race on a busy machine, flushed the
+	// memtable first: "cannot rotate", or a Sync with nothing to measure.
+	db, _ := openTestDB(t, &Config{DisableBackgroundFlush: true})
 	rng := rand.New(rand.NewSource(1))
 	put := func(n int, key func(i int) string) {
 		for i := 0; i < n; i += 1000 {
