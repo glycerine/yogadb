@@ -2922,12 +2922,14 @@ func (db *FlexDB) fetchLarge(kv *KV, wantVtyp bool) (val []byte, vtyp uint64, hl
 	}
 	db.requireReadsAllowed()
 	// As getFast: no read stripe, but inside the gate that keeps
-	// maintenance (a VLOG vacuum's file swap among it) out. That is
-	// enough for the VLOG read; finding the vtyp reads the memtables and
-	// the lower layer, which a rotation or install changes, so it takes
-	// a read stripe (below).
+	// maintenance (a VLOG vacuum's file swap among it) out. Finding the
+	// vtyp reads the memtables and the lower layer as getFast does:
+	// registered, through the published memtables (mset, which a
+	// rotation replaces) and the lock-free lower reads, with a read
+	// stripe only if those cannot tell.
 	L := &db.topMutRW
-	rs := &L.stripes[procHint()&L.stripeMask]
+	i := procHint() & L.stripeMask
+	rs := &L.stripes[i]
 	rs.fg.Add(1)
 	if !L.fastGate.Load() {
 		if db.snapshotFault != nil {
@@ -2935,15 +2937,22 @@ func (db *FlexDB) fetchLarge(kv *KV, wantVtyp bool) (val []byte, vtyp uint64, hl
 			return nil, 0, 0, db.snapshotFault
 		}
 		val, vtyp, hlc, err = db.resolveVPtr(*kv, false)
-		rs.fg.Add(-1)
 		if err != nil || !wantVtyp || !kv.HasVPtr() || len(kv.Value) == 8 {
+			rs.fg.Add(-1)
 			return
 		}
-		stripe := L.lockRead()
-		if lookedUp, ok := db.lookupLargeVtypLocked(*kv, false); ok {
-			vtyp = lookedUp
+		e := db.mvcc.register(i)
+		vt, ok, done := db.lookupLargeVtypFast(*kv, i)
+		db.mvcc.unregister(i, e)
+		rs.fg.Add(-1)
+		if !done {
+			stripe := L.lockRead()
+			vt, ok = db.lookupLargeVtypLocked(*kv, false)
+			L.unlockRead(stripe)
 		}
-		L.unlockRead(stripe)
+		if ok {
+			vtyp = vt
+		}
 		return
 	}
 	rs.fg.Add(-1)
@@ -2978,6 +2987,37 @@ func (db *FlexDB) resolveVPtrForUserKV(kv KV, x bool) (val []byte, vtyp uint64, 
 		vtyp = lookedUp
 	}
 	return
+}
+
+// lookupLargeVtypFast is lookupLargeVtypLocked for a reader registered
+// in stripe i with no read stripe, as getFastIn: the memtables through
+// the published mset, the lower layer through lowerHit and lowerMiss.
+// done is false if those cannot tell, for the caller to look under a
+// read stripe.
+func (db *FlexDB) lookupLargeVtypFast(kv KV, i uint32) (vtyp uint64, ok, done bool) {
+	if kv.Key == "" || !kv.HasVPtr() {
+		return 0, false, true
+	}
+	ms := db.mset.Load()
+	if ms == nil {
+		return 0, false, false
+	}
+	same := func(cur KV) bool {
+		return cur.HasVPtr() && cur.Vptr == kv.Vptr && cur.Hlc == kv.Hlc
+	}
+	cur, found := db.memGetIn(kv.Key, i, ms.mt, ms.frozen)
+	if !found {
+		var handled bool
+		if cur, found, handled = db.lowerHit(kv.Key); !handled {
+			if cur, found, handled = db.lowerMiss(kv.Key); !handled {
+				return 0, false, false
+			}
+		}
+	}
+	if found && same(cur) {
+		return cur.Vtyp(), true, true
+	}
+	return 0, false, true
 }
 
 func (db *FlexDB) lookupLargeVtypLocked(kv KV, x bool) (uint64, bool) {
