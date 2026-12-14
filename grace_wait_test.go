@@ -263,3 +263,103 @@ func TestSyncDoesNotWaitForLaterView(t *testing.T) {
 		t.Errorf("t: %q %v, want 2", v, ok)
 	}
 }
+
+// TestSyncSwapDoesNotWaitForView: the rotation of an empty memtable, which
+// Sync does to swap in the spare, needs no grace period.
+//
+// The spare's own grace period over, swapToSpare rotates the empty active
+// memtable, and Sync flushes the "frozen" one, which holds nothing. That
+// flush began, as every flush does, by waiting for the readers registered
+// before the rotation: for a View open at that moment, though there was
+// nothing to install under it.
+func TestSyncSwapDoesNotWaitForView(t *testing.T) {
+	db, _ := openTestDB(t, &Config{DisableBackgroundFlush: true})
+	putMany(db, 100_000)
+	// A Sync that leaves the big memtable as the spare, not swapped in: a
+	// View open during its install keeps the spare's grace period going.
+	between, release := pauseBetweenChunks(t)
+	synced := make(chan error, 1)
+	go func() { synced <- db.Sync() }()
+	select {
+	case <-between:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Sync never reached the hook")
+	}
+	ro := db.BeginView()
+	close(release)
+	select {
+	case err := <-synced:
+		panicOn(err)
+	case <-time.After(10 * time.Second):
+		ro.Close()
+		t.Fatalf("Sync did not return (TestSyncDoesNotWaitForLaterView)")
+	}
+	ro.Close()
+	if db.spare == nil || db.spare.slotCap() < swapToSpareMin {
+		t.Skipf("no spare to swap in")
+	}
+	// The spare's grace period ends (any writer's reclaim runs one).
+	db.mvcc.flushGrace()
+
+	// A View opens, and stays. The next Sync swaps the spare in.
+	ro = db.BeginView()
+	closed := false
+	closeView := func() {
+		if !closed {
+			closed = true
+			ro.Close()
+		}
+	}
+	defer closeView()
+	rot := db.rotations
+	go func() { synced <- db.Sync() }()
+	select {
+	case err := <-synced:
+		panicOn(err)
+	case <-time.After(3 * time.Second):
+		t.Errorf("Sync, with nothing to flush, did not return in 3s with a View open: it waits for that View to drop the empty memtable it rotated")
+		closeView()
+		panicOn(<-synced)
+	}
+	if db.rotations == rot {
+		t.Logf("note: Sync did not swap the spare in; the wait was not tried")
+	}
+}
+
+// TestSyncReturnsAfterFlushInPlace: Sync returns when what it started
+// with is in FlexSpace, however it got there.
+//
+// Sync waited for the rotation that follows its call. A maintenance
+// operation that gets the exclusive lock first flushes the memtable where
+// it is, with no rotation. Then every flush Sync tried found nothing to
+// do, and Sync never returned: it span, a core busy, until someone wrote
+// a key for it to rotate.
+func TestSyncReturnsAfterFlushInPlace(t *testing.T) {
+	db, _ := openTestDB(t, &Config{DisableBackgroundFlush: true})
+	_, err := db.Put("a", []byte("1"), 0)
+	panicOn(err)
+	var once sync.Once
+	testHookSyncBeforeFlush = func() {
+		once.Do(func() {
+			// Flushes the memtable under the exclusive lock.
+			_, err := db.VacuumKV()
+			panicOn(err)
+		})
+	}
+	t.Cleanup(func() { testHookSyncBeforeFlush = nil })
+	synced := make(chan error, 1)
+	go func() { synced <- db.Sync() }()
+	select {
+	case err := <-synced:
+		panicOn(err)
+	case <-time.After(3 * time.Second):
+		t.Errorf("Sync did not return in 3s after a vacuum flushed the memtable it was to rotate")
+		// A write gives it its rotation.
+		_, err := db.Put("b", []byte("2"), 0)
+		panicOn(err)
+		panicOn(<-synced)
+	}
+	if v, ok, _, _, _ := db.Get("a"); !ok || string(v) != "1" {
+		t.Errorf("a: %q %v, want 1", v, ok)
+	}
+}

@@ -284,7 +284,10 @@ func (db *FlexDB) rotateSwap(nm *memtable) {
 	old := db.mt
 	old.immutable.Store(true)
 	db.frozen = old
-	db.frozenGraced = false
+	// G2 is for what the install changes under a reader in FlexSpace. An
+	// empty memtable (swapToSpare's rotation) changes nothing there: its
+	// drop waits for no reader (TestSyncDoesNotWaitForLaterView).
+	db.frozenGraced = old.empty.Load()
 	db.mt = nm
 	db.publishMemSet()
 	db.frozenE = db.mvcc.epoch.Load()

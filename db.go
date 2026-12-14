@@ -471,6 +471,10 @@ func (s *Batch) CommitGetMetrics(doFsync bool) (HLCInterval, *Metrics, error) {
 // install chunks, holding flushMu only.
 var testHookBetweenChunks func()
 
+// testHookSyncBeforeFlush, if set, is called by a Sync that runs with
+// readers going on, holding nothing, each time it is about to flush.
+var testHookSyncBeforeFlush func()
+
 // testHookBatchApplied, if set, is called by a Batch commit once its
 // keys are in the memtable, before it lets the writers and readers go on.
 var testHookBatchApplied func()

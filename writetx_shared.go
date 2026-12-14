@@ -289,10 +289,20 @@ func (db *FlexDB) syncShared() (ok bool, err error) {
 	L.unlockFlush()
 	for {
 		L.lockFlush()
-		done := db.frozen == nil && (!needRot || db.rotations >= target)
+		// An empty active memtable with none frozen: what this call
+		// started with is in FlexSpace, by a rotation or not. An
+		// exclusive holder (a vacuum, makeRoom) that got in after the
+		// look above flushes the memtable in place, with no rotation;
+		// waiting for one then, each doFlush found nothing to do, and
+		// Sync span here until someone wrote again
+		// (TestSyncReturnsAfterFlushInPlace).
+		done := db.frozen == nil && (!needRot || db.rotations >= target || db.mt.empty.Load())
 		L.unlockFlush()
 		if done {
 			break
+		}
+		if testHookSyncBeforeFlush != nil {
+			testHookSyncBeforeFlush()
 		}
 		if err := db.doFlush(); err != nil {
 			return true, err
