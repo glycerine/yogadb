@@ -1,8 +1,6 @@
 package yogadb
 
 import (
-	"sort"
-
 	"github.com/tidwall/btree"
 )
 
@@ -168,7 +166,7 @@ restart:
 		if !found || db.ridxPub.Load() != ri {
 			goto restart
 		}
-		idx := sort.Search(len(rows), func(i int) bool { return rows[i].Key >= target })
+		idx := lfSearchGE(rows, target)
 		if strict && idx < len(rows) && rows[idx].Key == target {
 			idx++
 		}
@@ -203,7 +201,7 @@ restart:
 		// The last row at or below target (below, if strict).
 		idx := len(rows) - 1
 		if target != "" {
-			idx = sort.Search(len(rows), func(i int) bool { return rows[i].Key > target }) - 1
+			idx = lfSearchGT(rows, target) - 1
 		}
 		if strict && idx >= 0 && rows[idx].Key == target {
 			idx--
@@ -227,7 +225,6 @@ func (db *FlexDB) lfStep(fc *flexCursor, dir int) error {
 		fc.positioned = false
 		return nil
 	}
-	last, first := fc.rows[len(fc.rows)-1].Key, fc.rows[0].Key
 	ri := db.ridxPub.Load()
 	it := &fc.rit
 	if ri != nil && fc.ritOf == ri && fc.anchor != nil && it.Item().a == fc.anchor {
@@ -263,9 +260,37 @@ func (db *FlexDB) lfStep(fc *flexCursor, dir int) error {
 		}
 	}
 	if dir > 0 {
-		return db.lfSeekGE(fc, last, true)
+		return db.lfSeekGE(fc, fc.rows[len(fc.rows)-1].Key, true)
 	}
-	return db.lfSeekLE(fc, first, true)
+	return db.lfSeekLE(fc, fc.rows[0].Key, true)
+}
+
+// lfSearchGE returns the index of the first row with key >= target.
+func lfSearchGE(rows []KV, target string) int {
+	lo, hi := 0, len(rows)
+	for lo < hi {
+		m := int(uint(lo+hi) >> 1)
+		if rows[m].Key < target {
+			lo = m + 1
+		} else {
+			hi = m
+		}
+	}
+	return lo
+}
+
+// lfSearchGT returns the index of the first row with key > target.
+func lfSearchGT(rows []KV, target string) int {
+	lo, hi := 0, len(rows)
+	for lo < hi {
+		m := int(uint(lo+hi) >> 1)
+		if rows[m].Key <= target {
+			lo = m + 1
+		} else {
+			hi = m
+		}
+	}
+	return lo
 }
 
 // lfNextInterval moves past the current interval's last row.
