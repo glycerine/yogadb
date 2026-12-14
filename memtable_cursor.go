@@ -72,8 +72,8 @@ func (c *memCursor) load() {
 			if ks.ovw.Load() == uint64(e.hovw) {
 				hd = e.hd
 			}
-			if kv, ok := ks.slotAtLF(int(e.slot), hd, c.S); ok {
-				c.cur, c.have = kv, true
+			if v := ks.slotAtLF(int(e.slot), hd, c.S); v != nil {
+				c.cur, c.have = *v, true
 				return
 			}
 		}

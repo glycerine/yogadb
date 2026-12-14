@@ -1033,28 +1033,30 @@ func (s *keyStable) getVisH(key string, h uint64, vis HLC, snap func() HLC, x bo
 }
 
 // slotAtLF is slotAt for a registered reader at snapshot S, with no lock,
+// returning the version's record (nil: none), which the reader may read
+// until it leaves: records are reused only after a grace period;
 // as getAtH: the slot's own copy of its head, then the chain. The slot's
 // copy is its only one, current as soon as it is stored, so there is no
 // replaced index to look in again.
 //
 // hd, if not 0, is the slot's head as the caller knows it is current
 // (memOrdEnt.hd, while ovw is unchanged), and saves reading the slot.
-func (s *keyStable) slotAtLF(slot int, hd int32, S HLC) (KV, bool) {
+func (s *keyStable) slotAtLF(slot int, hd int32, S HLC) *KV {
 	e := hd
 	if e == 0 {
 		e = ksSlotIn(*s.slotsP.Load(), slot).head.Load()
 	}
 	if e <= 0 {
-		return KV{}, false
+		return nil
 	}
 	d := *s.versP.Load() // after the head: it has the head's record
 	for e > 0 {
 		if v := ksKVIn(d, e); v.Hlc <= S {
-			return *v, true
+			return v
 		}
 		e = ksVerIn(d, e).prev.Load()
 	}
-	return KV{}, false
+	return nil
 }
 
 // getAt returns key's newest version with an HLC at or below S.
