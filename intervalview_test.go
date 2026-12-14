@@ -17,7 +17,7 @@ func checkIntervalViews(t *testing.T, db *FlexDB) int {
 			for {
 				if !fce.loading.Load() {
 					n++
-					v := fce.view()
+					v, _ := fce.view()
 					same := len(v) == fce.count && (len(v) == 0 || &v[0] == &fce.kvs[0])
 					if !same {
 						p.mu.Unlock()

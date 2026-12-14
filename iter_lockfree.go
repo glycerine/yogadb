@@ -48,8 +48,8 @@ func (db *FlexDB) lfRows(a *dbAnchor) (rows []KV, ok bool, err error) {
 	}
 	// Not a.psize: a writer sets it with no atomic.
 	if fce := a.loadFce(); fce != nil && !fce.loading.Load() {
-		if vp := fce.rows.Load(); vp != nil {
-			return *vp, true, nil
+		if rows, ok := fce.view(); ok {
+			return rows, true, nil
 		}
 	}
 	if rows, ok := db.lfPage(a); ok {

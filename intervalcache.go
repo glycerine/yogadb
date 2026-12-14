@@ -77,9 +77,23 @@ func (a *dbAnchor) storeFce(fce *intervalCacheEntry) {
 }
 
 type intervalCacheEntry struct {
-	// First, on one cache line, what a lock-free reader reads: rows and
-	// loading.
-	rows    atomic.Pointer[[]KV]
+	// First, on one cache line, what a lock-free reader reads: the view
+	// (vseq, vptr, vlen) and loading. The view is the entry's contents as
+	// published to lock-free readers (MVCC.md, section 8.1): kvs[:count]
+	// as of the last publish, never written again below its length. It is
+	// kept in two slots, not behind a pointer to a header, so a reader
+	// reaches the rows from this line in one more load, and no header
+	// keeps a replaced rows array alive. vseq counts the publishes; slot
+	// vseq&1 is the current view (none while vseq is 0). Publish n sets
+	// vbeg to n, fills slot n&1, then sets vseq to n. So the slot a
+	// reader read for publish s is rewritten only by publish s+2, which
+	// sets vbeg past s+1 before it writes: a reader that finds vbeg at
+	// most s+1 after its reads read publish s's pair (view), and a
+	// reader never waits for a writer.
+	vseq    atomic.Uint64
+	vbeg    atomic.Uint64
+	vptr    [2]unsafe.Pointer // *KV, atomic
+	vlen    [2]atomic.Int64
 	loading atomic.Bool // being loaded; set before the entry is published
 
 	anchor    *dbAnchor
@@ -102,26 +116,30 @@ type intervalCacheEntry struct {
 	// fits; flushDirtyPages finishes it. The flusher's alone.
 	pageWritten bool
 
-	// rows (above) is the entry's contents as published to lock-free
-	// readers (MVCC.md, section 8.1): kvs[:count] as of the last
-	// publish, never written again below its length. kvs, count and size
-	// are the writers' working copy; each change to them ends with
-	// publish.
-	// vfree: headers for publish to fill, each once, all of rows array
-	// vbase (its address: a uintptr, so it keeps nothing alive).
-	vfree [][]KV
-	vbase uintptr
+	// kvs, count and size are the writers' working copy; each change to
+	// them ends with publish (the view, above).
 	// held: a split moved rows out of this entry, and its view keeps
 	// them until the next reader index is published (holdView).
 	held bool
 }
 
-// view returns the entry's contents as last published.
-func (fce *intervalCacheEntry) view() []KV {
-	if p := fce.rows.Load(); p != nil {
-		return *p
+// view returns the entry's contents as last published, and whether
+// there are any (a publish).
+func (fce *intervalCacheEntry) view() ([]KV, bool) {
+	for {
+		s := fce.vseq.Load()
+		if s == 0 {
+			return nil, false
+		}
+		i := s & 1
+		p := atomic.LoadPointer(&fce.vptr[i])
+		n := fce.vlen[i].Load()
+		// Slot i is rewritten only by publish s+2, which sets vbeg to
+		// s+2 before it writes the slot.
+		if fce.vbeg.Load() <= s+1 {
+			return unsafe.Slice((*KV)(p), n), true
+		}
 	}
-	return nil
 }
 
 // publish makes kvs[:count] the entry's view. Its capacity is cut, so an
@@ -130,26 +148,14 @@ func (fce *intervalCacheEntry) publish() {
 	if fce.held {
 		return // publishLower publishes it
 	}
-	// Headers come a block at a time, each filled once and never
-	// written again (a reader may hold any of them), so a publish of
-	// rows appended in place costs an eighth of an allocation. A block
-	// holds headers of one rows array only: a header left in the entry,
-	// or in a block shared with a newer array, would keep its array
-	// alive after the array was replaced (a split's right side, and
-	// every insert that reallocates). So a new array starts a new block,
-	// and the old block is garbage once no reader holds its headers.
-	base := uintptr(0)
-	if cap(fce.kvs) > 0 {
-		base = uintptr(unsafe.Pointer(unsafe.SliceData(fce.kvs)))
-	}
-	if len(fce.vfree) == 0 || base != fce.vbase {
-		fce.vfree = make([][]KV, 8)
-		fce.vbase = base
-	}
-	v := &fce.vfree[0]
-	fce.vfree = fce.vfree[1:]
-	*v = fce.kvs[:fce.count:fce.count]
-	fce.rows.Store(v)
+	// Fill the slot not in use, then make it current (view). Publishes
+	// of one entry are made one at a time: each holds the entry's writer.
+	s := fce.vseq.Load()
+	i := (s + 1) & 1
+	fce.vbeg.Store(s + 1)
+	atomic.StorePointer(&fce.vptr[i], unsafe.Pointer(unsafe.SliceData(fce.kvs)))
+	fce.vlen[i].Store(int64(fce.count))
+	fce.vseq.Store(s + 1)
 }
 
 // intervalViewFindKeyGE is intervalCacheEntryFindKeyGE on a view.

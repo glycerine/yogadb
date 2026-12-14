@@ -113,11 +113,10 @@ func (db *FlexDB) lowerHit(key string) (kv KV, ok, handled bool) {
 		if fce == nil || fce.loading.Load() {
 			return KV{}, false, false
 		}
-		vp := fce.rows.Load()
-		if vp == nil {
+		rows, published := fce.view()
+		if !published {
 			return KV{}, false, false
 		}
-		rows := *vp
 		idx, eq := intervalViewFindKeyGE(rows, key)
 		if eq {
 			kv = rows[idx]
