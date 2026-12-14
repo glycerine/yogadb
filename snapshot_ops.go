@@ -113,7 +113,8 @@ func (db *FlexDB) snapshotAppendValue(value []byte, hlc HLC, force bool) (VPtr, 
 	if int64(len(value)) > math.MaxInt64-vlogEntryHeaderSize-vl.tail {
 		return VPtr{}, errors.New("snapshot VLOG exceeds file address space")
 	}
-	_, stored, codec := vlogStore(nil, value, vl.codec)
+	c, lvl := vl.codecFor(len(value))
+	_, stored, codec := vlogStore(nil, value, c, lvl)
 	var hdr [vlogEntryHeaderSize]byte
 	valCRC, rawCRC := vlogCRCs(value, stored, codec)
 	encodeVLOGHeader(hdr[:], len(value), stored, codec, hlc, valCRC, rawCRC)

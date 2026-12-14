@@ -75,7 +75,13 @@ type valueLog struct {
 	mu  sync.Mutex // protects writes (appends are serialized)
 	// raFree: read-ahead buffers for iterators to reuse.
 	raFree vlogRAFree
-	tail   int64 // next write offset (logical end: file size + len(wbuf))
+	// minCompress: values shorter than this are stored uncompressed
+	// (Config.VLOGMinCompressBytes).
+	minCompress int
+	// level is codec's encoder level (Config.VLOGCompression): 0 its
+	// fastest, 1 its middle, 2 its strongest.
+	level uint8
+	tail  int64 // next write offset (logical end: file size + len(wbuf))
 
 	// wbuf buffers single-entry appends (Put) so each one does not cost a
 	// pwrite syscall. wbuf holds the entries for file offsets
@@ -263,7 +269,8 @@ func (vl *valueLog) append(value []byte, hlc HLC) (VPtr, error) {
 func (vl *valueLog) appendLocked(value []byte, hlc HLC) (VPtr, error) {
 	var stored []byte
 	var codec CompressCodec
-	vl.compBuf, stored, codec = vlogStore(vl.compBuf[:0], value, vl.codec)
+	c, lvl := vl.codecFor(len(value))
+	vl.compBuf, stored, codec = vlogStore(vl.compBuf[:0], value, c, lvl)
 	valCRC, rawCRC := vlogCRCs(value, stored, codec)
 	if cap(vl.compBuf) > vlogMaxRetainedBatchBuf {
 		defer func() { vl.compBuf = nil }()

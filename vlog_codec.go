@@ -50,6 +50,48 @@ const (
 	CompressS2 CompressCodec = 2
 )
 
+// VLOGCompression chooses how new VLOG values are compressed
+// (Config.VLOGCompression): a codec and its level. The level is only the
+// encoder's: an entry's header records the codec (CompressMinLZFast or
+// CompressS2), which says how to decode it, so values written at any
+// level read back with any setting, and by earlier versions too.
+// Stronger levels write smaller entries more slowly; reading them is
+// about as fast.
+type VLOGCompression uint8
+
+const (
+	// VLOGCompressionDefault is VLOGCompressionMinLZFastest.
+	VLOGCompressionDefault VLOGCompression = iota
+	// VLOGCompressionNone stores values uncompressed.
+	VLOGCompressionNone
+	// minlz (github.com/minio/minlz) at LevelFastest, LevelBalanced,
+	// LevelSmallest.
+	VLOGCompressionMinLZFastest
+	VLOGCompressionMinLZBalanced
+	VLOGCompressionMinLZSmallest
+	// s2 (github.com/klauspost/compress/s2) with s2.Encode (its fastest),
+	// s2.EncodeBetter, s2.EncodeBest.
+	VLOGCompressionS2
+	VLOGCompressionS2Better
+	VLOGCompressionS2Best
+)
+
+// vlogCodecLevel is c's codec and encoder level (0: the codec's fastest,
+// 1: the middle one, 2: the strongest).
+func (c VLOGCompression) vlogCodecLevel() (CompressCodec, uint8, error) {
+	switch c {
+	case VLOGCompressionDefault:
+		return vlogDefaultCodec, 0, nil
+	case VLOGCompressionNone:
+		return CompressNone, 0, nil
+	case VLOGCompressionMinLZFastest, VLOGCompressionMinLZBalanced, VLOGCompressionMinLZSmallest:
+		return CompressMinLZFast, uint8(c - VLOGCompressionMinLZFastest), nil
+	case VLOGCompressionS2, VLOGCompressionS2Better, VLOGCompressionS2Best:
+		return CompressS2, uint8(c - VLOGCompressionS2), nil
+	}
+	return 0, 0, fmt.Errorf("flexdb: unknown VLOGCompression %d", c)
+}
+
 // vlogDefaultCodec compresses every new VLOG value with minlz level
 // Fastest, at ~1.3-8 GB/s on 256B-4KB values, decoding at ~3.3 GB/s;
 // incompressible values are stored raw. CompressS2 compressed as well
@@ -152,7 +194,10 @@ func parseVLOGHeader(hdr []byte, vp VPtr) (h vlogHeader, err error) {
 // if that makes it smaller, into arena's free capacity (arena is
 // returned extended, or replaced when full - stored bytes already handed
 // out keep the old backing array), else value itself with CompressNone.
-func vlogStore(arena, value []byte, codec CompressCodec) (newArena, stored []byte, used CompressCodec) {
+//
+// level picks codec's encoder: 0 its fastest, 1 its middle, 2 its
+// strongest (VLOGCompression).
+func vlogStore(arena, value []byte, codec CompressCodec, level uint8) (newArena, stored []byte, used CompressCodec) {
 	if len(value) > vlogMaxCompressLen || len(value) <= vlogInlineThreshold {
 		return arena, value, CompressNone
 	}
@@ -174,10 +219,24 @@ func vlogStore(arena, value []byte, codec CompressCodec) (newArena, stored []byt
 	start := len(arena)
 	var out []byte
 	if codec == CompressS2 {
-		out = s2.Encode(arena[start:], value)
+		switch level {
+		case 1:
+			out = s2.EncodeBetter(arena[start:], value)
+		case 2:
+			out = s2.EncodeBest(arena[start:], value)
+		default:
+			out = s2.Encode(arena[start:], value)
+		}
 	} else {
+		lvl := minlz.LevelFastest
+		switch level {
+		case 1:
+			lvl = minlz.LevelBalanced
+		case 2:
+			lvl = minlz.LevelSmallest
+		}
 		var err error
-		if out, err = minlz.Encode(arena[start:], value, minlz.LevelFastest); err != nil {
+		if out, err = minlz.Encode(arena[start:], value, lvl); err != nil {
 			return arena, value, CompressNone
 		}
 	}
@@ -205,11 +264,11 @@ func (vl *valueLog) storeBatch(values [][]byte) {
 	for len(vl.batchArenas) < workers {
 		vl.batchArenas = append(vl.batchArenas, nil)
 	}
-	codec := vl.codec
 	forValueChunks(values, workers, func(w, lo, hi int) {
 		arena := vl.batchArenas[w][:0]
 		for i := lo; i < hi; i++ {
-			arena, stored[i], codecs[i] = vlogStore(arena, values[i], codec)
+			c, lvl := vl.codecFor(len(values[i]))
+			arena, stored[i], codecs[i] = vlogStore(arena, values[i], c, lvl)
 			crcs[i][0], crcs[i][1] = vlogCRCs(values[i], stored[i], codecs[i])
 		}
 		if cap(arena) > vlogMaxRetainedBatchBuf {
@@ -217,6 +276,16 @@ func (vl *valueLog) storeBatch(values [][]byte) {
 		}
 		vl.batchArenas[w] = arena
 	})
+}
+
+// codecFor is the codec and level a value of n bytes is stored with:
+// none below vl.minCompress (Config.VLOGMinCompressBytes), else vl.codec
+// at vl.level.
+func (vl *valueLog) codecFor(n int) (CompressCodec, uint8) {
+	if n < vl.minCompress {
+		return CompressNone, 0
+	}
+	return vl.codec, vl.level
 }
 
 // vlogStoreBound is at most how many bytes vlogStore may use in its arena
@@ -270,7 +339,8 @@ func (vl *valueLog) packBatch(values [][]byte, hlc HLC) (bufs [][]byte, rel []in
 			// arena has room for the bound: vlogStore compresses in place.
 			var stored []byte
 			var used CompressCodec
-			arena, stored, used = vlogStore(arena, v, codec)
+			c, lvl := vl.codecFor(len(v))
+			arena, stored, used = vlogStore(arena, v, c, lvl)
 			if used == CompressNone {
 				arena = append(arena, v...)
 				stored = arena[len(arena)-len(v):]

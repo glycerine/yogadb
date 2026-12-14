@@ -1491,6 +1491,21 @@ func (k MemtableKind) String() string {
 type Config struct {
 	CacheMB uint64 // default 32 (for 32 MB)
 
+	// VLOGMinCompressBytes: values in the VLOG shorter than this are
+	// stored uncompressed. A read of a compressed value decompresses it
+	// and checks a second CRC each time, so a scan of small compressible
+	// values runs faster uncompressed (about 1.5x for 256-byte values),
+	// at the cost of their room on disk (about 2x for such values).
+	// 0: compress every value the VLOG holds that compression shrinks.
+	VLOGMinCompressBytes int
+
+	// VLOGCompression is how new VLOG values are compressed: the codec
+	// and its level (VLOGCompressionNone, VLOGCompressionMinLZFastest
+	// ... VLOGCompressionS2Best). The zero value is the default, minlz
+	// at its fastest level. Values already written keep their codec and
+	// read back whatever this says.
+	VLOGCompression VLOGCompression
+
 	// NoDisk runs the entire database in-memory using MemVFS.
 	// No files are created on disk. Useful for testing.
 	NoDisk bool
@@ -2173,6 +2188,13 @@ func openFlexEngine(path string, cfg Config, fs vfs.FS, passive bool) (*FlexDB, 
 		ff.closeWithoutCheckpoint()
 		walFD.Close()
 		return nil, fmt.Errorf("flexdb: open VLOG: %w", err)
+	}
+	vl.minCompress = cfg.VLOGMinCompressBytes
+	if vl.codec, vl.level, err = cfg.VLOGCompression.vlogCodecLevel(); err != nil {
+		vl.close()
+		ff.closeWithoutCheckpoint()
+		walFD.Close()
+		return nil, err
 	}
 	//}
 
@@ -3009,6 +3031,7 @@ func (db *FlexDB) vacuumVLOGXLocked() (*VacuumVLOGStats, error) {
 	if err != nil {
 		return stats, fmt.Errorf("vacuum: open new VLOG: %w", err)
 	}
+	newVL.minCompress, newVL.codec, newVL.level = db.vlog.minCompress, db.vlog.codec, db.vlog.level
 
 	// Walk all leaf nodes via the linked list.
 	t := db.tree
@@ -5533,6 +5556,9 @@ func (db *FlexDB) writeLockHeldDeleteAll() error {
 		vl, err := openValueLog(filepath.Join(path, "LARGE.VLOG"), fs)
 		if err != nil {
 			return fmt.Errorf("yogadb: DeleteAll: reopen VLOG: %w", err)
+		}
+		if db.vlog != nil {
+			vl.minCompress, vl.codec, vl.level = db.vlog.minCompress, db.vlog.codec, db.vlog.level
 		}
 		db.vlog = vl
 	}
