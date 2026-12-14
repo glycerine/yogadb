@@ -1273,6 +1273,28 @@ latency while a flush installs.
    per memtable costs more than the rebuilds), rebuilding it from the
    old index in order (no gain), touching index entries ahead in a
    batch (3ms of 150).
+   Those runs all checkpointed between tests, so scans read FlexSpace.
+   Without checkpoints (unified_bench's default sequence), the keys stay
+   in the memtables and a scan reads memtable rows: there prefix scan was
+   2.35M items/s against master's 6.1M. Bisected over git worktrees, it
+   fell at 50efd06 (versions in an arena; 5.2M to 3.3M) and 44d365c
+   (heads in the index only; to 2.4M): a row cost slot, index entry and
+   head version, three dependent misses, where master's costs one.
+   - 8bc40a9: each slot keeps a copy of its head (2.35M to 3.2M).
+   - 1ad3dbb: a View's memtable cursor reads with no lock, as a Get
+     does, rather than per-window under the sub-table mutex (3.6M).
+   - f020f24: each ordered entry records its slot's head and its
+     sub-table's count of head changes; while the count is unchanged
+     the cursor goes to the head directly, one miss (5.2M). The sort
+     keeps a 32-byte key type (a 40-byte one cost full scan 10%).
+   - 6514a1c: a version keeps its write's own key string, not the
+     first version's, so keys rewritten in order are laid out in order
+     (5.5M).
+   - ae193f4: the cursor copies each row once (about 3%).
+   Without checkpoints, three pairs at 6514a1c: Prefix Scan 5.4-5.6M
+   against 6.17-6.26M, Full Scan 0.82-0.84M against 0.73M, Random Read
+   1.80-1.86M against 1.89-2.13M, Batch Random and Batch Write at
+   parity.
 5. **Lower layer, Tier 1.** Interval views, `lowerMu`, no read sweeps; the
    read stripes go. Acceptance: full scan against flush. A scan running
    through a flush should no longer delay it or be delayed by it.
