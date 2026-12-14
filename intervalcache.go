@@ -684,6 +684,7 @@ func (p *intervalCachePartition) loadInterval(fce *intervalCacheEntry, anchor *d
 	fce.size = 0
 	fce.count = 0
 	if anchor.psize == 0 {
+		fce.publish() // empty, so a lock-free reader can tell (lowerHit)
 		return nil
 	}
 	itvbuf := make([]byte, anchor.psize)
