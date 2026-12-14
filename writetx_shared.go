@@ -193,7 +193,9 @@ func (tx *WriteTx) commitShared() error {
 // MEMWAL file, restarted. The old one is the spare, emptied only when
 // reused after a grace period begun after this (reuse_safe): a View that
 // loaded it reads it intact meanwhile, and finds nothing in it at its
-// snapshot.
+// snapshot, taken before it loaded it. A Get takes its snapshot after,
+// perhaps above the transaction's versions: it is told by rolledBack
+// (RollbackRead.tla).
 func (tx *WriteTx) rollbackShared() error {
 	db := tx.db
 	old := db.mt
@@ -216,6 +218,10 @@ func (tx *WriteTx) rollbackShared() error {
 	err := nm.logRestartSyncWithVersion(ts, 0)
 
 	L := &db.topMutRW
+	// Before the transaction ends and the watermark rises above its
+	// versions: a Get takes its snapshot after it has loaded the
+	// memtables (memGetIn).
+	old.rolledBack.Store(true)
 	L.sweepR()
 	db.mt = nm
 	db.publishMemSet()

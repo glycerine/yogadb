@@ -102,6 +102,15 @@ type memtable struct {
 	// immutable is set while this is the frozen memtable.
 	immutable atomic.Bool
 
+	// rolledBack: the WriteTx that filled this memtable rolled back, and
+	// the memtable was swapped out with its versions in it
+	// (rollbackShared). Set before the transaction ends, which is what
+	// raises the watermark above those versions: a reader that finds one
+	// of them at or below a watermark it read has read it after this was
+	// set, and takes the memtable as holding nothing (memGetIn). Cleared
+	// when the memtable is reused, after a grace period (takeSpare).
+	rolledBack atomic.Bool
+
 	// Progress of a chunked flush of this memtable while it is frozen:
 	// entries with keys <= flushThrough are in FlexSpace.
 	flushThrough string

@@ -5119,7 +5119,12 @@ func (db *FlexDB) memGetIn(key string, stripe uint32, mt, fz *memtable) (KV, boo
 	if !mt.empty.Load() {
 		var kv KV
 		var ok bool
-		if kv, ok, S = mt.getVis(key, vis, snap, x); ok {
+		// A caller with no read stripe loaded mt before it had a
+		// watermark to read at (getFastIn), so mt may since have been
+		// rolled back and swapped out, and the watermark raised over the
+		// rolled-back versions left in it. Then it holds nothing: the
+		// answer is below, where the transaction wrote nothing.
+		if kv, ok, S = mt.getVis(key, vis, snap, x); ok && !mt.rolledBack.Load() {
 			return kv, true
 		}
 	}

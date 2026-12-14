@@ -440,6 +440,7 @@ func (db *FlexDB) takeSpare() *memtable {
 		return nil
 	}
 	fz.immutable.Store(false)
+	fz.rolledBack.Store(false)
 	// The ordered index's array is kept too: no reader has it, the
 	// grace period being over. Emptied, so that it holds no old keys.
 	ord := fz.ord
