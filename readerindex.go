@@ -34,7 +34,7 @@ type readerIndex struct {
 }
 
 func newRidx() *btree.BTreeG[ridxItem] {
-	return btree.NewBTreeGOptions(ridxLess, btree.Options{Degree: 16, NoLocks: true})
+	return btree.NewBTreeGOptions(ridxLess, btree.Options{Degree: 64, NoLocks: true})
 }
 
 // ridxAdd records a new anchor in the writer's copy.
