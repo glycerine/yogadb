@@ -5423,7 +5423,6 @@ func (db *FlexDB) writeLockHeldDeleteRangeWithHook(beforeWrite func() error, inc
 	if db.snap != nil {
 		return db.snapshotDeleteRange(beforeWrite, includeLarge, begKey, endKey, begInclusive, endInclusive)
 	}
-	x := !db.sharedTx
 
 	// Fast path: if the range covers every key in the DB and we're
 	// including large values, reinitialize instead of iterating.
@@ -5436,40 +5435,82 @@ func (db *FlexDB) writeLockHeldDeleteRangeWithHook(beforeWrite func() error, inc
 		return 0, true, err
 	}
 
-	// Phase 1: Tombstone all non-tombstone keys in range in the memtable.
-	if !db.mt.empty.Load() {
-		// Collect keys first since writeLockHeldPut mutates the memtable.
-		var keys []string
-		db.mt.ascend(begKey, x, func(item KV) bool {
-			if !deleteRangeInBounds(item.Key, begKey, endKey, begInclusive, endInclusive) {
-				// Past endKey - stop iteration.
-				if deleteRangePastEnd(item.Key, endKey, endInclusive) {
-					return false
-				}
-				// Before begKey (exclusive match) - skip but continue.
-				return true
-			}
-			if !item.isTombstone() {
-				if !includeLarge && item.HasVPtr() {
-					return true // skip large-value keys
-				}
-				keys = append(keys, strings.Clone(item.Key))
-			}
-			return true
-		})
-		for _, key := range keys {
-			if _, err := db.writeLockHeldPutWithHook(beforeWrite, key, nil, 0, true); err != nil {
-				return n, false, err
-			}
-			n++
-		}
+	// Phase 1: Tombstone all non-tombstone keys in range in the memtables.
+	n, err = db.tombstoneMemRange(beforeWrite, includeLarge, begKey, endKey, begInclusive, endInclusive)
+	if err != nil {
+		return n, false, err
 	}
 
 	// Phase 2: Walk FlexSpace sparse index directly, decode intervals
-	// without cache, and tombstone every non-tombstone key in range.
+	// without cache, and tombstone every non-tombstone key in range
+	// that no memtable holds.
 	n2, err := db.deleteRangeFlexSpace(beforeWrite, begKey, endKey, begInclusive, endInclusive, includeLarge)
 	n += n2
 	return n, false, err
+}
+
+// tombstoneMemRange writes a tombstone for every key in the range whose
+// newest version in the memtables is live (and inline, unless
+// includeLarge), and returns how many it wrote. Empty bounds are open.
+//
+// The memtables are the active one and, below it, the frozen one: a
+// transaction that runs with readers going on begins over a frozen
+// memtable that is not installed, if viewGate was held then (by a View;
+// or by a maintenance operation or the flusher inside dbLocks.Lock,
+// waiting for the flushMu the transaction has: beginSharedTx). A key that
+// the active memtable holds is decided by its version there, any other by
+// the frozen memtable's; FlexSpace decides only the keys that neither
+// holds (memtableShadowsKeyLocked). The exclusive paths have drained the
+// frozen memtable (lockMaint), and find none.
+//
+// Caller holds the exclusive lock, or is such a transaction.
+func (db *FlexDB) tombstoneMemRange(beforeWrite func() error, includeLarge bool, begKey, endKey string, begInclusive, endInclusive bool) (n int64, err error) {
+	x := !db.sharedTx
+	// The keys are collected first: a put changes the active memtable.
+	live := func(m *memtable, decidedAbove func(key string) bool) (keys []string) {
+		m.ascend(begKey, x, func(item KV) bool {
+			if !deleteRangeInBounds(item.Key, begKey, endKey, begInclusive, endInclusive) {
+				// Past endKey: stop. Before an exclusive begKey: go on.
+				return !deleteRangePastEnd(item.Key, endKey, endInclusive)
+			}
+			if item.isTombstone() || (!includeLarge && item.HasVPtr()) {
+				return true
+			}
+			if decidedAbove != nil && decidedAbove(item.Key) {
+				return true
+			}
+			keys = append(keys, strings.Clone(item.Key))
+			return true
+		})
+		return keys
+	}
+	put := func(keys []string) error {
+		for _, key := range keys {
+			if _, err := db.writeLockHeldPutWithHook(beforeWrite, key, nil, 0, true); err != nil {
+				return err
+			}
+			n++
+		}
+		return nil
+	}
+	if !db.mt.empty.Load() {
+		if err = put(live(db.mt, nil)); err != nil {
+			return n, err
+		}
+	}
+	if fz := db.frozen; fz != nil {
+		// After the active memtable's keys: those it now holds a
+		// tombstone for are among the keys it decides.
+		inActive := func(key string) bool {
+			if db.mt.empty.Load() {
+				return false
+			}
+			_, ok := db.mt.get(key, x)
+			return ok
+		}
+		err = put(live(fz, inActive))
+	}
+	return n, err
 }
 
 // Clear deletes all keys in the database.
@@ -5533,27 +5574,15 @@ func (db *FlexDB) writeLockHeldClearWithHook(beforeWrite func() error, includeLa
 		err := db.writeLockHeldDeleteAll()
 		return true, err
 	}
-	x := !db.sharedTx
-
 	// !includeLarge: must iterate and tombstone only small-value keys.
 
-	// Phase 1: Tombstone small-value keys in the memtable.
-	if !db.mt.empty.Load() {
-		var keys []string
-		db.mt.scan(x, func(item KV) bool {
-			if !item.isTombstone() && !item.HasVPtr() {
-				keys = append(keys, strings.Clone(item.Key))
-			}
-			return true
-		})
-		for _, key := range keys {
-			if _, err := db.writeLockHeldPutWithHook(beforeWrite, key, nil, 0, true); err != nil {
-				return false, err
-			}
-		}
+	// Phase 1: Tombstone small-value keys in the memtables.
+	if _, err := db.tombstoneMemRange(beforeWrite, false, "", "", true, true); err != nil {
+		return false, err
 	}
 
-	// Phase 2: Walk FlexSpace and tombstone small-value keys.
+	// Phase 2: Walk FlexSpace and tombstone the small-value keys that
+	// no memtable holds.
 	_, err = db.deleteRangeFlexSpaceClearSmall(beforeWrite)
 	return false, err
 }
@@ -6000,11 +6029,13 @@ func (db *FlexDB) deleteRangeFlexSpaceClearSmall(beforeWrite func() error) (int6
 	}
 }
 
+// memtableShadowsKeyLocked reports whether a memtable holds a version of
+// key, a tombstone included: the active one, or the frozen one that a
+// transaction running with readers going on may have below it
+// (tombstoneMemRange). The key's version in FlexSpace is then not its
+// newest, and decides nothing.
 func (db *FlexDB) memtableShadowsKeyLocked(key string, x bool) bool {
-	if db.mt.empty.Load() {
-		return false
-	}
-	_, ok := db.mt.get(key, x)
+	_, ok := db.memGet(key, x)
 	return ok
 }
 

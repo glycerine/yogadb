@@ -769,6 +769,10 @@ func (h *apiFuzzHarness) beginUpdateManual() {
 		apiFuzzFatalIfNotQuota(h.t, err, "BeginUpdate")
 		return
 	}
+	// A check that fails below ends the goroutine with the transaction
+	// open; the Close that apiFuzzRun defers would then wait for it for
+	// ever. A no-op once the transaction has ended.
+	defer tx.Rollback()
 	ops := h.randomOps(1+h.rng.Intn(8), false)
 	pending := apiFuzzCloneModel(h.model)
 	rollbackBaseline := h.model
@@ -820,6 +824,9 @@ func (h *apiFuzzHarness) crashTransactionAtomicity() {
 		apiFuzzFatalIfNotQuota(h.t, err, "BeginUpdate crash probe")
 		return
 	}
+	// As in beginUpdateManual: whichever transaction a failed check
+	// leaves open is rolled back, so that Close does not wait for it.
+	defer func() { _ = tx.Rollback() }()
 	h.applyTxOps(tx, after, ops, true)
 	h.exerciseWriteTxReaders(tx, after)
 

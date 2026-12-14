@@ -313,7 +313,13 @@ in the sense of the model: a long `applying` phase over many keys.
 1. **Begin.** Flush as the flusher does, writers running. Then take
    `flushMu`, stop the writers, and flush what came in meanwhile (rotate,
    grace period, install), so the active memtable is empty. Reserve on
-   stripe 0's slot.
+   stripe 0's slot. If `viewGate` is held at the time, the transaction
+   does not wait for a grace period, which may be waiting for the
+   caller's own View: it rotates and leaves the frozen memtable to be
+   installed after it. `viewGate` is held by an open View, and also by a
+   maintenance operation or the flusher inside `Lock`, waiting for the
+   `flushMu` that the transaction has. So a transaction may run over
+   three layers: its active memtable, a frozen one, FlexSpace.
 2. **Body.** Its writes go into the active memtable under the sub-table
    locks, each with its own HLC, all above the watermark, which nothing
    raises while the writers are stopped and the flusher is out. Its reads
@@ -321,7 +327,9 @@ in the sense of the model: a long `applying` phase over many keys.
    change under it (`flushMu`). The memtable may grow past its cap: a flush
    would make part of the transaction durable on its own. DeleteRange and
    Clear tombstone key by key (the reinitializing fast path needs the
-   database to itself).
+   database to itself). A key's newest version decides whether it gets a
+   tombstone: the one in the active memtable, else the one in the frozen
+   memtable, else the one in FlexSpace (`tombstoneMemRange`).
 3. **Commit.** Append the COMMIT record, fsync the MEMWAL, clear the
    reservation; resuming the writers raises the watermark to the clock, so
    every reader that starts after Commit returns sees all of it.
