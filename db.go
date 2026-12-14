@@ -3287,6 +3287,10 @@ func (db *FlexDB) vacuumVLOGXLocked() (*VacuumVLOGStats, error) {
 		return stats, fmt.Errorf("vacuum: reopen: %w", err)
 	}
 
+	if err := db.restampMemWalXLocked(); err != nil {
+		return stats, fmt.Errorf("vacuum: %w", err)
+	}
+
 	stats.NewVLOGSize = db.vlog.size()
 	stats.BytesReclaimed = stats.OldVLOGSize - stats.NewVLOGSize
 
@@ -3481,6 +3485,27 @@ func (db *FlexDB) VacuumKV() (*VacuumKVStats, error) {
 	return db.vacuumKVLocked()
 }
 
+// restampMemWalXLocked starts a new generation of the active MEMWAL,
+// stamped with the FlexTree's version as it is now, after a FlexTree
+// checkpoint that was not part of a flush of the memtable (a vacuum's).
+// Without the redo log, recovery skips a MEMWAL whose header carries a
+// tree version below the checkpoint's: its records are then taken to be
+// in that checkpoint (recoverLocked). So a header left as the Sync before
+// the vacuum wrote it made recovery skip everything written from the
+// vacuum to the next Sync or rotation
+// (TestRecovery_CommitAfterVacuumSurvivesCrash). Caller holds the
+// exclusive lock; the memtable is empty and so is its MEMWAL.
+func (db *FlexDB) restampMemWalXLocked() error {
+	if !db.mt.empty.Load() {
+		panicf("flexdb: restampMemWalXLocked with writes in the memtable")
+	}
+	ts := uint64(time.Now().UnixNano())
+	if err := db.mt.logRestartSyncWithVersion(ts, db.ff.tree.PersistentVersion); err != nil {
+		return fmt.Errorf("restart memwal: %w", err)
+	}
+	return nil
+}
+
 func (db *FlexDB) vacuumKVLocked() (*VacuumKVStats, error) {
 	if db.snap != nil {
 		return nil, ErrSnapshotActive
@@ -3658,7 +3683,15 @@ func (db *FlexDB) vacuumKVLocked() (*VacuumKVStats, error) {
 	if err := db.vfs.Rename(vacuumPath, dataPath); err != nil { // oldpath, newpath
 		return stats, fmt.Errorf("vacuumkv: rename: %w", err)
 	}
-	db.dirSyncNeeded = true
+	// The rename is made durable now, before the FlexTree checkpoint
+	// below, which describes the new file. Left to the next Sync, a
+	// crash after VacuumKV returned found the new tree over the old
+	// file: every interval unreadable
+	// (TestRecovery_VacuumKVSurvivesCrash). A crash between this and
+	// the checkpoint still leaves the old tree over the new file.
+	if err := syncDir(db.vfs, ff.Path); err != nil {
+		return stats, fmt.Errorf("vacuumkv: sync directory after rename: %w", err)
+	}
 	//newFD2, err := db.vfs.OpenFile(dataPath, os.O_RDWR, 0644)
 	newFD2, err := db.vfs.OpenReadWrite(dataPath, vfs.WriteCategoryUnspecified)
 
@@ -3747,6 +3780,10 @@ func (db *FlexDB) vacuumKVLocked() (*VacuumKVStats, error) {
 	// is destroyed and replaced.
 	db.cache.destroyAll()
 	db.rebuildAnchorsFromTags(true)
+
+	if err := db.restampMemWalXLocked(); err != nil {
+		return stats, fmt.Errorf("vacuumkv: %w", err)
+	}
 
 	stats.NewFileSize = int64(writeOffset)
 	stats.BytesReclaimed = stats.OldFileSize - stats.NewFileSize
