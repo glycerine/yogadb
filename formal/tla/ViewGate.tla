@@ -1,58 +1,94 @@
 ------------------------------ MODULE ViewGate ------------------------------
 (***************************************************************************)
 (* The top of the lock order as the code has it since MVCC.md step 3c     *)
-(* (locks.go): the turnstile viewTurn, viewMu with viewCount, viewGate,   *)
-(* flushMu with flushWaiting, flushAwaited and the flusher's yield, and   *)
-(* writeMu with the write-stripe sweep.                                    *)
+(* (locks.go), for a memtable that Views read at a snapshot               *)
+(* (viewStopsWriters false, the default): the turnstile viewTurn, viewMu  *)
+(* with viewCount, viewGate, flushMu with flushWaiting, flushAwaited and  *)
+(* the yield of whoever is flushing, writeMu with the write-stripe sweep, *)
+(* and the grace period that a frozen memtable's install waits for.       *)
 (*                                                                         *)
 (* MVCC.tla models the design of MVCC.md section 2, which removed the     *)
 (* turnstile and the view group: there maintenance sets a flag and        *)
 (* readers back out. The code kept them (step 3c: "it keeps the exclusion *)
-(* a lock"), and until this module nothing modelled what it kept. Three   *)
-(* bugs lived there:                                                       *)
+(* a lock"), and until this module nothing modelled what it kept.         *)
+(* GraceYield.tla has the grace period's yield, with one flusher and      *)
+(* nobody else at flushMu. Each constant below is a bug that lived in the *)
+(* gap; the value given is the bug, the other one is the code now.        *)
 (*                                                                         *)
-(*   IdleTickExclusive. The flusher took the exclusive lock on every tick *)
-(*   that found nothing to rotate (db.go doFlush, from cd419e7 to         *)
-(*   8f0f57b). Lock holds the turnstile while it waits for viewGate, so   *)
-(*   with one View open no View opened and no Batch committed until that  *)
-(*   View closed. Parked there it also held viewGate with no View open    *)
-(*   and no maintenance to do, which a WriteTx's begin takes for a View   *)
-(*   (viewsOpen is a TryLock of viewGate): the transaction then began     *)
-(*   over a frozen memtable (TxRange.tla has what that broke).            *)
+(*   IdleTickExclusive = TRUE. The flusher took the exclusive lock on     *)
+(*   every tick that found nothing to rotate (cd419e7 to 8f0f57b; in      *)
+(*   snapshot mode until 7fd0427). Lock holds the turnstile while it      *)
+(*   waits for viewGate, so with one View open no View opened until that  *)
+(*   one closed. Parked there it held viewGate with no View open and no   *)
+(*   maintenance to do, which a WriteTx's begin takes for a View          *)
+(*   (viewsOpen is a TryLock of viewGate): the transaction began over a   *)
+(*   frozen memtable (TxRange.tla has what that broke).                   *)
 (*                                                                         *)
-(*   WritersHoldTurn. Rule T1 of NEW_LOCKING.md: a Put that waits for a   *)
-(*   write stripe, and an operation that waits for writeMu, holds the     *)
-(*   turnstile while it waits. Right when a view group stopped the        *)
-(*   writers. Under MVCC it made every View wait for whoever the writer   *)
-(*   waited for: a WriteTx, for its whole length.                         *)
+(*   WritersHoldTurn = TRUE. Rule T1 of NEW_LOCKING.md: a Put that waits  *)
+(*   for a write stripe, and an operation that waits for writeMu, holds   *)
+(*   the turnstile while it waits. Right when a view group stopped the    *)
+(*   writers. Here it made every View wait for whoever the writer waited  *)
+(*   for: a WriteTx, for its whole length (fixed in 1e9974c).             *)
 (*                                                                         *)
-(* TRUE in either constant is the bug; FALSE is the code now. A third     *)
-(* switch, MaintHoldsTurn, is the turnstile's remaining use: FALSE lets   *)
-(* Views that keep joining hold maintenance off for ever.                 *)
+(*   WaiterCountsFirst = FALSE. A WriteTx begun with a View open takes    *)
+(*   flushMu as a waiter, counted in flushAwaited, and whoever is waiting *)
+(*   out that View in a grace period lets it in. It counted itself only   *)
+(*   after flushWaiting cleared, and a second caller of lockFlush (a      *)
+(*   Sync) queued behind the grace period keeps flushWaiting set: an      *)
+(*   Update inside a View waited for its own View (fixed in 429866a).     *)
+(*                                                                         *)
+(*   TxWaitsGrace = TRUE. A WriteTx's begin, told no View was open,       *)
+(*   installed what it found or made frozen after a grace period it       *)
+(*   waited for (flushGrace), holding flushMu and with the writers        *)
+(*   stopped. A View opened since it asked is a reader that grace period  *)
+(*   waits for (429866a).                                                 *)
+(*                                                                         *)
+(*   SpareWaitsGrace = TRUE. Sync's swapToSpare waited out a grace period *)
+(*   holding flushMu, with no yield (429866a).                            *)
+(*                                                                         *)
+(*   EmptyNeedsGrace = TRUE. The empty memtable that swapToSpare rotates  *)
+(*   was dropped only after a grace period, which there is nothing for    *)
+(*   (73a35da).                                                           *)
+(*                                                                         *)
+(*   SyncNeedsRotation = TRUE. Sync waited for a rotation after its call. *)
+(*   If a maintenance operation flushed the memtable in place first, no   *)
+(*   rotation came, and Sync did not return (73a35da).                    *)
+(*                                                                         *)
+(* MaintHoldsTurn is the turnstile's remaining use: FALSE lets Views that *)
+(* keep joining hold maintenance off for ever. TxMayNeedX = TRUE admits   *)
+(* the states in which a WriteTx needs the exclusive lock (sharedTxOK     *)
+(* false): inside a View it then waits for that View, a limit of the      *)
+(* design that ViewGate_Known_txexclusive.cfg states.                     *)
 (*                                                                         *)
 (* Threads: Views (open, stay open as long as the caller likes, close),   *)
-(* writers (Put), stoppers (Batch commit, ordered Find, LenExact: stop    *)
-(* the writers), maintenance operations (dbLocks.Lock), WriteTxs          *)
-(* (beginSharedTx to its end) and the flusher (doFlush: rotate, install   *)
-(* with its yield, the tick that finds nothing, and the states in which   *)
-(* it flushes under the exclusive lock). The write stripes are the        *)
-(* abstract lock that StripedLock.tla implements; the read stripes, the   *)
-(* grace period (GraceYield.tla, MVCC.tla) and the data (MVCC.tla,        *)
-(* TxRange.tla) are not here: active and frozen say only whether each     *)
-(* memtable holds anything.                                                *)
+(* writers (Put), stoppers (Batch commit, LenExact: stop the writers),    *)
+(* maintenance operations (dbLocks.Lock), WriteTxs (beginSharedTx to      *)
+(* endSharedTx), flushers (doFlush on a tick) and Syncs (syncShared).     *)
+(* doFlush is run by all of the last three. The write stripes are the     *)
+(* abstract lock that StripedLock.tla implements. Not here: the read      *)
+(* stripes and the fast gate, and the data (MVCC.tla, TxRange.tla):       *)
+(* active and frozen say only whether each memtable holds anything.       *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
-CONSTANTS Views, Writers, Stoppers, Maints, Txs, F, Group, None,
+CONSTANTS Views, Writers, Stoppers, Maints, Txs, Flushers, Syncers, Group, None,
           IdleTickExclusive,   \* a tick that finds nothing to flush takes the exclusive lock
           WritersHoldTurn,     \* a waiting writer or stopper holds the turnstile (T1)
           MaintHoldsTurn,      \* Lock holds the turnstile while it waits for viewGate
-          FlusherMayNeedX      \* the database may be in a state that keeps the exclusive
-                               \* path (a snapshot, a memtable that cannot rotate,
-                               \* an auto-vacuum that is due): doFlushExclusive has work
+          FlusherMayNeedX,     \* the database may be in a state that keeps the exclusive
+                               \* path (a snapshot's root to publish, a memtable that
+                               \* cannot rotate, an auto-vacuum that is due)
+          TxMayNeedX,          \* a WriteTx may find that it needs the exclusive lock
+          WritersAdvanceGrace, \* the writers' reclaim starts and ends grace periods too
+          WaiterCountsFirst,   \* lockFlushWaiter counts itself before it waits for flushWaiting
+          TxWaitsGrace,        \* a WriteTx that saw no View waits out a grace period, writers stopped
+          SpareWaitsGrace,     \* swapToSpare waits out a grace period holding flushMu
+          EmptyNeedsGrace,     \* an empty frozen memtable is dropped only after a grace period
+          SyncNeedsRotation    \* Sync is done only after a rotation
 
-Xers  == Maints \cup {F}                       \* callers of dbLocks.Lock
-Procs == Views \cup Writers \cup Stoppers \cup Maints \cup Txs \cup {F}
+DoFl  == Flushers \cup Syncers \cup Txs        \* callers of doFlush
+Xers  == Maints \cup DoFl                      \* callers of dbLocks.Lock
+Procs == Views \cup Writers \cup Stoppers \cup Maints \cup Txs \cup Flushers \cup Syncers
 
 VARIABLES
   pc,
@@ -63,19 +99,42 @@ VARIABLES
   fmu,       \* flushMu's holder
   wmu,       \* writeMu's holder, who also sweeps the write stripes
   wh,        \* writers holding a write stripe
-  fwaiting,  \* flushWaiting
+  fwaiting,  \* flushWaiting: one flag, set by every caller of lockFlush
   fawaited,  \* flushAwaited
-  yielding,  \* the flusher let flushMu go and waits for a waiter to be admitted
+  yielders,  \* in yieldFlush: flushMu let go, waiting for flushAdmits to move
   active,    \* the active memtable holds writes
   frozen,    \* there is a frozen memtable
-  fx,        \* this pass of the flusher has work for the exclusive lock
-  txv,       \* [tx -> what viewsOpen() told it]
-  txidle     \* [tx -> viewGate was then held by a flusher with nothing to do] (ghost)
+  gOn,       \* mvcc.graceOn: a grace period is in progress
+  gSet,      \* the readers it waits for: the Views open when the epoch flipped
+  gAfter,    \* it began after the frozen memtable's rotation
+  gdone,     \* doneE > frozenE, or frozenGraced: the frozen memtable may be installed
+  rotOpen,   \* (ghost) the Views open at the frozen memtable's rotation, still open
+  g2bad,     \* (ghost) a frozen memtable was installed under one of them
+  fx,        \* [DoFl -> this pass of doFlush has work for the exclusive lock]
+  tex,       \* [Txs -> it runs with the exclusive lock (sharedTxOK was false)]
+  txw,       \* [Txs -> it takes flushMu as a waiter: viewsOpen() said yes once]
+  txv,       \* [Txs -> what viewsOpen() told it, the second time]
+  tsaw,      \* [Txs -> who held viewGate then] (ghost)
+  tbusy,     \* [Txs -> a memtable held something when it looked]
+  tph,       \* [Txs -> "peek" | "lock": which of its two acquisitions of flushMu]
+  need,      \* [Syncers -> the active memtable it started with has yet to rotate]
+  swapped,   \* [Syncers -> its swapToSpare rotated]
+  sold,      \* [Syncers -> the Views that swapToSpare's grace period waits for]
+  ydata      \* [Syncers -> where what was written before it still is] (ghost): "A", "F"
 
-vars == <<pc, turn, vmu, vcount, gate, fmu, wmu, wh, fwaiting, fawaited, yielding,
-          active, frozen, fx, txv, txidle>>
+L1 == <<turn, vmu, vcount, gate>>
+L2 == <<fmu, wmu, wh>>
+L3 == <<fwaiting, fawaited, yielders>>
+M  == <<active, frozen>>
+GV == <<gOn, gSet, gAfter, gdone, rotOpen, g2bad>>
+TXa == <<fx, tex>>
+TXb == <<txw, txv, tsaw, tbusy, tph>>
+SY == <<need, swapped, sold, ydata>>
+vars == <<pc, L1, L2, L3, M, GV, TXa, TXb, SY>>
 
 Rel(p, l) == IF l = p THEN None ELSE l
+Open == {v \in Views : pc[v] = "v_open"}      \* the registered Views
+Goto(p, l) == pc' = [pc EXCEPT ![p] = l]
 
 Init ==
   /\ pc = [p \in Procs |->
@@ -83,61 +142,132 @@ Init ==
             ELSE IF p \in Writers THEN "w_idle"
             ELSE IF p \in Stoppers THEN "s_idle"
             ELSE IF p \in Maints THEN "m_idle"
-            ELSE IF p \in Txs THEN "t_idle" ELSE "f_idle"]
+            ELSE IF p \in Txs THEN "t_idle"
+            ELSE IF p \in Syncers THEN "y_idle" ELSE "f_idle"]
   /\ turn = None /\ vmu = None /\ vcount = 0 /\ gate = None
   /\ fmu = None /\ wmu = None /\ wh = {}
-  /\ fwaiting = FALSE /\ fawaited = 0 /\ yielding = FALSE
-  /\ active = FALSE /\ frozen = FALSE /\ fx = FALSE
-  /\ txv = [t \in Txs |-> FALSE] /\ txidle = [t \in Txs |-> FALSE]
+  /\ fwaiting = FALSE /\ fawaited = 0 /\ yielders = {}
+  /\ active = FALSE /\ frozen = FALSE
+  /\ gOn = FALSE /\ gSet = {} /\ gAfter = FALSE /\ gdone = FALSE
+  /\ rotOpen = {} /\ g2bad = FALSE
+  /\ fx = [p \in DoFl |-> FALSE] /\ tex = [t \in Txs |-> FALSE]
+  /\ txw = [t \in Txs |-> FALSE] /\ txv = [t \in Txs |-> FALSE]
+  /\ tsaw = [t \in Txs |-> "none"] /\ tbusy = [t \in Txs |-> FALSE]
+  /\ tph = [t \in Txs |-> "peek"]
+  /\ need = [y \in Syncers |-> FALSE] /\ swapped = [y \in Syncers |-> FALSE]
+  /\ sold = [y \in Syncers |-> {}] /\ ydata = [y \in Syncers |-> {}]
 
-Goto(p, l) == pc' = [pc EXCEPT ![p] = l]
+-----------------------------------------------------------------------------
+(* The grace period (mvcc.go). A reader registers in the current epoch's   *)
+(* parity; a grace period begins when the epoch flips and ends when the    *)
+(* readers of the old parity are gone. A frozen memtable may be installed  *)
+(* once a grace period that began after its rotation has ended             *)
+(* (graceEndedSince(frozenE)): no reader is left that may read FlexSpace   *)
+(* at a snapshot below its versions (G2).                                   *)
+
+GEnd  == gOn /\ gSet = {}                     \* the one in progress has drained
+GFlip == ~gdone /\ ~(GEnd /\ gAfter) /\ (~gOn \/ GEnd)
+
+\* graceEndedSince(frozenE): its answer, and what it leaves.
+PollDone  == gdone \/ (GEnd /\ gAfter) \/ (GFlip /\ Open = {})
+PollOn    == IF gdone THEN gOn ELSE IF GFlip THEN Open # {} ELSE gOn /\ ~GEnd
+PollSet   == IF gdone THEN gSet ELSE IF GFlip THEN Open ELSE gSet
+PollAfter == IF gdone THEN gAfter ELSE IF GFlip THEN Open # {} ELSE gAfter /\ ~GEnd
+
+\* It said no.
+PollKeep ==
+  /\ gOn' = PollOn /\ gSet' = PollSet /\ gAfter' = PollAfter /\ gdone' = PollDone
+  /\ UNCHANGED <<rotOpen, g2bad>>
+
+\* It said yes, and the frozen memtable is installed and dropped.
+PollInstall ==
+  /\ gOn' = PollOn /\ gSet' = PollSet /\ gAfter' = FALSE /\ gdone' = FALSE
+  /\ rotOpen' = {} /\ g2bad' = (g2bad \/ rotOpen # {})
+  /\ frozen' = FALSE
+  /\ ydata' = [y \in Syncers |-> ydata[y] \ {"F"}]
+
+\* A rotation: the active memtable becomes the frozen one. Every Sync
+\* that waited for one has it (db.rotations).
+Rot(empty) ==
+  /\ frozen' = TRUE /\ active' = FALSE
+  /\ gdone' = (empty /\ ~EmptyNeedsGrace) /\ gAfter' = FALSE
+  /\ rotOpen' = (IF empty THEN {} ELSE Open)
+  /\ UNCHANGED <<gOn, gSet, g2bad>>
+  /\ need' = [y \in Syncers |-> FALSE]
+  /\ ydata' = [y \in Syncers |->
+                 IF "A" \in ydata[y] THEN (ydata[y] \ {"A"}) \cup {"F"} ELSE ydata[y]]
+
+\* With the exclusive lock: both memtables are flushed where they are,
+\* with no rotation and no grace period (no reader is left).
+FlushInPlace(a) ==
+  /\ frozen' = FALSE /\ active' = a
+  /\ gdone' = FALSE /\ gAfter' = FALSE /\ rotOpen' = {}
+  /\ UNCHANGED <<gOn, gSet, g2bad>>
+  /\ ydata' = [y \in Syncers |-> IF a THEN ydata[y] \ {"F"} ELSE {}]
+
+\* The writers' reclaim (advanceGrace): it ends a grace period that has
+\* drained, and begins one.
+GAdvance ==
+  /\ WritersAdvanceGrace
+  /\ \/ /\ gOn /\ gSet = {}
+        /\ gOn' = FALSE /\ gdone' = (gdone \/ gAfter) /\ gAfter' = FALSE
+        /\ UNCHANGED gSet
+     \/ /\ ~gOn
+        /\ gOn' = (Open # {}) /\ gSet' = Open
+        /\ gAfter' = (frozen /\ ~gdone /\ Open # {})
+        /\ gdone' = (gdone \/ (frozen /\ Open = {}))
+  /\ UNCHANGED <<rotOpen, g2bad, pc, L1, L2, L3, M, TXa, TXb, SY>>
 
 -----------------------------------------------------------------------------
 (* Views: lockView, unlockView. A View passes the turnstile; the first one *)
 (* in takes viewGate for the group, holding viewMu while it waits for it.  *)
+(* Open, it is a registered reader until it closes.                        *)
 
 VStart(v) ==
   /\ pc[v] = "v_idle" /\ Goto(v, "v_turn")
-  /\ UNCHANGED <<turn, vmu, vcount, gate, fmu, wmu, wh, fwaiting, fawaited, yielding, active, frozen, fx, txv, txidle>>
+  /\ UNCHANGED <<L1, L2, L3, M, GV, TXa, TXb, SY>>
 
 VTurn(v) ==
   /\ pc[v] = "v_turn" /\ turn = None /\ Goto(v, "v_mu")
-  /\ UNCHANGED <<turn, vmu, vcount, gate, fmu, wmu, wh, fwaiting, fawaited, yielding, active, frozen, fx, txv, txidle>>
+  /\ UNCHANGED <<L1, L2, L3, M, GV, TXa, TXb, SY>>
 
 VMu(v) ==
   /\ pc[v] = "v_mu" /\ vmu = None
   /\ vmu' = v /\ Goto(v, "v_cnt")
-  /\ UNCHANGED <<turn, vcount, gate, fmu, wmu, wh, fwaiting, fawaited, yielding, active, frozen, fx, txv, txidle>>
+  /\ UNCHANGED <<turn, vcount, gate, L2, L3, M, GV, TXa, TXb, SY>>
 
 VCnt(v) ==
   /\ pc[v] = "v_cnt"
   /\ IF vcount > 0
        THEN /\ vcount' = vcount + 1 /\ vmu' = None /\ Goto(v, "v_open")
        ELSE /\ Goto(v, "v_gate") /\ UNCHANGED <<vcount, vmu>>
-  /\ UNCHANGED <<turn, gate, fmu, wmu, wh, fwaiting, fawaited, yielding, active, frozen, fx, txv, txidle>>
+  /\ UNCHANGED <<turn, gate, L2, L3, M, GV, TXa, TXb, SY>>
 
 VGate(v) ==
   /\ pc[v] = "v_gate" /\ gate = None
   /\ gate' = Group /\ vcount' = 1 /\ vmu' = None /\ Goto(v, "v_open")
-  /\ UNCHANGED <<turn, fmu, wmu, wh, fwaiting, fawaited, yielding, active, frozen, fx, txv, txidle>>
+  /\ UNCHANGED <<turn, L2, L3, M, GV, TXa, TXb, SY>>
 
 \* The caller's fn returns, or its ReadOnlyTx is closed: when it likes.
+\* Its registration ends (ReadOnlyTx.end).
 VClose(v) ==
   /\ pc[v] = "v_open" /\ Goto(v, "v_xmu")
-  /\ UNCHANGED <<turn, vmu, vcount, gate, fmu, wmu, wh, fwaiting, fawaited, yielding, active, frozen, fx, txv, txidle>>
+  /\ gSet' = gSet \ {v} /\ rotOpen' = rotOpen \ {v}
+  /\ sold' = [y \in Syncers |-> sold[y] \ {v}]
+  /\ UNCHANGED <<L1, L2, L3, M, gOn, gAfter, gdone, g2bad, TXa, TXb, need, swapped, ydata>>
 
 \* Rule L5: it waits for viewMu while the group holds viewGate.
 VExitMu(v) ==
   /\ pc[v] = "v_xmu" /\ vmu = None
   /\ vmu' = v /\ Goto(v, "v_xcnt")
-  /\ UNCHANGED <<turn, vcount, gate, fmu, wmu, wh, fwaiting, fawaited, yielding, active, frozen, fx, txv, txidle>>
+  /\ UNCHANGED <<turn, vcount, gate, L2, L3, M, GV, TXa, TXb, SY>>
 
 VExit(v) ==
   /\ pc[v] = "v_xcnt"
   /\ vcount' = vcount - 1
   /\ gate' = IF vcount = 1 THEN None ELSE gate
   /\ vmu' = None /\ Goto(v, "v_idle")
-  /\ UNCHANGED <<turn, fmu, wmu, wh, fwaiting, fawaited, yielding, active, frozen, fx, txv, txidle>>
+  /\ UNCHANGED <<turn, L2, L3, M, GV, TXa, TXb, SY>>
 
 \* Every step of a View but the two its caller decides on.
 VMove(v) == VTurn(v) \/ VMu(v) \/ VCnt(v) \/ VGate(v) \/ VExitMu(v) \/ VExit(v)
@@ -152,268 +282,482 @@ WStart(w) ==
   /\ IF wmu = None
        THEN /\ wh' = wh \cup {w} /\ Goto(w, "w_write")
        ELSE /\ Goto(w, IF WritersHoldTurn THEN "w_turn" ELSE "w_gate") /\ UNCHANGED wh
-  /\ UNCHANGED <<turn, vmu, vcount, gate, fmu, wmu, fwaiting, fawaited, yielding, active, frozen, fx, txv, txidle>>
+  /\ UNCHANGED <<L1, fmu, wmu, L3, M, GV, TXa, TXb, SY>>
 
 WTurn(w) ==
   /\ pc[w] = "w_turn" /\ turn = None
   /\ turn' = w /\ Goto(w, "w_gate")
-  /\ UNCHANGED <<vmu, vcount, gate, fmu, wmu, wh, fwaiting, fawaited, yielding, active, frozen, fx, txv, txidle>>
+  /\ UNCHANGED <<vmu, vcount, gate, L2, L3, M, GV, TXa, TXb, SY>>
 
 WGate(w) ==
   /\ pc[w] = "w_gate" /\ wmu = None
   /\ wh' = wh \cup {w} /\ turn' = Rel(w, turn) /\ Goto(w, "w_write")
-  /\ UNCHANGED <<vmu, vcount, gate, fmu, wmu, fwaiting, fawaited, yielding, active, frozen, fx, txv, txidle>>
+  /\ UNCHANGED <<vmu, vcount, gate, fmu, wmu, L3, M, GV, TXa, TXb, SY>>
 
 WWrite(w) ==
   /\ pc[w] = "w_write"
   /\ active' = TRUE /\ wh' = wh \ {w} /\ Goto(w, "w_idle")
-  /\ UNCHANGED <<turn, vmu, vcount, gate, fmu, wmu, fwaiting, fawaited, yielding, frozen, fx, txv, txidle>>
+  /\ UNCHANGED <<L1, fmu, wmu, L3, frozen, GV, TXa, TXb, SY>>
 
 WMove(w) == WTurn(w) \/ WGate(w) \/ WWrite(w)
 WriterNext(w) == WStart(w) \/ WMove(w)
 
 -----------------------------------------------------------------------------
-(* Stoppers: stopWriters (Batch commit, ordered Find, LenExact).           *)
+(* Stoppers: stopWriters (Batch commit, LenExact).                         *)
 
 SStart(s) ==
   /\ pc[s] = "s_idle" /\ Goto(s, IF WritersHoldTurn THEN "s_turn" ELSE "s_wmu")
-  /\ UNCHANGED <<turn, vmu, vcount, gate, fmu, wmu, wh, fwaiting, fawaited, yielding, active, frozen, fx, txv, txidle>>
+  /\ UNCHANGED <<L1, L2, L3, M, GV, TXa, TXb, SY>>
 
 STurn(s) ==
   /\ pc[s] = "s_turn" /\ turn = None
   /\ turn' = s /\ Goto(s, "s_wmu")
-  /\ UNCHANGED <<vmu, vcount, gate, fmu, wmu, wh, fwaiting, fawaited, yielding, active, frozen, fx, txv, txidle>>
+  /\ UNCHANGED <<vmu, vcount, gate, L2, L3, M, GV, TXa, TXb, SY>>
 
 SWmu(s) ==
   /\ pc[s] = "s_wmu" /\ wmu = None
   /\ wmu' = s /\ turn' = Rel(s, turn) /\ Goto(s, "s_wait")
-  /\ UNCHANGED <<vmu, vcount, gate, fmu, wh, fwaiting, fawaited, yielding, active, frozen, fx, txv, txidle>>
+  /\ UNCHANGED <<vmu, vcount, gate, fmu, wh, L3, M, GV, TXa, TXb, SY>>
 
 SWait(s) ==
   /\ pc[s] = "s_wait" /\ wh = {} /\ Goto(s, "s_work")
-  /\ UNCHANGED <<turn, vmu, vcount, gate, fmu, wmu, wh, fwaiting, fawaited, yielding, active, frozen, fx, txv, txidle>>
+  /\ UNCHANGED <<L1, L2, L3, M, GV, TXa, TXb, SY>>
 
-\* A Batch commit writes; a Find or a Len does not.
+\* A Batch commit writes; a Len does not.
 SWork(s) ==
   /\ pc[s] = "s_work"
   /\ active' \in {active, TRUE}
   /\ wmu' = None /\ Goto(s, "s_idle")
-  /\ UNCHANGED <<turn, vmu, vcount, gate, fmu, wh, fwaiting, fawaited, yielding, frozen, fx, txv, txidle>>
+  /\ UNCHANGED <<L1, fmu, wh, L3, frozen, GV, TXa, TXb, SY>>
 
 SMove(s) == STurn(s) \/ SWmu(s) \/ SWait(s) \/ SWork(s)
 StopperNext(s) == SStart(s) \/ SMove(s)
 
 -----------------------------------------------------------------------------
-(* dbLocks.Lock, for a maintenance operation and for the flusher's         *)
-(* exclusive path. It holds the turnstile from before viewGate until it    *)
-(* has flushMu once, and tries flushMu again, keeping viewGate, whenever   *)
-(* it finds flushWaiting set.                                               *)
+(* dbLocks.Lock, for a maintenance operation, for doFlush's exclusive path *)
+(* and for a WriteTx that needs everyone out. It holds the turnstile from  *)
+(* before viewGate until it has flushMu once, and tries flushMu again,     *)
+(* keeping viewGate, whenever it finds flushWaiting set.                   *)
 
 XWnf(p) ==
   /\ pc[p] = "x_wnf" /\ ~fwaiting
   /\ Goto(p, IF gate = p THEN "x_await" ELSE IF MaintHoldsTurn THEN "x_turn" ELSE "x_gate")
-  /\ UNCHANGED <<turn, vmu, vcount, gate, fmu, wmu, wh, fwaiting, fawaited, yielding, active, frozen, fx, txv, txidle>>
+  /\ UNCHANGED <<L1, L2, L3, M, GV, TXa, TXb, SY>>
 
 XTurn(p) ==
   /\ pc[p] = "x_turn" /\ turn = None
   /\ turn' = p /\ Goto(p, "x_gate")
-  /\ UNCHANGED <<vmu, vcount, gate, fmu, wmu, wh, fwaiting, fawaited, yielding, active, frozen, fx, txv, txidle>>
+  /\ UNCHANGED <<vmu, vcount, gate, L2, L3, M, GV, TXa, TXb, SY>>
 
 XGate(p) ==
   /\ pc[p] = "x_gate" /\ gate = None
   /\ gate' = p /\ Goto(p, "x_await")
-  /\ UNCHANGED <<turn, vmu, vcount, fmu, wmu, wh, fwaiting, fawaited, yielding, active, frozen, fx, txv, txidle>>
+  /\ UNCHANGED <<turn, vmu, vcount, L2, L3, M, GV, TXa, TXb, SY>>
 
 XAwait(p) ==
   /\ pc[p] = "x_await"
   /\ fawaited' = fawaited + 1 /\ Goto(p, "x_fmu")
-  /\ UNCHANGED <<turn, vmu, vcount, gate, fmu, wmu, wh, fwaiting, yielding, active, frozen, fx, txv, txidle>>
+  /\ UNCHANGED <<L1, L2, fwaiting, yielders, M, GV, TXa, TXb, SY>>
 
 XFmuAdmit(p) ==
   /\ pc[p] = "x_fmu" /\ fmu = None /\ ~fwaiting
   /\ fmu' = p /\ fawaited' = fawaited - 1 /\ turn' = Rel(p, turn)
-  /\ yielding' = FALSE /\ Goto(p, "x_wmu")
-  /\ UNCHANGED <<vmu, vcount, gate, wmu, wh, fwaiting, active, frozen, fx, txv, txidle>>
+  /\ yielders' = {} /\ Goto(p, "x_wmu")
+  /\ UNCHANGED <<vmu, vcount, gate, wmu, wh, fwaiting, M, GV, TXa, TXb, SY>>
 
 \* It got flushMu and found flushWaiting set: it lets go and goes round.
 XFmuAway(p) ==
   /\ pc[p] = "x_fmu" /\ fmu = None /\ fwaiting
   /\ fawaited' = fawaited - 1 /\ turn' = Rel(p, turn) /\ Goto(p, "x_wnf")
-  /\ UNCHANGED <<vmu, vcount, gate, fmu, wmu, wh, fwaiting, yielding, active, frozen, fx, txv, txidle>>
+  /\ UNCHANGED <<vmu, vcount, gate, L2, fwaiting, yielders, M, GV, TXa, TXb, SY>>
 
 XWmu(p) ==
   /\ pc[p] = "x_wmu" /\ wmu = None
   /\ wmu' = p /\ Goto(p, "x_wait")
-  /\ UNCHANGED <<turn, vmu, vcount, gate, fmu, wh, fwaiting, fawaited, yielding, active, frozen, fx, txv, txidle>>
+  /\ UNCHANGED <<L1, fmu, wh, L3, M, GV, TXa, TXb, SY>>
 
 XWait(p) ==
   /\ pc[p] = "x_wait" /\ wh = {} /\ Goto(p, "x_work")
-  /\ UNCHANGED <<turn, vmu, vcount, gate, fmu, wmu, wh, fwaiting, fawaited, yielding, active, frozen, fx, txv, txidle>>
+  /\ UNCHANGED <<L1, L2, L3, M, GV, TXa, TXb, SY>>
 
 XLock(p) == XWnf(p) \/ XTurn(p) \/ XGate(p) \/ XAwait(p) \/ XFmuAdmit(p) \/ XFmuAway(p)
             \/ XWmu(p) \/ XWait(p)
 XPcs == {"x_wnf", "x_turn", "x_gate", "x_await", "x_fmu", "x_wmu", "x_wait", "x_work"}
 
-(* A maintenance operation (lockMaint drains the frozen memtable; many     *)
-(* flush the active one).                                                   *)
+(* A maintenance operation: lockMaint drains the frozen memtable, with no  *)
+(* grace period (no reader is left under the exclusive lock); many flush   *)
+(* the active one where it is, with no rotation.                           *)
 MStart(m) ==
   /\ pc[m] = "m_idle" /\ Goto(m, "x_wnf")
-  /\ UNCHANGED <<turn, vmu, vcount, gate, fmu, wmu, wh, fwaiting, fawaited, yielding, active, frozen, fx, txv, txidle>>
+  /\ UNCHANGED <<L1, L2, L3, M, GV, TXa, TXb, SY>>
 
 MWork(m) ==
-  /\ pc[m] = "x_work"
-  /\ frozen' = FALSE /\ active' \in {active, FALSE}
+  /\ pc[m] = "x_work" /\ m \in Maints
+  /\ \E a \in {active, FALSE} : FlushInPlace(a)
   /\ gate' = None /\ fmu' = None /\ wmu' = None /\ Goto(m, "m_idle")
-  /\ UNCHANGED <<turn, vmu, vcount, wh, fwaiting, fawaited, yielding, fx, txv, txidle>>
+  /\ UNCHANGED <<turn, vmu, vcount, wh, L3, TXa, TXb, need, swapped, sold>>
 
 MMove(m) == XLock(m) \/ MWork(m)
 MaintNext(m) == MStart(m) \/ MMove(m)
 
 -----------------------------------------------------------------------------
-(* The flusher: doFlush, once a tick.                                       *)
+(* doFlush, run by the flusher on each tick, by Sync, and by a WriteTx's   *)
+(* begin that saw no View open.                                             *)
 
-FTick ==
-  /\ pc[F] = "f_idle"
-  /\ fwaiting' = TRUE /\ Goto(F, "f_fmu")
-  /\ UNCHANGED <<turn, vmu, vcount, gate, fmu, wmu, wh, fawaited, yielding, active, frozen, fx, txv, txidle>>
+\* Where doFlush returns to.
+Done(p) == IF p \in Flushers THEN "f_idle"
+           ELSE IF p \in Syncers THEN (IF swapped[p] THEN "y_loop" ELSE "y_peek")
+           ELSE "t_acq"
 
-FFmu ==
-  /\ pc[F] = "f_fmu" /\ fmu = None
-  /\ fmu' = F /\ fwaiting' = FALSE
-  /\ Goto(F, IF frozen THEN "f_inst" ELSE "f_wmu")
-  /\ UNCHANGED <<turn, vmu, vcount, gate, wmu, wh, fawaited, yielding, active, frozen, fx, txv, txidle>>
+\* The flusher's tick.
+FIdle(f) ==
+  /\ pc[f] = "f_idle" /\ Goto(f, "f_tick")
+  /\ UNCHANGED <<L1, L2, L3, M, GV, TXa, TXb, SY>>
 
-FWmu ==
-  /\ pc[F] = "f_wmu" /\ wmu = None
-  /\ wmu' = F /\ Goto(F, "f_wait")
-  /\ UNCHANGED <<turn, vmu, vcount, gate, fmu, wh, fwaiting, fawaited, yielding, active, frozen, fx, txv, txidle>>
+\* lockFlush.
+FTick(p) ==
+  /\ pc[p] = "f_tick"
+  /\ fwaiting' = TRUE /\ Goto(p, "f_fmu")
+  /\ UNCHANGED <<L1, L2, fawaited, yielders, M, GV, TXa, TXb, SY>>
 
-FWait ==
-  /\ pc[F] = "f_wait" /\ wh = {} /\ Goto(F, "f_look")
-  /\ UNCHANGED <<turn, vmu, vcount, gate, fmu, wmu, wh, fwaiting, fawaited, yielding, active, frozen, fx, txv, txidle>>
+FFmu(p) ==
+  /\ pc[p] = "f_fmu" /\ fmu = None
+  /\ fmu' = p /\ fwaiting' = FALSE
+  /\ Goto(p, IF frozen THEN "f_inst" ELSE "f_wmu")
+  /\ UNCHANGED <<L1, wmu, wh, fawaited, yielders, M, GV, TXa, TXb, SY>>
+
+FWmu(p) ==
+  /\ pc[p] = "f_wmu" /\ wmu = None
+  /\ wmu' = p /\ Goto(p, "f_wait")
+  /\ UNCHANGED <<L1, fmu, wh, L3, M, GV, TXa, TXb, SY>>
+
+FWait(p) ==
+  /\ pc[p] = "f_wait" /\ wh = {} /\ Goto(p, "f_look")
+  /\ UNCHANGED <<L1, L2, L3, M, GV, TXa, TXb, SY>>
 
 (* With the writers stopped: can the memtable rotate (canRotateXLocked)?   *)
 (* If not, is there anything for the exclusive lock to do                  *)
 (* (flushExclusiveIdle)? Before 8f0f57b that was not asked.                *)
-FLook ==
-  /\ pc[F] = "f_look"
+FLook(p) ==
+  /\ pc[p] = "f_look"
   /\ \E x \in (IF FlusherMayNeedX THEN BOOLEAN ELSE {FALSE}) :
        IF x \* a state that keeps the exclusive path
-         THEN /\ fx' = TRUE /\ wmu' = None /\ fmu' = None /\ Goto(F, "x_wnf")
-              /\ UNCHANGED <<active, frozen>>
+         THEN /\ fx' = [fx EXCEPT ![p] = TRUE] /\ wmu' = None /\ fmu' = None
+              /\ Goto(p, "x_wnf")
+              /\ UNCHANGED <<M, GV, need, ydata>>
          ELSE IF active
-         THEN /\ frozen' = TRUE /\ active' = FALSE /\ wmu' = None /\ Goto(F, "f_inst")
+         THEN /\ Rot(FALSE)
+              /\ wmu' = None /\ Goto(p, "f_inst")
               /\ UNCHANGED <<fmu, fx>>
          ELSE /\ wmu' = None /\ fmu' = None
-              /\ Goto(F, IF IdleTickExclusive THEN "x_wnf" ELSE "f_idle")
-              /\ UNCHANGED <<active, frozen, fx>>
-  /\ UNCHANGED <<turn, vmu, vcount, gate, wh, fwaiting, fawaited, yielding, txv, txidle>>
+              /\ Goto(p, IF IdleTickExclusive THEN "x_wnf" ELSE Done(p))
+              /\ UNCHANGED <<M, GV, fx, need, ydata>>
+  /\ UNCHANGED <<L1, wh, L3, tex, TXb, swapped, sold>>
 
-\* doFlushExclusive: it flushes if there is work, and lets everything go.
-FXWork ==
-  /\ pc[F] = "x_work"
-  /\ active' = IF fx THEN FALSE ELSE active
-  /\ fx' = FALSE /\ gate' = None /\ fmu' = None /\ wmu' = None /\ Goto(F, "f_idle")
-  /\ UNCHANGED <<turn, vmu, vcount, wh, fwaiting, fawaited, yielding, frozen, txv, txidle>>
+(* doFlushExclusive: it looks again, flushes what there is where it is     *)
+(* (the frozen memtable first), and lets everything go.                    *)
+FXWork(p) ==
+  /\ pc[p] = "x_work" /\ p \in DoFl /\ ~(p \in Txs /\ tex[p])
+  /\ IF fx[p] THEN FlushInPlace(FALSE) ELSE UNCHANGED <<M, GV, ydata>>
+  /\ fx' = [fx EXCEPT ![p] = FALSE]
+  /\ gate' = None /\ fmu' = None /\ wmu' = None /\ Goto(p, Done(p))
+  /\ UNCHANGED <<turn, vmu, vcount, wh, L3, tex, TXb, need, swapped, sold>>
 
-(* The grace period and the install, holding flushMu: at any point in it   *)
-(* the flusher lets flushMu go to a waiter (yieldFlush), or finishes and   *)
-(* drops the frozen memtable.                                               *)
-FInst ==
-  /\ pc[F] = "f_inst"
+(* The grace period and the install, holding flushMu. In both, whoever is  *)
+(* flushing lets flushMu go to a counted waiter (yieldFlush). The install  *)
+(* begins once the grace period has ended.                                  *)
+FInst(p) ==
+  /\ pc[p] = "f_inst"
   /\ \/ /\ fawaited > 0
-        /\ fmu' = None /\ yielding' = TRUE /\ Goto(F, "f_yield")
-        /\ UNCHANGED frozen
-     \/ /\ frozen' = FALSE /\ fmu' = None /\ Goto(F, "f_idle")
-        /\ UNCHANGED yielding
-  /\ UNCHANGED <<turn, vmu, vcount, gate, wmu, wh, fwaiting, fawaited, active, fx, txv, txidle>>
+        /\ fmu' = None /\ yielders' = yielders \cup {p} /\ Goto(p, "f_yield")
+        /\ UNCHANGED <<M, GV, ydata>>
+     \/ /\ PollDone /\ PollInstall
+        /\ fmu' = None /\ Goto(p, Done(p))
+        /\ UNCHANGED <<yielders, active>>
+     \/ /\ ~PollDone /\ PollKeep
+        /\ UNCHANGED <<pc, fmu, yielders, M, ydata>>
+  /\ UNCHANGED <<L1, wmu, wh, fwaiting, fawaited, TXa, TXb, need, swapped, sold>>
 
 \* A waiter has been admitted: take flushMu back, ahead of the others.
-FYield ==
-  /\ pc[F] = "f_yield" /\ ~yielding
-  /\ fwaiting' = TRUE /\ Goto(F, "f_fmu")
-  /\ UNCHANGED <<turn, vmu, vcount, gate, fmu, wmu, wh, fawaited, yielding, active, frozen, fx, txv, txidle>>
+FYield(p) ==
+  /\ pc[p] = "f_yield" /\ p \notin yielders
+  /\ fwaiting' = TRUE /\ Goto(p, "f_fmu")
+  /\ UNCHANGED <<L1, L2, fawaited, yielders, M, GV, TXa, TXb, SY>>
 
-FlusherNext == FTick \/ FFmu \/ FWmu \/ FWait \/ FLook \/ FInst \/ FYield
-               \/ XLock(F) \/ FXWork
+DoFlush(p) == FTick(p) \/ FFmu(p) \/ FWmu(p) \/ FWait(p) \/ FLook(p) \/ FInst(p) \/ FYield(p)
+              \/ XLock(p) \/ FXWork(p)
+
+FMove(f) == FIdle(f) \/ DoFlush(f)
+FlusherNext(f) == FMove(f)
+
+-----------------------------------------------------------------------------
+(* Sync with readers going on: syncShared. It looks, flushes until what it *)
+(* started with is in FlexSpace, and then may swap the empty active        *)
+(* memtable for the spare (swapToSpare), a rotation of an empty memtable,  *)
+(* which it then drops with one more flush. Each look is a lockFlush.      *)
+
+YStart(y) ==
+  /\ pc[y] = "y_idle" /\ Goto(y, "y_ffmu")
+  /\ fwaiting' = TRUE
+  /\ swapped' = [swapped EXCEPT ![y] = FALSE]
+  /\ UNCHANGED <<L1, L2, fawaited, yielders, M, GV, TXa, TXb, need, sold, ydata>>
+
+YFirst(y) ==
+  /\ pc[y] = "y_ffmu" /\ fmu = None
+  /\ fwaiting' = FALSE /\ Goto(y, "y_peek")
+  /\ need' = [need EXCEPT ![y] = active]
+  /\ ydata' = [ydata EXCEPT ![y] = (IF active THEN {"A"} ELSE {}) \cup (IF frozen THEN {"F"} ELSE {})]
+  /\ UNCHANGED <<L1, L2, fawaited, yielders, M, GV, TXa, TXb, swapped, sold>>
+
+YPeek(y) ==
+  /\ pc[y] = "y_peek"
+  /\ fwaiting' = TRUE /\ Goto(y, "y_pfmu")
+  /\ UNCHANGED <<L1, L2, fawaited, yielders, M, GV, TXa, TXb, SY>>
+
+SyncDone(y) == ~frozen /\ (~need[y] \/ (~SyncNeedsRotation /\ ~active))
+
+YPeeked(y) ==
+  /\ pc[y] = "y_pfmu" /\ fmu = None
+  /\ fwaiting' = FALSE
+  /\ Goto(y, IF SyncDone(y) THEN "y_spare" ELSE "f_tick")
+  /\ UNCHANGED <<L1, L2, fawaited, yielders, M, GV, TXa, TXb, SY>>
+
+YSpare(y) ==
+  /\ pc[y] = "y_spare"
+  /\ fwaiting' = TRUE /\ Goto(y, "y_sfmu")
+  /\ UNCHANGED <<L1, L2, fawaited, yielders, M, GV, TXa, TXb, SY>>
+
+(* It has flushMu. Is there a spare worth swapping in, and nothing in the  *)
+(* memtables? Then: may the spare be reused? Whether its grace period has  *)
+(* ended is not waited for (graceEndsSoon): no swap if not. Before 429866a *)
+(* it was waited for, here.                                                 *)
+YSpareFmu(y) ==
+  /\ pc[y] = "y_sfmu" /\ fmu = None
+  /\ fwaiting' = FALSE
+  /\ \/ /\ ~active /\ ~frozen
+        /\ fmu' = y
+        /\ IF SpareWaitsGrace
+             THEN sold' = [sold EXCEPT ![y] = Open] /\ Goto(y, "y_grace")
+             ELSE UNCHANGED sold /\ Goto(y, "y_swmu")
+     \/ /\ Goto(y, "y_final") /\ UNCHANGED <<fmu, sold>>
+  /\ UNCHANGED <<L1, wmu, wh, fawaited, yielders, M, GV, TXa, TXb, need, swapped, ydata>>
+
+YGrace(y) ==
+  /\ pc[y] = "y_grace" /\ sold[y] = {} /\ Goto(y, "y_swmu")
+  /\ UNCHANGED <<L1, L2, L3, M, GV, TXa, TXb, SY>>
+
+YSwmu(y) ==
+  /\ pc[y] = "y_swmu" /\ wmu = None
+  /\ wmu' = y /\ Goto(y, "y_swait")
+  /\ UNCHANGED <<L1, fmu, wh, L3, M, GV, TXa, TXb, SY>>
+
+YSwait(y) ==
+  /\ pc[y] = "y_swait" /\ wh = {} /\ Goto(y, "y_swap")
+  /\ UNCHANGED <<L1, L2, L3, M, GV, TXa, TXb, SY>>
+
+\* With the writers stopped: still empty? Then the rotation.
+YSwap(y) ==
+  /\ pc[y] = "y_swap"
+  /\ fmu' = None /\ wmu' = None
+  /\ IF ~active
+       THEN /\ Rot(TRUE)
+            /\ swapped' = [swapped EXCEPT ![y] = TRUE] /\ Goto(y, "y_loop")
+       ELSE /\ Goto(y, "y_final") /\ UNCHANGED <<M, GV, need, swapped, ydata>>
+  /\ UNCHANGED <<L1, wh, L3, TXa, TXb, sold>>
+
+YLoop(y) ==
+  /\ pc[y] = "y_loop"
+  /\ fwaiting' = TRUE /\ Goto(y, "y_lfmu")
+  /\ UNCHANGED <<L1, L2, fawaited, yielders, M, GV, TXa, TXb, SY>>
+
+YLooked(y) ==
+  /\ pc[y] = "y_lfmu" /\ fmu = None
+  /\ fwaiting' = FALSE
+  /\ Goto(y, IF frozen THEN "f_tick" ELSE "y_final")
+  /\ UNCHANGED <<L1, L2, fawaited, yielders, M, GV, TXa, TXb, SY>>
+
+\* The last lockFlush: the dirty pages, the directory.
+YFinal(y) ==
+  /\ pc[y] = "y_final"
+  /\ fwaiting' = TRUE /\ Goto(y, "y_ffin")
+  /\ UNCHANGED <<L1, L2, fawaited, yielders, M, GV, TXa, TXb, SY>>
+
+YFin(y) ==
+  /\ pc[y] = "y_ffin" /\ fmu = None
+  /\ fwaiting' = FALSE /\ Goto(y, "y_idle")
+  /\ ydata' = [ydata EXCEPT ![y] = {}]
+  /\ UNCHANGED <<L1, L2, fawaited, yielders, M, GV, TXa, TXb, need, swapped, sold>>
+
+YMove(y) == YFirst(y) \/ YPeek(y) \/ YPeeked(y) \/ YSpare(y) \/ YSpareFmu(y) \/ YGrace(y)
+            \/ YSwmu(y) \/ YSwait(y) \/ YSwap(y) \/ YLoop(y) \/ YLooked(y) \/ YFinal(y) \/ YFin(y)
+            \/ DoFlush(y)
+SyncNext(y) == YStart(y) \/ YMove(y)
 
 -----------------------------------------------------------------------------
 (* A WriteTx: beginSharedTx to endSharedTx. It asks viewsOpen(), a TryLock *)
-(* of viewGate. If a View is open it takes flushMu as a waiter, and does   *)
-(* not install a frozen memtable that it can leave: that would wait for    *)
-(* the View, which may be its caller's own.                                *)
+(* of viewGate, twice. Told a View is open it takes flushMu as a waiter,   *)
+(* and neither flushes first nor installs a frozen memtable it can leave.  *)
+
+TxReset(t) ==
+  /\ txw' = [txw EXCEPT ![t] = FALSE] /\ txv' = [txv EXCEPT ![t] = FALSE]
+  /\ tsaw' = [tsaw EXCEPT ![t] = "none"] /\ tbusy' = [tbusy EXCEPT ![t] = FALSE]
+  /\ tph' = [tph EXCEPT ![t] = "peek"]
 
 TStart(t) ==
-  /\ pc[t] = "t_idle" /\ Goto(t, "t_probe")
-  /\ UNCHANGED <<turn, vmu, vcount, gate, fmu, wmu, wh, fwaiting, fawaited, yielding, active, frozen, fx, txv, txidle>>
+  /\ pc[t] = "t_idle" /\ Goto(t, "t_probe1")
+  /\ UNCHANGED <<L1, L2, L3, M, GV, TXa, TXb, SY>>
 
-TProbe(t) ==
-  /\ pc[t] = "t_probe"
-  /\ txv' = [txv EXCEPT ![t] = gate # None]
-  /\ txidle' = [txidle EXCEPT ![t] = gate = F /\ ~fx]
-  /\ IF gate # None
-       THEN /\ Goto(t, "t_wnf") /\ UNCHANGED fwaiting
-       ELSE /\ fwaiting' = TRUE /\ Goto(t, "t_fmu")     \* lockFlush
-  /\ UNCHANGED <<turn, vmu, vcount, gate, fmu, wmu, wh, fawaited, yielding, active, frozen, fx>>
+TProbe1(t) ==
+  /\ pc[t] = "t_probe1"
+  /\ txw' = [txw EXCEPT ![t] = gate # None]
+  /\ tph' = [tph EXCEPT ![t] = "peek"]
+  /\ Goto(t, "t_acq")
+  /\ UNCHANGED <<L1, L2, L3, M, GV, TXa, txv, tsaw, tbusy, SY>>
+
+\* lockFlush, or lockFlushWaiter.
+TAcq(t) ==
+  /\ pc[t] = "t_acq"
+  /\ IF ~txw[t]
+       THEN /\ fwaiting' = TRUE /\ Goto(t, "t_fmu") /\ UNCHANGED fawaited
+       ELSE IF WaiterCountsFirst
+       THEN /\ fawaited' = fawaited + 1 /\ Goto(t, "t_wflag") /\ UNCHANGED fwaiting
+       ELSE /\ ~fwaiting
+            /\ fawaited' = fawaited + 1 /\ Goto(t, "t_wfmu") /\ UNCHANGED fwaiting
+  /\ UNCHANGED <<L1, L2, yielders, M, GV, TXa, TXb, SY>>
+
+TWFlag(t) ==
+  /\ pc[t] = "t_wflag" /\ ~fwaiting /\ Goto(t, "t_wfmu")
+  /\ UNCHANGED <<L1, L2, L3, M, GV, TXa, TXb, SY>>
+
+Got(t) == IF tph[t] = "peek" THEN "t_peeked" ELSE "t_wmu"
 
 TFmu(t) ==
   /\ pc[t] = "t_fmu" /\ fmu = None
-  /\ fmu' = t /\ fwaiting' = FALSE /\ Goto(t, "t_wmu")
-  /\ UNCHANGED <<turn, vmu, vcount, gate, wmu, wh, fawaited, yielding, active, frozen, fx, txv, txidle>>
-
-\* lockFlushWaiter.
-TWnf(t) ==
-  /\ pc[t] = "t_wnf" /\ ~fwaiting
-  /\ fawaited' = fawaited + 1 /\ Goto(t, "t_wfmu")
-  /\ UNCHANGED <<turn, vmu, vcount, gate, fmu, wmu, wh, fwaiting, yielding, active, frozen, fx, txv, txidle>>
+  /\ fmu' = t /\ fwaiting' = FALSE /\ Goto(t, Got(t))
+  /\ UNCHANGED <<L1, wmu, wh, fawaited, yielders, M, GV, TXa, TXb, SY>>
 
 TWFmuAdmit(t) ==
   /\ pc[t] = "t_wfmu" /\ fmu = None /\ ~fwaiting
-  /\ fmu' = t /\ fawaited' = fawaited - 1 /\ yielding' = FALSE /\ Goto(t, "t_wmu")
-  /\ UNCHANGED <<turn, vmu, vcount, gate, wmu, wh, fwaiting, active, frozen, fx, txv, txidle>>
+  /\ fmu' = t /\ fawaited' = fawaited - 1 /\ yielders' = {} /\ Goto(t, Got(t))
+  /\ UNCHANGED <<L1, wmu, wh, fwaiting, M, GV, TXa, TXb, SY>>
 
 TWFmuAway(t) ==
   /\ pc[t] = "t_wfmu" /\ fmu = None /\ fwaiting
-  /\ fawaited' = fawaited - 1 /\ Goto(t, "t_wnf")
-  /\ UNCHANGED <<turn, vmu, vcount, gate, fmu, wmu, wh, fwaiting, yielding, active, frozen, fx, txv, txidle>>
+  /\ fawaited' = fawaited - 1 /\ Goto(t, "t_acq")
+  /\ UNCHANGED <<L1, L2, fwaiting, yielders, M, GV, TXa, TXb, SY>>
+
+\* The first look, under flushMu: may it run with readers going on
+\* (sharedTxOK)? Does a memtable hold anything?
+TPeeked(t) ==
+  /\ pc[t] = "t_peeked"
+  /\ fmu' = None
+  /\ \E ok \in (IF TxMayNeedX THEN BOOLEAN ELSE {TRUE}) :
+       IF ok
+         THEN /\ tbusy' = [tbusy EXCEPT ![t] = active \/ frozen]
+              /\ Goto(t, "t_probe2") /\ UNCHANGED tex
+         ELSE /\ tex' = [tex EXCEPT ![t] = TRUE]
+              /\ Goto(t, "x_wnf") /\ UNCHANGED tbusy
+  /\ UNCHANGED <<L1, wmu, wh, L3, M, GV, fx, txw, txv, tsaw, tph, SY>>
+
+GateForCause ==
+  gate \in Maints \cup {Group, None}
+  \/ (gate \in DoFl /\ fx[gate])
+  \/ (gate \in Txs /\ tex[gate])
+
+\* The second probe decides. With no View seen, and something to flush,
+\* doFlush first, with the writers going.
+TProbe2(t) ==
+  /\ pc[t] = "t_probe2"
+  /\ txv' = [txv EXCEPT ![t] = gate # None]
+  /\ tsaw' = [tsaw EXCEPT ![t] = IF gate = None THEN "none"
+                                 ELSE IF gate = Group THEN "group"
+                                 ELSE IF GateForCause THEN "maint" ELSE "idle"]
+  /\ txw' = [txw EXCEPT ![t] = txw[t] \/ gate # None]
+  /\ tph' = [tph EXCEPT ![t] = "lock"]
+  /\ Goto(t, IF tbusy[t] /\ gate = None THEN "f_tick" ELSE "t_acq")
+  /\ UNCHANGED <<L1, L2, L3, M, GV, TXa, tbusy, SY>>
 
 TWmu(t) ==
   /\ pc[t] = "t_wmu" /\ wmu = None
   /\ wmu' = t /\ Goto(t, "t_wait")
-  /\ UNCHANGED <<turn, vmu, vcount, gate, fmu, wh, fwaiting, fawaited, yielding, active, frozen, fx, txv, txidle>>
+  /\ UNCHANGED <<L1, fmu, wh, L3, M, GV, TXa, TXb, SY>>
 
 TWait(t) ==
   /\ pc[t] = "t_wait" /\ wh = {} /\ Goto(t, "t_begin")
-  /\ UNCHANGED <<turn, vmu, vcount, gate, fmu, wmu, wh, fwaiting, fawaited, yielding, active, frozen, fx, txv, txidle>>
+  /\ UNCHANGED <<L1, L2, L3, M, GV, TXa, TXb, SY>>
 
-(* With the writers stopped. Told no View is open, it installs what is     *)
-(* frozen, rotates and installs again: it begins over FlexSpace alone.     *)
-(* Told one is open, it installs a frozen memtable only to make room to    *)
-(* rotate, and only if that one's grace period has ended, else it fails    *)
-(* (ErrMemoryFull; GraceYield.tla, TFail); and what it rotates it leaves   *)
-(* frozen: it begins over a frozen memtable.                               *)
-TBegin(t) ==
+TRelease(t, l) ==
+  /\ fmu' = None /\ wmu' = None /\ Goto(t, l)
+
+(* With the writers stopped: what is frozen. It is installed to make room  *)
+(* to rotate, and, with no View seen, so that the transaction has a layer  *)
+(* less to read: but only if its grace period has ended (graceEndsSoon).   *)
+(* If not, and it is in the way of a rotation, the transaction fails (a    *)
+(* View was seen: ErrMemoryFull) or starts again (none was: one has opened *)
+(* since). Before 429866a, with no View seen, it waited here.              *)
+TBeginA(t) ==
   /\ pc[t] = "t_begin"
-  /\ \/ /\ frozen' = IF active THEN txv[t]
-                     ELSE IF txv[t] THEN frozen ELSE FALSE
-        /\ active' = FALSE /\ Goto(t, "t_body")
-        /\ UNCHANGED <<fmu, wmu, txv, txidle>>
-     \/ /\ txv[t] /\ frozen /\ active
-        /\ fmu' = None /\ wmu' = None /\ Goto(t, "t_idle")
-        /\ txv' = [txv EXCEPT ![t] = FALSE] /\ txidle' = [txidle EXCEPT ![t] = FALSE]
-        /\ UNCHANGED <<active, frozen>>
-  /\ UNCHANGED <<turn, vmu, vcount, gate, wh, fwaiting, fawaited, yielding, fx>>
+  /\ \/ /\ ~(frozen /\ (~txv[t] \/ active))
+        /\ Goto(t, "t_rot") /\ UNCHANGED <<fmu, wmu, M, GV, ydata, TXb>>
+     \/ /\ frozen /\ (~txv[t] \/ active) /\ PollDone
+        /\ PollInstall
+        /\ Goto(t, "t_rot") /\ UNCHANGED <<fmu, wmu, active, TXb>>
+     \/ /\ frozen /\ (~txv[t] \/ active) /\ ~PollDone
+        /\ PollKeep /\ UNCHANGED <<M, ydata>>
+        /\ IF TxWaitsGrace /\ ~txv[t]
+             THEN Goto(t, "t_grace") /\ UNCHANGED <<fmu, wmu, TXb>>
+             ELSE IF ~active THEN Goto(t, "t_rot") /\ UNCHANGED <<fmu, wmu, TXb>>
+             ELSE IF txv[t] THEN TRelease(t, "t_idle") /\ TxReset(t)
+             ELSE TRelease(t, "t_probe1") /\ UNCHANGED TXb
+  /\ UNCHANGED <<L1, wh, L3, TXa, need, swapped, sold>>
+
+\* flushGrace, as the code no longer calls it here.
+TGrace(t) ==
+  /\ pc[t] = "t_grace"
+  /\ \/ /\ PollDone /\ PollInstall
+        /\ Goto(t, "t_rot") /\ UNCHANGED active
+     \/ /\ ~PollDone /\ PollKeep
+        /\ UNCHANGED <<pc, M, ydata>>
+  /\ UNCHANGED <<L1, L2, L3, TXa, TXb, need, swapped, sold>>
+
+\* What the writers wrote meanwhile is rotated out.
+TBeginB(t) ==
+  /\ pc[t] = "t_rot"
+  /\ \/ /\ active /\ Rot(FALSE)
+        /\ Goto(t, IF txv[t] THEN "t_body" ELSE "t_inst")
+     \/ /\ ~active
+        /\ Goto(t, "t_body") /\ UNCHANGED <<M, GV, need, ydata>>
+  /\ UNCHANGED <<L1, L2, L3, TXa, TXb, swapped, sold>>
+
+\* With no View seen, it is installed, if that needs no wait.
+TBeginC(t) ==
+  /\ pc[t] = "t_inst"
+  /\ \/ /\ PollDone /\ PollInstall
+        /\ Goto(t, "t_body") /\ UNCHANGED active
+     \/ /\ ~PollDone /\ PollKeep
+        /\ Goto(t, IF TxWaitsGrace THEN "t_grace" ELSE "t_body")
+        /\ UNCHANGED <<M, ydata>>
+  /\ UNCHANGED <<L1, L2, L3, TXa, TXb, need, swapped, sold>>
 
 \* Commit or Rollback, when the caller likes.
 TEnd(t) ==
   /\ pc[t] = "t_body"
   /\ active' \in BOOLEAN
-  /\ fmu' = None /\ wmu' = None /\ Goto(t, "t_idle")
-  /\ txv' = [txv EXCEPT ![t] = FALSE] /\ txidle' = [txidle EXCEPT ![t] = FALSE]
-  /\ UNCHANGED <<turn, vmu, vcount, gate, wh, fwaiting, fawaited, yielding, frozen, fx>>
+  /\ TRelease(t, "t_idle") /\ TxReset(t)
+  /\ UNCHANGED <<L1, wh, L3, frozen, GV, TXa, SY>>
 
-TMove(t) == TProbe(t) \/ TFmu(t) \/ TWnf(t) \/ TWFmuAdmit(t) \/ TWFmuAway(t)
-            \/ TWmu(t) \/ TWait(t) \/ TBegin(t)
+\* The whole transaction with the exclusive lock.
+TXWork(t) ==
+  /\ pc[t] = "x_work" /\ t \in Txs /\ tex[t]
+  /\ \E a \in BOOLEAN : FlushInPlace(a)
+  /\ tex' = [tex EXCEPT ![t] = FALSE] /\ TxReset(t)
+  /\ gate' = None /\ fmu' = None /\ wmu' = None /\ Goto(t, "t_idle")
+  /\ UNCHANGED <<turn, vmu, vcount, wh, L3, fx, need, swapped, sold>>
+
+TBeginSteps(t) == TBeginA(t) \/ TBeginB(t) \/ TBeginC(t) \/ TGrace(t)
+TMove(t) == TProbe1(t) \/ TAcq(t) \/ TWFlag(t) \/ TFmu(t) \/ TWFmuAdmit(t) \/ TWFmuAway(t)
+            \/ TPeeked(t) \/ TProbe2(t) \/ TWmu(t) \/ TWait(t) \/ TBeginSteps(t)
+            \/ DoFlush(t) \/ TXWork(t)
 TxNext(t) == TStart(t) \/ TEnd(t) \/ TMove(t)
 
 -----------------------------------------------------------------------------
@@ -424,25 +768,31 @@ Next ==
   \/ \E s \in Stoppers : StopperNext(s)
   \/ \E m \in Maints : MaintNext(m)
   \/ \E t \in Txs : TxNext(t)
-  \/ FlusherNext
+  \/ \E f \in Flushers : FlusherNext(f)
+  \/ \E y \in Syncers : SyncNext(y)
+  \/ GAdvance
 
 Spec == Init /\ [][Next]_vars
 
 (* Fairness for what the code does of its own accord: every step but the   *)
 (* ones a caller decides on (to start an operation; to close a View; to    *)
 (* end a WriteTx). Strong, for the mutexes (Go's hands a mutex to a waiter *)
-(* that has waited 1ms), and for getting flushMu between two ticks of the  *)
-(* flusher (XFmuAdmit, TWFmuAdmit: a tick comes once an interval).         *)
+(* that has waited 1ms), and for a waiter's getting flushMu with           *)
+(* flushWaiting clear, between two callers of lockFlush.                   *)
 Fair ==
   /\ \A v \in Views : SF_vars(VMove(v))
   /\ \A w \in Writers : SF_vars(WMove(w))
   /\ \A s \in Stoppers : SF_vars(SMove(s))
   /\ \A m \in Maints : SF_vars(MMove(m)) /\ SF_vars(XFmuAdmit(m))
-  /\ \A t \in Txs : SF_vars(TMove(t)) /\ SF_vars(TWFmuAdmit(t))
-  /\ SF_vars(FlusherNext) /\ SF_vars(XFmuAdmit(F))
+  /\ \A t \in Txs : SF_vars(TMove(t)) /\ SF_vars(TWFmuAdmit(t)) /\ SF_vars(XFmuAdmit(t))
+  /\ \A f \in Flushers : SF_vars(FMove(f)) /\ SF_vars(XFmuAdmit(f))
+  /\ \A y \in Syncers : SF_vars(YMove(y)) /\ SF_vars(XFmuAdmit(y))
 
 \* A View may stay open for ever, and a WriteTx may never end.
 LiveSpec == Spec /\ Fair
+
+\* A View may stay open for ever; every WriteTx ends.
+LiveTxSpec == Spec /\ Fair /\ \A t \in Txs : WF_vars(TEnd(t))
 
 \* Every View closes and every WriteTx ends.
 FairAll ==
@@ -459,10 +809,12 @@ TypeOK ==
   /\ vmu \in Views \cup {None}
   /\ vcount \in 0..Cardinality(Views)
   /\ gate \in Xers \cup {Group, None}
-  /\ fmu \in Xers \cup Txs \cup {None}
-  /\ wmu \in Xers \cup Txs \cup Stoppers \cup {None}
+  /\ fmu \in Xers \cup {None}
+  /\ wmu \in Xers \cup Stoppers \cup {None}
   /\ wh \subseteq Writers
   /\ fawaited \in 0..Cardinality(Procs)
+  /\ yielders \subseteq DoFl
+  /\ gSet \subseteq Views /\ rotOpen \subseteq Views
 
 InGroupPcs == {"v_open", "v_xmu", "v_xcnt"}
 
@@ -471,35 +823,57 @@ GroupOK ==
   /\ (gate = Group) <=> (vcount > 0)
   /\ vcount = Cardinality({v \in Views : pc[v] \in InGroupPcs})
 
+FmuPcs == {"f_wmu", "f_wait", "f_look", "f_inst", "x_wmu", "x_wait", "x_work",
+           "t_peeked", "t_wmu", "t_wait", "t_begin", "t_rot", "t_inst", "t_grace", "t_body",
+           "y_grace", "y_swmu", "y_swait", "y_swap"}
+WmuPcs == {"f_wait", "f_look", "x_wait", "x_work", "s_wait", "s_work",
+           "t_wait", "t_begin", "t_rot", "t_inst", "t_grace", "t_body", "y_swait", "y_swap"}
+GatePcs == {"x_await", "x_fmu", "x_wmu", "x_wait", "x_work"}
+StoppedPcs == {"f_look", "x_work", "s_work", "t_begin", "t_rot", "t_inst", "t_grace", "t_body", "y_swap"}
+
+\* Each lock has the holder that the program counters say it has.
+LocksOK ==
+  \A p \in Procs : /\ pc[p] \in FmuPcs => fmu = p
+                   /\ pc[p] \in WmuPcs => wmu = p
+                   /\ pc[p] \in GatePcs => gate = p
+
+TxHeldPcs == {"t_begin", "t_rot", "t_inst", "t_grace", "t_body"}
+
 \* Whoever has the exclusive lock has the database to itself.
 Exclusive ==
-  \A p \in Xers : pc[p] = "x_work" =>
-    /\ gate = p /\ fmu = p /\ wmu = p /\ wh = {} /\ vcount = 0
-    /\ \A t \in Txs : pc[t] \notin {"t_begin", "t_body"}
-    /\ \A s \in Stoppers : pc[s] # "s_work"
-    /\ \A q \in Xers \ {p} : pc[q] # "x_work"
-    /\ pc[F] \notin {"f_look", "f_inst"}
-
-\* A WriteTx has flushMu and has stopped the writers, for its whole length.
-TxOwns ==
-  \A t \in Txs : pc[t] \in {"t_begin", "t_body"} =>
-    fmu = t /\ wmu = t /\ wh = {} /\ pc[F] \notin {"f_look", "f_inst"}
+  \A p \in Xers : pc[p] = "x_work" => gate = p /\ fmu = p /\ wmu = p /\ wh = {} /\ vcount = 0
 
 \* Nobody writes while the writers are stopped.
 WritersStopped ==
-  \A p \in Procs : pc[p] \in {"s_work", "f_look", "t_begin", "t_body", "x_work"} => wh = {}
+  \A p \in Procs : pc[p] \in StoppedPcs => wh = {}
 
-\* A maintenance operation is asked for, or the flusher has one's work.
+\* One frozen memtable: a rotation finds none.
+RoomToRotate ==
+  /\ \A t \in Txs : pc[t] = "t_rot" /\ active => ~frozen
+  /\ \A p \in DoFl : pc[p] = "f_look" => ~frozen
+  /\ \A y \in Syncers : pc[y] \in {"y_grace", "y_swmu", "y_swait"} => ~frozen
+
+\* The grace period's state, and G2: no frozen memtable is installed
+\* under a View that was open when it was rotated.
+GraceOK ==
+  /\ gSet \subseteq Open /\ rotOpen \subseteq Open
+  /\ gdone => frozen
+  /\ gAfter => gOn /\ frozen
+  /\ rotOpen # {} => frozen
+G2 == ~g2bad
+
+\* A maintenance operation is asked for, a doFlush has one's work, or a
+\* WriteTx needs everyone out.
 MaintPending ==
   \/ \E m \in Maints : pc[m] # "m_idle"
-  \/ fx /\ pc[F] \in XPcs
+  \/ \E p \in DoFl : fx[p] /\ pc[p] \in XPcs
+  \/ \E t \in Txs : tex[t]
 
 (* viewGate is held by the view group or by maintenance, and by nobody     *)
 (* else. viewsOpen() rests on it: a WriteTx or a writer that finds viewGate *)
 (* held takes it that a View is open, perhaps its caller's own, and does   *)
 (* not wait for one.                                                        *)
-GateHeldForCause ==
-  gate \in Maints \cup {Group, None} \/ (gate = F /\ fx)
+GateHeldForCause == GateForCause
 
 \* What a View waits for, if it waits.
 VWaitsFor(v) ==
@@ -523,19 +897,49 @@ ViewWaitsOnlyForMaint ==
 ViewExitNeverWaits ==
   \A v \in Views : pc[v] = "v_xmu" /\ vmu # None => VWaitsFor(vmu) = None
 
-(* A WriteTx runs over a frozen memtable only because a View was open, or  *)
-(* maintenance was waiting, when it began: never because an idle flusher   *)
-(* held viewGate.                                                           *)
-TxOverFrozenForCause ==
-  \A t \in Txs : pc[t] = "t_body" /\ frozen => txv[t] /\ ~txidle[t]
+\* No WriteTx begins having taken an idle flusher for a View.
+TxNotFooled ==
+  \A t \in Txs : pc[t] \in TxHeldPcs => tsaw[t] # "idle"
+
+(* Nobody waits out a grace period while it holds flushMu with no yield,   *)
+(* or with the writers stopped: a grace period is a wait for a View, which *)
+(* may stay open as long as its caller likes, and whose caller may be      *)
+(* waiting for flushMu or for a writer.                                    *)
+NoGraceWaitHoldingLocks ==
+  \A p \in Procs : pc[p] \notin {"t_grace", "y_grace"}
+
+(* Known to fail, and kept as the statement of what viewsOpen() is not:    *)
+(* told a View is open, a WriteTx may have seen maintenance holding        *)
+(* viewGate with no View open (ViewGate_Known_maintprobe.cfg).             *)
+ProbeMeansView ==
+  \A t \in Txs : pc[t] \in TxHeldPcs => tsaw[t] # "maint"
 
 -----------------------------------------------------------------------------
 (* Liveness                                                                 *)
 
-(* Under LiveSpec, where open Views need not close and a WriteTx need not  *)
-(* end: a View that starts to open, opens, unless maintenance is pending.  *)
+(* Under LiveSpec, where a View need not close and a WriteTx need not end. *)
+
+\* A View that starts to open, opens, unless maintenance is pending.
 ViewsOpen ==
   \A v \in Views : pc[v] = "v_turn" ~> (pc[v] = "v_open" \/ MaintPending)
+
+(* An Update inside a View begins, or fails, though the View stays open:   *)
+(* a WriteTx that starts with a view group open has begun or failed by     *)
+(* the time that group closes, if it ever does.                            *)
+TxBegins ==
+  \A t \in Txs : (pc[t] = "t_probe1" /\ gate = Group)
+                   ~> (pc[t] \in {"t_body", "t_idle"} \/ gate # Group)
+
+\* A writer waits for a WriteTx to end, and for no View.
+WritersRun ==
+  \A w \in Writers : pc[w] \in {"w_turn", "w_gate"}
+                       ~> (pc[w] = "w_idle" \/ \E t \in Txs : pc[t] = "t_body")
+
+(* Under LiveTxSpec, where a View need not close. A Sync returns once what *)
+(* was written before it is in FlexSpace: it waits for the Views that its  *)
+(* own writes' install waits for (G2), and for no other.                   *)
+SyncReturnsWhenDone ==
+  \A y \in Syncers : (pc[y] \notin {"y_idle", "y_ffmu"} /\ ydata[y] = {}) ~> pc[y] = "y_idle"
 
 (* Under LiveAllSpec: everything that starts, finishes. Maintenance gets   *)
 (* in although Views keep opening (the turnstile).                         *)
@@ -545,8 +949,9 @@ AllFinish ==
   /\ \A w \in Writers : pc[w] \in {"w_turn", "w_gate"} ~> pc[w] = "w_idle"
   /\ \A s \in Stoppers : pc[s] \in {"s_turn", "s_wmu"} ~> pc[s] = "s_idle"
   /\ \A m \in Maints : pc[m] = "x_wnf" ~> pc[m] = "m_idle"
-  /\ \A t \in Txs : pc[t] = "t_probe" ~> pc[t] \in {"t_body", "t_idle"}
-  /\ frozen ~> ~frozen
+  /\ \A t \in Txs : pc[t] = "t_probe1" ~> pc[t] \in {"t_body", "t_idle"}
+  /\ \A f \in Flushers : pc[f] = "f_tick" ~> pc[f] = "f_idle"
+  /\ \A y \in Syncers : pc[y] = "y_ffmu" ~> pc[y] = "y_idle"
 
 MaintGetsIn == \A m \in Maints : pc[m] = "x_wnf" ~> pc[m] = "x_work"
 =============================================================================

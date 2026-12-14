@@ -1,5 +1,6 @@
 import NewLocking.Basic
 import NewLocking.LockOrder
+import NewLocking.LockOrder3c
 import NewLocking.Striped
 import NewLocking.Layers
 import NewLocking.RangeDelete
