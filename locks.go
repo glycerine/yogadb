@@ -539,6 +539,25 @@ func (l *dbLocks) unlockFlush() {
 	l.flushMu.Unlock()
 }
 
+// lockFlushWaiter takes flushMu as a View or maintenance operation does:
+// counted in flushAwaited, so that a flusher holding it lets it go between
+// chunks or in its grace period (yieldFlush), and behind a flusher that
+// wants it back. A WriteTx begun with a View open takes it so: the
+// flusher may be waiting for that View (GraceYield.tla).
+func (l *dbLocks) lockFlushWaiter() {
+	for {
+		l.waitNoFlushWaiting()
+		l.awaitFlush()
+		l.flushMu.Lock()
+		l.flushAwaited.Add(-1)
+		if !l.flushWaiting.Load() {
+			l.flushAdmits.Add(1)
+			return
+		}
+		l.flushMu.Unlock()
+	}
+}
+
 // yieldFlush lets flushMu go, between two chunks of a flush, to the View
 // or maintenance operation waiting for it. Holding nothing, it waits until
 // one has been admitted, and then takes flushMu back ahead of any that has

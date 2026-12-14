@@ -1731,6 +1731,10 @@ type FlexDB struct {
 	// frozenGraced: the flusher's grace period for the frozen memtable
 	// has ended (MVCC.md 4.7, G2). Cleared by each rotation.
 	frozenGraced bool
+	// frozenE is the epoch when the frozen memtable was made: a grace
+	// period begun after it is the frozen memtable's (G2;
+	// mvccState.graceEndedSince).
+	frozenE uint64
 
 	flushSeq      uint64 // incremented on each memtable flush (inline or background)
 	dirSyncNeeded bool
@@ -6958,8 +6962,18 @@ flush:
 	fz := db.frozen
 	if !db.frozenGraced {
 		// G2: no reader whose snapshot may be below fz's versions is
-		// left before the install starts. Holds flushMu only.
-		db.mvcc.flushGrace()
+		// left before the install starts. Holds flushMu only, and lets
+		// it go to a View, maintenance operation or WriteTx waiting for
+		// it: one may be inside a View this grace period waits for
+		// (GraceYield.tla, FYieldGrace).
+		for spins := 0; !db.mvcc.graceEndedSince(db.frozenE); spins++ {
+			if L.flushAwaited.Load() > 0 {
+				db.flushYields.Add(1)
+				L.yieldFlush()
+				goto flush
+			}
+			graceBackoff(spins)
+		}
 		db.frozenGraced = true
 	}
 	// Put fz in key order now, with the readers going, not in the first

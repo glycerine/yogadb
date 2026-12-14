@@ -954,9 +954,10 @@ func (roTx *ReadOnlyTx) DescendRange(lessOrEqual, greaterThan string, callback f
 //
 // Update inside a View's fn works: with a View open, Update begins by
 // rotating the memtable rather than flushing it, which would wait for the
-// open Views. It still waits, as a flush, in one case: an older memtable
-// is frozen, not yet installed, and the active one holds writes too;
-// then it waits for the View it was called in, and does not return.
+// open Views. If an older memtable is frozen, its install still waiting
+// for an open View, and the active one holds writes too, Update fails
+// with ErrMemoryFull rather than wait for that View, which may be its
+// own (GraceYield.tla); the flusher, waiting for Views, lets it in.
 func (db *FlexDB) Update(fn func(rw *WriteTx) error) (err error) {
 	db.requireReadsAllowed()
 	if tx, err := db.beginSharedTx(true); err != nil {

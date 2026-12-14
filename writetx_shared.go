@@ -32,8 +32,14 @@ func (db *FlexDB) sharedSyncOK() bool {
 // the exclusive path; then it holds nothing.
 func (db *FlexDB) beginSharedTx(managedByUpdate bool) (*WriteTx, error) {
 	L := &db.topMutRW
+	// With a View open, which may be the caller's own, flushMu is taken
+	// as a waiter, which a flusher waiting out that View lets in.
+	lock := L.lockFlush
+	if db.viewsOpen() {
+		lock = L.lockFlushWaiter
+	}
 	// The memtables change only under flushMu.
-	L.lockFlush()
+	lock()
 	ok := db.sharedTxOK()
 	busy := !db.mt.empty.Load() || db.frozen != nil
 	L.unlockFlush()
@@ -47,12 +53,15 @@ func (db *FlexDB) beginSharedTx(managedByUpdate bool) (*WriteTx, error) {
 	// rotation gives it with no wait. Without one, flush most of the
 	// memtable with the writers running.
 	views := db.viewsOpen()
+	if views {
+		lock = L.lockFlushWaiter
+	}
 	if busy && !views {
 		if err := db.doFlush(); err != nil {
 			return nil, fmt.Errorf("flexdb: begin write transaction flush: %w", err)
 		}
 	}
-	L.lockFlush()
+	lock()
 	L.flusherStopWriters()
 	release := func() {
 		L.flusherResumeWriters()
@@ -66,6 +75,17 @@ func (db *FlexDB) beginSharedTx(managedByUpdate bool) (*WriteTx, error) {
 	// a frozen memtable stays frozen if the active one is empty, or is
 	// installed (waiting for the Views) only to make room to rotate.
 	if db.frozen != nil && (!views || !db.mt.empty.Load()) {
+		// To rotate, the frozen memtable goes first; with a View open,
+		// only if its grace period has ended, else the transaction fails
+		// rather than wait for a View (GraceYield.tla, TFail; as a Put
+		// at the hard cap does).
+		if views && !db.frozenGraced {
+			if !db.mvcc.graceEndedSince(db.frozenE) {
+				release()
+				return nil, fmt.Errorf("flexdb: begin write transaction: a frozen memtable waits for an open View: %w", ErrMemoryFull)
+			}
+			db.frozenGraced = true
+		}
 		if err := db.installFrozenHeld(); err != nil {
 			release()
 			return nil, err

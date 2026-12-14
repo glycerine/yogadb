@@ -123,3 +123,52 @@ func TestUpdateInsideViewRecovers(t *testing.T) {
 		}
 	}
 }
+
+// TestUpdateInsideViewBehindFlush: the background flusher rotates while a
+// View is open and waits out that View in its grace period; then the
+// active memtable gets writes, and Update is called inside the View. It
+// must return (GraceYield.tla): the flusher lets flushMu go to it, and it
+// fails with ErrMemoryFull rather than wait for its own View. After the
+// View, Updates work again and the flush finishes.
+func TestUpdateInsideViewBehindFlush(t *testing.T) {
+	db, _ := openTestDB(t, &Config{BackgroundFlushInterval: time.Hour})
+	defer db.Close()
+	panicOn(db.View(func(ro *ReadOnlyTx) error {
+		_, err := db.Put("a", []byte("1"), 0)
+		panicOn(err)
+		db.kickFlush()
+		for i := 0; db.mset.Load().frozen == nil; i++ {
+			if i > 1000 {
+				t.Fatalf("the flusher did not rotate")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		_, err = db.Put("b", []byte("2"), 0)
+		panicOn(err)
+		done := make(chan error, 1)
+		go func() {
+			done <- db.Update(func(rw *WriteTx) error {
+				_, err := rw.Put("k", []byte("v"), 0)
+				return err
+			})
+		}()
+		select {
+		case err := <-done:
+			if !errors.Is(err, ErrMemoryFull) {
+				t.Errorf("Update inside a View behind a flush: %v, want ErrMemoryFull", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("Update inside a View behind a flush did not return in 10s")
+		}
+		return nil
+	}))
+	panicOn(db.Update(func(rw *WriteTx) error {
+		_, err := rw.Put("k", []byte("v2"), 0)
+		return err
+	}))
+	for k, want := range map[string]string{"a": "1", "b": "2", "k": "v2"} {
+		if v, ok, _, _, _ := db.Get(k); !ok || string(v) != want {
+			t.Errorf("%s: %q %v, want %q", k, v, ok, want)
+		}
+	}
+}

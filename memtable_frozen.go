@@ -287,6 +287,7 @@ func (db *FlexDB) rotateSwap(nm *memtable) {
 	db.frozenGraced = false
 	db.mt = nm
 	db.publishMemSet()
+	db.frozenE = db.mvcc.epoch.Load()
 	db.rotations++
 	db.belowMaybe.Store(true)
 }

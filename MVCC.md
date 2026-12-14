@@ -1501,7 +1501,14 @@ View for as long as it lives. Closing it needs the flusher to yield
 chunks (`flushAwaited`, `yieldFlush`, FYield in NewLocking.tla), which
 needs the grace period to be suspendable (`graceBusy` is held across the
 wait) and the second frozen slot; that is a change to the locking
-protocol, to be modeled in NewLocking.tla first.
+protocol, to be modeled in NewLocking.tla first. Modeled in `GraceYield.tla`
+(aa60d9f) and built: the flusher's grace period polls
+`graceEndedSince` and yields `flushMu` to a waiter (`lockFlushWaiter`,
+which a WriteTx begun with a View open uses); a WriteTx that must
+install a frozen memtable whose grace period has not ended fails with
+`ErrMemoryFull` instead of waiting, as a Put at the hard cap does. One
+frozen slot suffices; a second without the failure would still hang
+(`GraceYield_Bug_twowait`). `TestUpdateInsideViewBehindFlush`.
 
 Reverting is per step: each is a commit, or a few, on `mvcc`.
 
