@@ -1196,6 +1196,24 @@ latency while a flush installs.
    interval through lfRows, and a cold line per interval entry. A
    reader index of degree 128 measured 2% better than 64, for twice the
    flusher's copying per anchor inserted; not taken.
+
+   Sizing the memtable index at 2n entries, not 4n, cut the Batch
+   Random repro's live heap by 33MB and RSS to 575MB, about 2.5% faster
+   (c6b77f2; memtable Get and Set unchanged). Making the sub-table's
+   key-ordered list lazy (only tests read it) measured no better and
+   is not taken.
+
+   unified_bench's Prefix Scan measures 200 queries, about 3ms, in a
+   fresh process, and there mvcc stays 20-30% behind (6.3-6.6M against
+   8.3-9.1M): per query, BeginView, NewIter and Seek take 6-8us against
+   4.3-4.6us, and the 100 Nexts 6.6-7.1us against 5.7-5.8us
+   (-treedb-iter-debug). The same database, the same keys and Views,
+   the same config, run by a test binary that opens it in a fresh
+   process does not show it: 200 or 2000 queries, after a Sync or a
+   full scan or neither, come out within noise of master or about 5%
+   behind (16.7M against 17.5M over eight alternating runs), with no
+   stripe fallbacks and nothing blocking. The cause of the difference
+   inside unified_bench's process is not yet found.
 5. **Lower layer, Tier 1.** Interval views, `lowerMu`, no read sweeps; the
    read stripes go. Acceptance: full scan against flush. A scan running
    through a flush should no longer delay it or be delayed by it.
