@@ -1487,7 +1487,9 @@ memtable becoming the model's frozen list (`MaxFrozen` in MVCC.tla,
 checked at 2): `memSet`, `memView{a, f}` and the iterators' merge, Get's
 memtable walk (`memGetIn`), the pending key counts (`pending_keystate`),
 and install with its grace period per frozen memtable, oldest first.
-Not built: it reworks every read path for one case.
+It also needs a MEMWAL file per frozen memtable (there is one
+name, `FLEXDB.MEMWAL.FROZEN`) and recovery replaying them oldest first.
+Not built: it reworks every read path and crash recovery for one case.
 
 Reverting is per step: each is a commit, or a few, on `mvcc`.
 
