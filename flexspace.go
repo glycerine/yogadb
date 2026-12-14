@@ -506,6 +506,31 @@ type FlexSpace struct {
 type flexSpaceReadCursor struct {
 	pos   Pos
 	epoch uint64
+	// locate, if set, asks readR for the extents it read (ext), and
+	// whether all were on disk (offDisk false): a location a reader with
+	// no lock may use (anchorLoc).
+	locate  bool
+	offDisk bool
+	ext     []Offlen
+}
+
+// onDisk reports whether the physical bytes [poff, poff+n) are on disk:
+// not in the write buffer past what was written out, nor in a pending
+// block not yet written. Its caller is the writer, or holds it off.
+func (ff *FlexSpace) onDisk(poff, n uint64) bool {
+	bm := ff.bm
+	b := poff >> FLEXSPACE_BLOCK_BITS
+	end := (poff & (FLEXSPACE_BLOCK_SIZE - 1)) + n
+	return !((b == bm.blkid && end > bm.flushedOff) ||
+		(bm.pend.buf != nil && b == bm.pend.blkid && !bm.pend.written))
+}
+
+// ReadLocated is ReadFragmentation that also returns where the bytes are
+// on disk, if all are (ok).
+func (ff *FlexSpace) ReadLocated(buf []byte, loff, length uint64) (n int, frag uint64, ext []Offlen, ok bool, err error) {
+	cursor := flexSpaceReadCursor{locate: true}
+	n, err = ff.readR(buf, loff, length, &frag, &cursor)
+	return n, frag, cursor.ext, err == nil && !cursor.offDisk, err
 }
 
 // ======================== Log helpers ========================
@@ -980,6 +1005,13 @@ func (ff *FlexSpace) readR(buf []byte, loff, length uint64, frag *uint64, cursor
 			slen = tlen
 		}
 		poff := ext.Address() + uint64(fp.Diff)
+		if cursor.locate && !cursor.offDisk {
+			if ext.IsHole() || !ff.onDisk(poff, slen) {
+				cursor.offDisk = true
+			} else {
+				cursor.ext = append(cursor.ext, Offlen{Poff: poff, Len: slen})
+			}
+		}
 
 		// Try in-memory buffer first, then disk
 		r := ff.bm.read(b, poff, slen)

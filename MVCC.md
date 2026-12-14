@@ -749,6 +749,15 @@ contents (514,248 states); without the bump on a move it does not
 (`TotalLocs_Bug_nobump`). What is
 left: entries the writer installs (from FlexSpace, not a location) are
 still queued at eviction, and a GC's moves wait for the next publish.
+Entries the writer loads, built next: the load reads the page through
+the FlexTree anyway, so `ReadLocated` returns the extents it read when
+all are on disk (`onDisk`, the test `publishLocs` uses), and the entry
+keeps them as its location. A first try that instead had `publishLocs`
+stamp every cached entry the writer loaded or moved cost a flush 1.15
+allocations per key against 0.19 (it re-queried pages still in the write
+buffer at every publish); this one costs none measurable. Left: a page
+the writer moves keeps no location until a publish after it reaches
+disk, and a GC's moves.
 
 **Recommendation.** B, if any. A's only gain over B is reads of the
 FlexTree itself with no lock, which no reader needs once locations are

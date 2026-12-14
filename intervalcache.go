@@ -119,7 +119,10 @@ type intervalCacheEntry struct {
 	// reader installs the entry from a location, good while the anchor's
 	// seq is eloc.seq (a page write bumps seq: pageWrite). Eviction
 	// publishes it (MVCC.md 8.2, rule (i); TotalLocs.tla). Under p.mu.
-	eloc    *anchorLoc
+	eloc *anchorLoc
+	// lloc is the location a load found (loadInterval), written with no
+	// lock while loading; getEntry moves it to eloc under p.mu.
+	lloc    *anchorLoc
 	access  int32 // clock chance counter (atomic)
 	refcnt  int32 // active users (atomic)
 	loadErr error // error from loadInterval (nil on success)
@@ -693,6 +696,9 @@ func (p *intervalCachePartition) getEntry(anchor *dbAnchor, anchorLoff uint64, d
 
 	p.mu.Lock()
 	p.size += int64(fce.size)
+	if fce.loadErr == nil {
+		fce.eloc, fce.lloc = fce.lloc, nil
+	}
 	fce.loading.Store(false) // publishes kvs, count, loadErr
 	atomic.StoreInt32(&fce.access, intervalCacheEntryChance)
 	p.calibrate()
@@ -722,7 +728,7 @@ func (p *intervalCachePartition) loadInterval(fce *intervalCacheEntry, anchor *d
 	}
 	itvbuf := make([]byte, anchor.psize)
 	var frag uint64
-	n, fragOut, err := db.ff.ReadFragmentation(itvbuf, anchorLoff, uint64(anchor.psize))
+	n, fragOut, ext, located, err := db.ff.ReadLocated(itvbuf, anchorLoff, uint64(anchor.psize))
 	if err != nil {
 		return fmt.Errorf("flexdb: loadInterval ReadFragmentation at loff %d psize %d: %w", anchorLoff, anchor.psize, err)
 	}
@@ -730,6 +736,13 @@ func (p *intervalCachePartition) loadInterval(fce *intervalCacheEntry, anchor *d
 		return fmt.Errorf("flexdb: loadInterval short read at loff %d: got %d, want %d", anchorLoff, n, anchor.psize)
 	}
 	frag = fragOut
+	if located {
+		// Where the page is on disk, for the entry to publish when it is
+		// evicted (MVCC.md 8.2; TotalLocs.tla, WriterRestamps). The seq
+		// is the one this entry's install set; getEntry stores it.
+		fce.lloc = &anchorLoc{ext: ext, psize: anchor.psize, unsorted: anchor.unsorted,
+			seq: anchor.seq.Load(), gcgen: db.ff.gcGen.Load()}
+	}
 
 	src := itvbuf
 	if slottedPageIsSlotted(src) {
