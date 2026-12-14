@@ -1,7 +1,7 @@
 #!/bin/bash
 # Runs every config except the large one (Safety_all) and prints one line
 # each. Configs named Bug_*, *_nopending and *_noturn* are expected to
-# report a violation, and so is Reach_viewmidflush: it shows that a View
+# report a violation (ViewSlots_Bug_* too), and so is Reach_viewmidflush: it shows that a View
 # does run part-way through a flush. The liveness configs take a few minutes each.
 cd "$(dirname "$0")"
 run() { # module config [extra TLC args]
@@ -26,3 +26,6 @@ for c in Live_views Live_finder Live_maint Live_gate Live_gate_merge \
          Bug_waitroom Bug_priority_live Bug_turnstile Bug_readerturn_live; do
   run NewLocking $c -lncheck final
 done
+# The interval view's two slots (intervalcache.go publish/view).
+run ViewSlots ViewSlots
+run ViewSlots ViewSlots_Bug_noannounce
