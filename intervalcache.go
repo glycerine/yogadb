@@ -77,6 +77,15 @@ func (a *dbAnchor) storeFce(fce *intervalCacheEntry) {
 }
 
 type intervalCacheEntry struct {
+	// First, on one cache line, what a lock-free reader reads: rows, the
+	// first header it points to (vfirst, filled by the first publish,
+	// once), and loading. Entries are never reused, so vfirst too is
+	// written only once.
+	rows       atomic.Pointer[[]KV]
+	vfirst     []KV
+	vfirstUsed bool
+	loading    atomic.Bool // being loaded; set before the entry is published
+
 	anchor    *dbAnchor
 	kvs       []KV                    // decoded KV slice (sorted when unsorted==0)
 	size      int                     // sum of kvSizeApprox for all kvs
@@ -89,7 +98,6 @@ type intervalCacheEntry struct {
 	dirtyNode *memSparseIndexTreeNode // leaf node containing anchor (set when dirty=true)
 	access    int32                   // clock chance counter (atomic)
 	refcnt    int32                   // active users (atomic)
-	loading   atomic.Bool             // being loaded; set before the entry is published
 	loadErr   error                   // error from loadInterval (nil on success)
 	prev      *intervalCacheEntry
 	next      *intervalCacheEntry
@@ -98,11 +106,11 @@ type intervalCacheEntry struct {
 	// fits; flushDirtyPages finishes it. The flusher's alone.
 	pageWritten bool
 
-	// rows is the entry's contents as published to lock-free readers
-	// (MVCC.md, section 8.1): kvs[:count] as of the last publish, never
-	// written again below its length. kvs, count and size are the
-	// writers' working copy; each change to them ends with publish.
-	rows atomic.Pointer[[]KV]
+	// rows (above) is the entry's contents as published to lock-free
+	// readers (MVCC.md, section 8.1): kvs[:count] as of the last
+	// publish, never written again below its length. kvs, count and size
+	// are the writers' working copy; each change to them ends with
+	// publish.
 	// vfree: headers for publish to fill, each once (publish).
 	vfree [][]KV
 	// held: a split moved rows out of this entry, and its view keeps
@@ -127,11 +135,17 @@ func (fce *intervalCacheEntry) publish() {
 	// Headers come a block at a time, each filled once and never
 	// written again (a reader may hold any of them), so a publish
 	// costs an eighth of an allocation.
-	if len(fce.vfree) == 0 {
-		fce.vfree = make([][]KV, 8)
+	var v *[]KV
+	if !fce.vfirstUsed {
+		fce.vfirstUsed = true
+		v = &fce.vfirst
+	} else {
+		if len(fce.vfree) == 0 {
+			fce.vfree = make([][]KV, 8)
+		}
+		v = &fce.vfree[0]
+		fce.vfree = fce.vfree[1:]
 	}
-	v := &fce.vfree[0]
-	fce.vfree = fce.vfree[1:]
 	*v = fce.kvs[:fce.count:fce.count]
 	fce.rows.Store(v)
 }
