@@ -1151,10 +1151,11 @@ func (db *FlexDB) beginWriteTxLocked(managedByUpdate bool) (*WriteTx, error) {
 // MVCC.
 //
 // Do NOT open a View inside fn and wait for it. A maintenance operation
-// that asks for the database meanwhile (a vacuum, a checkpoint, a Sync or
-// WriteTx in a state that needs everyone out) waits for the outer View
-// and keeps new Views out while it does, the inner one included, which
-// then never opens: fn never returns. It is the rule of a sync.RWMutex
+// that asks for the database meanwhile (a vacuum, a merge, a snapshot's
+// begin or end, CheckIntegrity, Close, a Sync or WriteTx in a state that
+// needs everyone out) waits for the outer View and keeps new Views out
+// while it does, the inner one included, which then never opens: fn
+// never returns. It is the rule of a sync.RWMutex
 // read-locked twice by one goroutine, and for the same reason: readers
 // that keep coming must not hold a writer off for ever. An Update inside
 // fn is allowed (see Update).
