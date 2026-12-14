@@ -62,6 +62,15 @@ type anchorLoc struct {
 	gcgen    uint64
 }
 
+// pageWrite is called before the anchor's page is written somewhere new
+// (an update that may move it, or an insert): the page's old location,
+// wherever it was kept, is good no more. A write in place (Overwrite)
+// needs none: the page stays where it was.
+func (a *dbAnchor) pageWrite() {
+	a.seq.Add(1)
+	a.loc.Store(nil)
+}
+
 // loadFce atomically loads anchor.fce. Safe for lock-free reads.
 func (a *dbAnchor) loadFce() *intervalCacheEntry {
 	return (*intervalCacheEntry)(atomic.LoadPointer((*unsafe.Pointer)(unsafe.Pointer(&a.fce))))
@@ -106,11 +115,16 @@ type intervalCacheEntry struct {
 	frag      bool                    // needs defrag
 	dirty     bool                    // modified in cache, not yet written to FlexSpace
 	dirtyNode *memSparseIndexTreeNode // leaf node containing anchor (set when dirty=true)
-	access    int32                   // clock chance counter (atomic)
-	refcnt    int32                   // active users (atomic)
-	loadErr   error                   // error from loadInterval (nil on success)
-	prev      *intervalCacheEntry
-	next      *intervalCacheEntry
+	// eloc is where the entry's page is on disk, if known: set when a
+	// reader installs the entry from a location, good while the anchor's
+	// seq is eloc.seq (a page write bumps seq: pageWrite). Eviction
+	// publishes it (MVCC.md 8.2, rule (i); TotalLocs.tla). Under p.mu.
+	eloc    *anchorLoc
+	access  int32 // clock chance counter (atomic)
+	refcnt  int32 // active users (atomic)
+	loadErr error // error from loadInterval (nil on success)
+	prev    *intervalCacheEntry
+	next    *intervalCacheEntry
 
 	// pageWritten: writeDirtyPagesInPlace wrote the page, which still
 	// fits; flushDirtyPages finishes it. The flusher's alone.
@@ -460,7 +474,7 @@ func (p *intervalCachePartition) installCleanEntryWithSizeMaybeOwned(anchor *dbA
 // (storeFce), so the rows are the page as it is. Never dirty: the
 // writers' paths look only at dirty entries, and a writer that loads a
 // finds this entry, as it would one a striped reader loaded.
-func (p *intervalCachePartition) installRead(a *dbAnchor, kvs []KV, seq uint64) {
+func (p *intervalCachePartition) installRead(a *dbAnchor, kvs []KV, seq uint64, loc *anchorLoc) {
 	fce := &intervalCacheEntry{anchor: a, kvs: kvs, count: len(kvs)}
 	for i := range kvs {
 		fce.size += kvSizeApprox(&kvs[i])
@@ -469,6 +483,11 @@ func (p *intervalCachePartition) installRead(a *dbAnchor, kvs []KV, seq uint64) 
 	p.mu.Lock()
 	if a.loadFce() == nil && a.seq.Load() == seq {
 		a.storeFce(fce)
+		if loc != nil {
+			el := *loc
+			el.seq = a.seq.Load()
+			fce.eloc = &el
+		}
 		p.insertIntoClock(fce)
 		atomic.StoreInt32(&fce.access, intervalCacheEntryChance)
 		p.size += int64(32 + fce.size)
@@ -619,10 +638,24 @@ func (p *intervalCachePartition) calibrate() {
 			break
 		}
 		a := victim.anchor
+		el := victim.eloc
 		freed := p.freeEntry(victim)
 		p.size -= freed
 		if a != nil && a.psize > 0 && p.db != nil {
-			p.db.queueLoc(a)
+			// The page is where eloc says unless a write moved it
+			// (pageWrite: seq) or a GC did (gcgen, checked by readers);
+			// a write in place (Overwrite) leaves it there, with the
+			// entry's contents, encoded as a.unsorted says.
+			if el != nil && el.seq == a.seq.Load() && el.psize == a.psize {
+				if el.unsorted != a.unsorted {
+					c := *el
+					c.unsorted = a.unsorted
+					el = &c
+				}
+				a.loc.Store(el)
+			} else {
+				p.db.queueLoc(a)
+			}
 		}
 	}
 }

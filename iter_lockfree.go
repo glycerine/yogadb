@@ -100,7 +100,7 @@ func (db *FlexDB) lfPage(a *dbAnchor) ([]KV, bool) {
 		return nil, false
 	}
 	if p := db.cache.getPartition(a); !p.wouldEvictToAdmit(loc.psize) {
-		p.installRead(a, kvs, s1)
+		p.installRead(a, kvs, s1, loc)
 	}
 	return kvs, true
 }

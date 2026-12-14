@@ -2,6 +2,7 @@ package yogadb
 
 import (
 	"fmt"
+	"sync/atomic"
 	"testing"
 )
 
@@ -95,4 +96,104 @@ func TestTotalLocs(t *testing.T) {
 		}
 	}
 	check("after Gets")
+}
+
+// evictAll evicts every evictable cache entry, as a writer's install
+// would, with no publishLocs after.
+func evictAll(db *FlexDB) {
+	for i := range db.cache.partitions {
+		p := &db.cache.partitions[i]
+		p.mu.Lock()
+		c := p.cap
+		p.cap = 0
+		for e := p.tick; e != nil; e = p.tick {
+			atomic.StoreInt32(&e.access, 0)
+			s := p.size
+			p.calibrate()
+			if p.size == s {
+				break
+			}
+		}
+		p.cap = c
+		p.mu.Unlock()
+	}
+}
+
+// TestEvictionPublishes: an entry a reader installed from a location is
+// located again the moment it is evicted, with no publish by the writer
+// (MVCC.md 8.2 rule (i)); and once its page is rewritten, its old
+// location is never trusted (the rewrite bumps seq).
+func TestEvictionPublishes(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &Config{OmitMemWalFsync: true, DisableBackgroundFlush: true, CacheMB: 64}
+	db, err := OpenFlexDB(dir, cfg)
+	panicOn(err)
+	db.AllowReads()
+	const n = 20000
+	key := func(i int) string { return fmt.Sprintf("k%06d", i) }
+	val := func(i, r int) string { return fmt.Sprintf("%s-%d-0123456789", key(i), r) }
+	b := db.NewBatch()
+	for i := 0; i < n; i++ {
+		panicOn(b.Set(key(i), []byte(val(i, 0)), 0))
+	}
+	_, err = b.Commit(false)
+	panicOn(err)
+	b.Close()
+	panicOn(db.Sync())
+	db.Close()
+
+	db, err = OpenFlexDB(dir, cfg)
+	panicOn(err)
+	defer db.Close()
+	db.AllowReads()
+	// Empty the cache the open filled, and locate everything, as the
+	// writer does at a sweep's end; then readers install every interval
+	// from its location.
+	evictAll(db)
+	db.publishLocs()
+	// Readers install every interval from its location.
+	for i := 0; i < n; i++ {
+		if _, ok, handled := db.lowerMiss(key(i)); handled && !ok {
+			t.Fatalf("lowerMiss %s: not found", key(i))
+		}
+	}
+	c0, _, _ := checkTotalLocs(db)
+	if c0 == 0 {
+		t.Fatalf("no interval cached by readers")
+	}
+	evictAll(db)
+	c, l, ne := checkTotalLocs(db)
+	t.Logf("after evicting reader-installed entries: cached %d located %d neither %d", c, l, ne)
+	if ne != 0 {
+		t.Errorf("%d evicted intervals neither cached nor located", ne)
+	}
+
+	// Rewrite every 10th key's page, twice: the first rewrite pads a
+	// page (it grows), the second writes it in place. Before each, the
+	// readers have the pages cached with their locations.
+	for r := 1; r <= 2; r++ {
+		for i := 0; i < n; i++ {
+			_, _, _ = db.lowerMiss(key(i))
+		}
+		for i := 0; i < n; i += 10 {
+			_, err := db.Put(key(i), []byte(val(i, r)), 0)
+			panicOn(err)
+		}
+		panicOn(db.Sync())
+		evictAll(db)
+		if _, _, ne := checkTotalLocs(db); r == 2 && ne != 0 {
+			t.Errorf("round 2: %d intervals written in place, then evicted, not located", ne)
+		}
+		for i := 0; i < n; i++ {
+			want := 0
+			if i%10 == 0 {
+				want = r
+			}
+			kv, ok, handled := db.lowerMiss(key(i))
+			if handled && (!ok || string(kv.Value) != val(i, want)) {
+				t.Fatalf("round %d: lowerMiss %s after a rewrite = %q %v, want %q", r, key(i), kv.Value, ok, val(i, want))
+			}
+		}
+		db.publishLocs()
+	}
 }

@@ -285,7 +285,7 @@ func (db *FlexDB) lowerMiss(key string) (kv KV, ok, handled bool) {
 		if db.testHookInstallRead != nil {
 			db.testHookInstallRead()
 		}
-		p.installRead(a, kvs, s1)
+		p.installRead(a, kvs, s1, loc)
 		idx, eq := intervalViewFindKeyGE(kvs, key)
 		if eq {
 			kv = kvs[idx]

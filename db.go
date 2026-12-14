@@ -1391,6 +1391,7 @@ func (db *FlexDB) updateAnchorPage(anchor *dbAnchor, anchorLoff uint64, buf []by
 	if anchor == nil {
 		return -1, fmt.Errorf("flexdb: cannot update nil anchor at loff=%d", anchorLoff)
 	}
+	anchor.pageWrite()
 	tag := flexdbTagGenerate(true, anchor.unsorted)
 	n, err := db.ff.updateR(buf, anchorLoff, uint64(len(buf)), uint64(oldPSize), tag)
 	if err != nil {
@@ -6180,6 +6181,7 @@ func (db *FlexDB) putPassthroughInitial(kv KV, nh *memSparseIndexTreeHandler, an
 	psize := uint32(len(buf))
 
 	tag := flexdbTagGenerate(true, 0)
+	anchor.pageWrite()
 	if _, err := db.ff.InsertWTag(buf, anchorLoff, uint64(psize), tag); err != nil {
 		return fmt.Errorf("putPassthroughInitial insert anchor key=%q loff=%d psize=%d maxLoff=%d: %w",
 			anchor.key, anchorLoff, psize, db.ff.tree.MaxLoff, err)
@@ -6305,6 +6307,7 @@ func (db *FlexDB) treeInsertAnchor(nh *memSparseIndexTreeHandler, partition *int
 	newAnchorLoff := anchorLoff + uint64(leftPSize)
 	newAnchorKey := fce.kvs[leftCount].Key
 	tag := flexdbTagGenerate(true, 0)
+	// (A new anchor: no location of it can exist yet.)
 	if _, err := db.ff.InsertWTag(rightBuf, newAnchorLoff, uint64(rightPSize), tag); err != nil {
 		return fmt.Errorf("treeInsertAnchor insert right anchor key=%q loff=%d psize=%d maxLoff=%d: %w",
 			newAnchorKey, newAnchorLoff, rightPSize, db.ff.tree.MaxLoff, err)
