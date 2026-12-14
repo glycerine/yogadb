@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"testing"
 	"time"
+
+	"github.com/glycerine/vfs"
 )
 
 func loadBatchForMergeTest(t *testing.T, db *FlexDB, records ...struct {
@@ -348,4 +350,201 @@ func TestMergeFromDatabaseCopiesSourceVLOGValues(t *testing.T) {
 		t.Fatalf("merged large value vtyp=%d, want 99", vtyp)
 	}
 	mustCheckIntegrity(t, dst)
+}
+
+// A merge checkpoints a new FlexTree after the pages of the one it
+// replaces, which are then free. They were not put on the free list, so
+// until the database was reopened no checkpoint used them, and every merge
+// grew FLEXTREE.PAGES by a whole tree.
+func TestMergeFromReusesTreeSlots(t *testing.T) {
+	dst, _ := openTestDB(t, &Config{DisableBackgroundFlush: true})
+	for i := 0; i < 20000; i++ {
+		if _, err := dst.Put(fmt.Sprintf("k%06d", i), []byte("valuevaluevalue"), 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := dst.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	var slots []int64
+	for round := 0; round < 5; round++ {
+		src, _ := openTestDB(t, &Config{DisableBackgroundFlush: true})
+		if _, err := src.Put(fmt.Sprintf("s%06d", round), []byte("x"), 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := src.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := dst.MergeFrom(src); err != nil {
+			t.Fatal(err)
+		}
+		src.Close()
+		slots = append(slots, dst.ff.tree.maxSlotID)
+	}
+	nodes := dst.ff.tree.NodeCount
+	if nodes < 5 {
+		t.Fatalf("tree of %d nodes: too small to tell", nodes)
+	}
+	// Two trees' worth of slots is all a checkpoint ever needs: the tree
+	// and the one it replaces.
+	if last := slots[len(slots)-1]; last > 3*int64(nodes) {
+		t.Errorf("FLEXTREE.PAGES has %d slots for a tree of %d nodes after 5 merges (after each: %v)", last, nodes, slots)
+	}
+	if slots[4] != slots[3] {
+		t.Errorf("the fifth merge took new slots: %v", slots)
+	}
+	// And the tree is what it should be.
+	for i := 0; i < 20000; i += 997 {
+		k := fmt.Sprintf("k%06d", i)
+		v, found, _, _, err := dst.Get(k)
+		if err != nil || !found || string(v) != "valuevaluevalue" {
+			t.Fatalf("Get(%q) = %q, %v, %v", k, v, found, err)
+		}
+	}
+}
+
+// A crash inside a merge's checkpoint, after its pages and before its
+// commit record, finds the destination as it was before the merge: the
+// new tree's pages went into slots the old tree had free and after its
+// last one, never over a page of the old tree.
+func TestRecovery_CrashInsideMergeCheckpoint(t *testing.T) {
+	for _, omit := range []bool{false, true} {
+		t.Run(fmt.Sprintf("omitRedoLog=%v", omit), func(t *testing.T) {
+			fs := vfs.NewCrashableMem()
+			cfg := func() *Config {
+				return &Config{FS: fs, OmitFlexSpaceOpsRedoLog: omit, DisableBackgroundFlush: true}
+			}
+			dstDir, srcDir := "/merge-crash-dst", "/merge-crash-src"
+			if err := fs.MkdirAll(dstDir, 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := fs.MkdirAll(srcDir, 0755); err != nil {
+				t.Fatal(err)
+			}
+			dst, err := OpenFlexDB(dstDir, cfg())
+			if err != nil {
+				t.Fatal(err)
+			}
+			dst.AllowReads()
+			val := func(i, gen int) []byte { return []byte(fmt.Sprintf("v%06d-gen%d-%040d", i, gen, i)) }
+			const n = 6000
+			// Several merges first, so that the tree on disk has free
+			// slots among its pages for the last one to use.
+			for gen := 0; gen < 4; gen++ {
+				for i := gen; i < n; i += 3 {
+					if _, err := dst.Put(fmt.Sprintf("k%06d", i), val(i, gen), 0); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := dst.Sync(); err != nil {
+					t.Fatal(err)
+				}
+				src, err := OpenFlexDB(fmt.Sprintf("%s%d", srcDir, gen), cfg())
+				if err != nil {
+					t.Fatal(err)
+				}
+				src.AllowReads()
+				if _, err := src.Put(fmt.Sprintf("early%06d", gen), []byte("e"), 0); err != nil {
+					t.Fatal(err)
+				}
+				if err := src.Sync(); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := dst.MergeFrom(src); err != nil {
+					t.Fatal(err)
+				}
+				src.Close()
+			}
+			if len(dst.ff.tree.freeSlots) == 0 {
+				t.Fatalf("the tree has no free slot: the test would not show a page written over one in use")
+			}
+			// What the destination holds now.
+			it := func(db *FlexDB) map[string]string {
+				m := map[string]string{}
+				err := db.View(func(ro *ReadOnlyTx) error {
+					ro.Ascend("", func(key string, value []byte, vtyp uint64, hlc HLC) bool {
+						m[key] = string(value)
+						return true
+					})
+					return nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return m
+			}
+			want := it(dst)
+			if len(want) < n/2 {
+				t.Fatalf("only %d keys", len(want))
+			}
+
+			src, err := OpenFlexDB(srcDir, cfg())
+			if err != nil {
+				t.Fatal(err)
+			}
+			src.AllowReads()
+			for i := 0; i < n; i += 2 {
+				if _, err := src.Put(fmt.Sprintf("k%06d", i), []byte("from-the-source"), 0); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := src.Sync(); err != nil {
+				t.Fatal(err)
+			}
+			wasFree := map[int64]bool{}
+			for _, sl := range dst.ff.tree.freeSlots {
+				wasFree[sl] = true
+			}
+			// The last checkpoint under the hook is the merge's own.
+			var crashed *vfs.MemFS
+			testHookSyncCoWBeforeCommit = func() {
+				crashed = fs.CrashClone(vfs.CrashCloneCfg{UnsyncedDataPercent: 0})
+			}
+			_, err = dst.MergeFrom(src)
+			testHookSyncCoWBeforeCommit = nil
+			if err != nil {
+				t.Fatal(err)
+			}
+			if crashed == nil {
+				t.Fatalf("the merge made no checkpoint")
+			}
+			reused := 0
+			for i := range dst.ff.tree.LeafArena {
+				if lf := &dst.ff.tree.LeafArena[i]; !lf.Freed && wasFree[lf.SlotID] {
+					reused++
+				}
+			}
+			if reused == 0 {
+				t.Fatalf("the merge's tree took none of the %d free slots", len(wasFree))
+			}
+			merged := it(dst)
+			if merged["k000000"] != "from-the-source" {
+				t.Fatalf("the merge did not take the source's value: %q", merged["k000000"])
+			}
+			src.Close()
+			dst.Close()
+
+			db2, err := OpenFlexDB(dstDir, &Config{FS: crashed, OmitFlexSpaceOpsRedoLog: omit, DisableBackgroundFlush: true})
+			if err != nil {
+				t.Fatalf("open after a crash inside the merge's checkpoint: %v", err)
+			}
+			defer db2.Close()
+			db2.AllowReads()
+			got := it(db2)
+			if len(got) != len(want) {
+				t.Errorf("%d keys after the crash, %d before the merge", len(got), len(want))
+			}
+			bad := 0
+			for k, v := range want {
+				if got[k] != v {
+					if bad++; bad <= 3 {
+						t.Errorf("key %q: %q after the crash, %q before the merge", k, got[k], v)
+					}
+				}
+			}
+			if bad > 0 {
+				t.Errorf("%d keys differ", bad)
+			}
+		})
+	}
 }

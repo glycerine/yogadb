@@ -389,7 +389,11 @@ func cloneFlexTreeForMerge(oldTree *FlexTree) *FlexTree {
 	newTree.cowEnabled = oldTree.cowEnabled
 	newTree.metaFD = oldTree.metaFD
 	newTree.nodeFD = oldTree.nodeFD
+	// The new tree's pages go into the slots the old tree, synced, has
+	// free, and after its last one: never over a page of the old tree,
+	// which is the tree until the new one's commit record is durable.
 	newTree.maxSlotID = oldTree.maxSlotID
+	newTree.freeSlots = append([]int64(nil), oldTree.freeSlots...)
 	newTree.nodesFileCap = oldTree.nodesFileCap
 	newTree.metaNextOff = oldTree.metaNextOff
 	newTree.metaFileCap = oldTree.metaFileCap
@@ -481,6 +485,9 @@ func (db *FlexDB) installMergedTreeLocked(newTree *FlexTree, appendEnd uint64, s
 	if err := db.ff.tree.SyncCoW(); err != nil {
 		return fmt.Errorf("flexdb merge: sync cow: %w", err)
 	}
+	// The old tree's pages are free now, and the new tree, made fresh,
+	// has no record of them.
+	db.ff.tree.rebuildFreeSlots()
 	db.ff.logTruncate()
 	db.ff.writeLogVersion()
 	db.ff.redoLogFlushAndSync()
