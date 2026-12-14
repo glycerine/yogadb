@@ -2911,21 +2911,40 @@ func (db *FlexDB) resolveVPtr(kv KV, x bool) (val []byte, vtyp uint64, hlc HLC, 
 //
 // Goroutine safe. Acquires the read lock internally.
 func (db *FlexDB) FetchLarge(kv *KV) (val []byte, vtyp uint64, hlc HLC, err error) {
+	return db.fetchLarge(kv, true)
+}
+
+// fetchLarge is FetchLarge; wantVtyp false skips finding the vtyp of a
+// value whose KV does not carry it (KVcloser.Fetch, which has it).
+func (db *FlexDB) fetchLarge(kv *KV, wantVtyp bool) (val []byte, vtyp uint64, hlc HLC, err error) {
 	if kv == nil {
 		return nil, 0, 0, fmt.Errorf("flexdb: FetchLarge called with nil KV")
 	}
 	db.requireReadsAllowed()
 	// As getFast: no read stripe, but inside the gate that keeps
-	// maintenance (a VLOG vacuum's file swap among it) out.
+	// maintenance (a VLOG vacuum's file swap among it) out. That is
+	// enough for the VLOG read; finding the vtyp reads the memtables and
+	// the lower layer, which a rotation or install changes, so it takes
+	// a read stripe (below).
 	L := &db.topMutRW
 	rs := &L.stripes[procHint()&L.stripeMask]
 	rs.fg.Add(1)
 	if !L.fastGate.Load() {
-		defer rs.fg.Add(-1)
 		if db.snapshotFault != nil {
+			rs.fg.Add(-1)
 			return nil, 0, 0, db.snapshotFault
 		}
-		return db.resolveVPtrForUserKV(*kv, false)
+		val, vtyp, hlc, err = db.resolveVPtr(*kv, false)
+		rs.fg.Add(-1)
+		if err != nil || !wantVtyp || !kv.HasVPtr() || len(kv.Value) == 8 {
+			return
+		}
+		stripe := L.lockRead()
+		if lookedUp, ok := db.lookupLargeVtypLocked(*kv, false); ok {
+			vtyp = lookedUp
+		}
+		L.unlockRead(stripe)
+		return
 	}
 	rs.fg.Add(-1)
 	db.stripeReads.Add(1)
@@ -2933,6 +2952,9 @@ func (db *FlexDB) FetchLarge(kv *KV) (val []byte, vtyp uint64, hlc HLC, err erro
 	defer L.unlockRead(stripe)
 	if db.snapshotFault != nil {
 		return nil, 0, 0, db.snapshotFault
+	}
+	if !wantVtyp {
+		return db.resolveVPtr(*kv, false)
 	}
 	return db.resolveVPtrForUserKV(*kv, false)
 }
@@ -4883,7 +4905,8 @@ func (s *KVcloser) Fetch() error {
 	if s.lockHeld {
 		val, _, _, err = s.db.lockHeldFetchLarge(&s.KV, s.x)
 	} else {
-		val, _, _, err = s.db.FetchLarge(&s.KV)
+		// The vtyp is s's own (below): only the value is read.
+		val, _, _, err = s.db.fetchLarge(&s.KV, false)
 	}
 	if err != nil {
 		return err
