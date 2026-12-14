@@ -273,6 +273,22 @@ func (m *mvccState) graceEndedSince(e uint64) bool {
 	return m.doneE.Load() > e
 }
 
+// graceEndsSoon is graceEndedSince, tried for a short while (a few
+// milliseconds at most): long enough for the point reads under way to
+// finish, never for a reader that stays, a View. For a caller that holds
+// a lock someone in a View may need, and so must not wait for one.
+func (m *mvccState) graceEndsSoon(e uint64) bool {
+	for spins := 0; spins < graceSoonSpins; spins++ {
+		if m.graceEndedSince(e) {
+			return true
+		}
+		graceBackoff(spins)
+	}
+	return m.graceEndedSince(e)
+}
+
+const graceSoonSpins = 100
+
 func (m *mvccState) reserve(w uint32, at HLC) {
 	m.pend[w].v.Store(int64(at))
 }

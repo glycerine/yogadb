@@ -386,10 +386,14 @@ func (db *FlexDB) retireFrozen(fz *memtable) error {
 // swapToSpare rotates an empty active memtable out for the spare, if the
 // spare has room for many more keys: a Sync's rotation leaves the next
 // writes a fresh memtable, which grows its arrays and index as they come,
-// while the memtable it flushed, already grown, waits as the spare. It
-// waits for the spare's grace period first, so that the rotation reuses
-// it. It reports whether it rotated; the caller then drops the empty
-// frozen memtable (doFlush).
+// while the memtable it flushed, already grown, waits as the spare. The
+// rotation reuses the spare only once its grace period has ended. That
+// is waited for briefly, for the point reads under way, and never for a
+// View: one still open, which may have opened during the install Sync
+// has just finished, would keep Sync, holding flushMu, until it closed
+// (TestSyncDoesNotWaitForLaterView). Then there is no swap. It reports
+// whether it rotated; the caller then drops the empty frozen memtable
+// (doFlush).
 func (db *FlexDB) swapToSpare() bool {
 	L := &db.topMutRW
 	L.lockFlush()
@@ -408,8 +412,8 @@ func (db *FlexDB) swapToSpare() bool {
 	if cs < swapToSpareMin || cs < 4*c {
 		return false
 	}
-	if db.spareDropE != 0 && !db.mvcc.graceEndedSince(db.spareDropE) {
-		db.mvcc.flushGrace()
+	if db.spareDropE != 0 && !db.mvcc.graceEndsSoon(db.spareDropE) {
+		return false
 	}
 	L.flusherStopWriters()
 	defer L.flusherResumeWriters()

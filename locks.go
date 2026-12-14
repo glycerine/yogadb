@@ -574,10 +574,19 @@ func (l *dbLocks) unlockFlush() {
 // chunks or in its grace period (yieldFlush), and behind a flusher that
 // wants it back. A WriteTx begun with a View open takes it so: the
 // flusher may be waiting for that View (GraceYield.tla).
+//
+// It counts itself before it waits for flushWaiting to clear, not after.
+// flushWaiting is set by whoever waits in lockFlush, not by the flusher
+// alone: a Sync queued behind a flusher that is waiting out a View keeps
+// it set until that View closes. A caller that waited for it first was
+// not counted, so that flusher never let it in: an Update inside that
+// View waited for its own View (ViewGate.tla, TxBegins;
+// TestUpdateInsideViewWithSyncWaiting). Counted, it makes the flusher let
+// flushMu go; whoever set flushWaiting then gets flushMu and clears it.
 func (l *dbLocks) lockFlushWaiter() {
 	for {
-		l.waitNoFlushWaiting()
 		l.awaitFlush()
+		l.waitNoFlushWaiting()
 		l.flushMu.Lock()
 		l.flushAwaited.Add(-1)
 		if !l.flushWaiting.Load() {
@@ -592,9 +601,11 @@ func (l *dbLocks) lockFlushWaiter() {
 // or maintenance operation waiting for it. Holding nothing, it waits until
 // one has been admitted, and then takes flushMu back ahead of any that has
 // not (FYield in formal/tla/NewLocking.tla). The caller has seen
-// flushAwaited above zero while holding flushMu. Each waiter it counted
-// is admitted when it gets flushMu: flushWaiting, the only thing that
-// turns one away, is clear until we set it again here.
+// flushAwaited above zero while holding flushMu. A waiter it counted is
+// admitted when it gets flushMu with flushWaiting clear. flushWaiting is
+// not ours here: it is set while another caller of lockFlush (a Sync, a
+// WriteTx begun with no View open) waits for flushMu, which that caller
+// now gets, and clears it.
 func (l *dbLocks) yieldFlush() {
 	admits := l.flushAdmits.Load()
 	l.flushMu.Unlock()

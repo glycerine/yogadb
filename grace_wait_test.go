@@ -1,0 +1,265 @@
+package yogadb
+
+import (
+	"fmt"
+	"sync"
+	"testing"
+	"time"
+)
+
+// Three waits for a reader that the lock models did not have (found by
+// checking formal/tla/ViewGate.tla against the code, step by step): in
+// each an operation waited for an open View while it held a lock that
+// someone in that View may need.
+
+// waitFrozen waits for a rotation.
+func waitFrozen(t *testing.T, db *FlexDB) {
+	t.Helper()
+	for i := 0; db.mset.Load().frozen == nil; i++ {
+		if i > 5000 {
+			t.Fatalf("no rotation")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// waitFlushWaiting waits until someone is queued in lockFlush behind a
+// holder of flushMu that keeps it: flushWaiting set, and staying set.
+func waitFlushWaiting(t *testing.T, db *FlexDB) {
+	t.Helper()
+	for i, set := 0, 0; set < 20; i++ {
+		if db.topMutRW.flushWaiting.Load() {
+			set++
+		} else {
+			set = 0
+		}
+		if i > 5000 {
+			t.Fatalf("nobody queued for flushMu")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// TestUpdateInsideViewWithSyncWaiting: an Update inside a View begins,
+// also when a Sync is waiting for the flush that waits for that View.
+//
+// The flusher waits out the Views open before its rotation holding
+// flushMu, and lets flushMu go to a WriteTx begun with a View open
+// (GraceYield.tla), which it knows of by flushAwaited. The WriteTx counted
+// itself there only after it had waited for flushWaiting to clear. A Sync
+// (any second caller of lockFlush) queued behind the flusher keeps
+// flushWaiting set for as long as it waits: until the View closes. So
+// the transaction was never counted, the flusher never let it in, and an
+// Update inside that View waited for its own View to close.
+func TestUpdateInsideViewWithSyncWaiting(t *testing.T) {
+	db, _ := openTestDB(t, &Config{BackgroundFlushInterval: time.Hour})
+	synced := make(chan error, 1)
+	done := make(chan error, 1)
+	panicOn(db.View(func(ro *ReadOnlyTx) error {
+		_, err := db.Put("a", []byte("1"), 0)
+		panicOn(err)
+		db.kickFlush()
+		// The flusher rotates, and waits for this View in its grace
+		// period, holding flushMu.
+		waitFrozen(t, db)
+		go func() { synced <- db.Sync() }()
+		waitFlushWaiting(t, db)
+		go func() {
+			done <- db.Update(func(rw *WriteTx) error {
+				_, err := rw.Put("k", []byte("v"), 0)
+				return err
+			})
+		}()
+		select {
+		case err := <-done:
+			done = nil
+			if err != nil {
+				t.Errorf("Update inside a View, a Sync waiting: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Errorf("Update inside a View did not begin in 3s while a Sync waited for the flusher: it waits for its own View to close")
+		}
+		return nil
+	}))
+	if done != nil {
+		<-done
+	}
+	select {
+	case err := <-synced:
+		panicOn(err)
+	case <-time.After(20 * time.Second):
+		t.Fatalf("Sync did not return after the View closed")
+	}
+	for k, want := range map[string]string{"a": "1", "k": "v"} {
+		if v, ok, _, _, _ := db.Get(k); !ok || string(v) != want {
+			t.Errorf("%s: %q %v, want %q", k, v, ok, want)
+		}
+	}
+}
+
+// pauseBetweenChunks makes the next flush stop between two of its install
+// chunks until release is closed; between is closed when it is there.
+func pauseBetweenChunks(t *testing.T) (between, release chan struct{}) {
+	between, release = make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	testHookBetweenChunks = func() {
+		once.Do(func() {
+			close(between)
+			<-release
+		})
+	}
+	t.Cleanup(func() { testHookBetweenChunks = nil })
+	return
+}
+
+func putMany(db *FlexDB, n int) {
+	b := db.NewBatch()
+	for i := 0; i < n; i++ {
+		panicOn(b.Set(fmt.Sprintf("k%06d", i), []byte("v"), 0))
+	}
+	_, err := b.Commit(false)
+	panicOn(err)
+	b.Close()
+}
+
+// TestUpdateBeginDoesNotWaitForView: a WriteTx's begin does not wait for
+// a View with the writers stopped.
+//
+// beginSharedTx asked once whether a View was open. Told none was, it
+// flushed the memtable (milliseconds to seconds, writers and readers
+// going on), then stopped the writers, rotated what they had written
+// meanwhile, and installed that at once: after a grace period that waits
+// for every reader registered before it, with no way out. A View opened
+// during the flush is such a reader. So the transaction waited for it to
+// close, holding flushMu and with every writer stopped: no Put ran for as
+// long as that View stayed open, and a Put inside that View was a
+// deadlock.
+func TestUpdateBeginDoesNotWaitForView(t *testing.T) {
+	db, _ := openTestDB(t, &Config{DisableBackgroundFlush: true})
+	putMany(db, 20_000)
+	between, release := pauseBetweenChunks(t)
+
+	type begun struct {
+		tx  *WriteTx
+		err error
+	}
+	began := make(chan begun, 1)
+	go func() {
+		tx, err := db.BeginUpdate()
+		began <- begun{tx, err}
+	}()
+	// BeginUpdate found no View open, and is flushing the memtable.
+	select {
+	case <-between:
+	case b := <-began:
+		t.Fatalf("BeginUpdate (err %v) did not flush in chunks: this test needs it to", b.err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("BeginUpdate never reached the hook")
+	}
+	// Meanwhile a View opens, and a writer writes.
+	ro := db.BeginView()
+	closed := false
+	closeView := func() {
+		if !closed {
+			closed = true
+			ro.Close()
+		}
+	}
+	defer closeView()
+	_, err := db.Put("w", []byte("1"), 0)
+	panicOn(err)
+	close(release)
+
+	var b begun
+	select {
+	case b = <-began:
+	case <-time.After(3 * time.Second):
+		t.Errorf("BeginUpdate did not return in 3s with a View open that opened while it flushed: it waits for that View, with the writers stopped")
+		closeView()
+		b = <-began
+	}
+	panicOn(b.err)
+	tx := b.tx
+	if v, ok, _, _, err := tx.Get("w"); err != nil || !ok || string(v) != "1" {
+		t.Errorf("tx.Get(w) = %q %v %v, want 1", v, ok, err)
+	}
+	if v, ok, _, _, err := tx.Get("k012345"); err != nil || !ok || string(v) != "v" {
+		t.Errorf("tx.Get(k012345) = %q %v %v, want v", v, ok, err)
+	}
+	_, err = tx.Put("t", []byte("2"), 0)
+	panicOn(err)
+	panicOn(tx.Commit())
+	closeView()
+	panicOn(db.Sync())
+	for k, want := range map[string]string{"w": "1", "t": "2", "k000000": "v", "k019999": "v"} {
+		if v, ok, _, _, _ := db.Get(k); !ok || string(v) != want {
+			t.Errorf("%s: %q %v, want %q", k, v, ok, want)
+		}
+	}
+}
+
+// TestSyncDoesNotWaitForLaterView: Sync returns once the memtable it
+// started with is installed. A View that opened during that install is
+// not one it waits for.
+//
+// After its flush, Sync swaps the empty active memtable for the spare
+// (swapToSpare), and first waited, holding flushMu, for the grace period
+// that lets the spare be reused: for every reader registered by then,
+// that View among them, with no yield. Sync did not return until the View
+// closed; behind it waited the flusher, maintenance and every WriteTx,
+// and an Update inside that View was a deadlock.
+func TestSyncDoesNotWaitForLaterView(t *testing.T) {
+	db, _ := openTestDB(t, &Config{DisableBackgroundFlush: true})
+	putMany(db, 100_000)
+	between, release := pauseBetweenChunks(t)
+
+	synced := make(chan error, 1)
+	go func() { synced <- db.Sync() }()
+	select {
+	case <-between:
+	case err := <-synced:
+		t.Fatalf("Sync (err %v) did not flush in chunks: this test needs it to", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("Sync never reached the hook")
+	}
+	// After the rotation: this View reads the frozen memtable or what is
+	// installed of it, and the install does not wait for it.
+	ro := db.BeginView()
+	closed := false
+	closeView := func() {
+		if !closed {
+			closed = true
+			ro.Close()
+		}
+	}
+	defer closeView()
+	close(release)
+	select {
+	case err := <-synced:
+		panicOn(err)
+	case <-time.After(3 * time.Second):
+		t.Errorf("Sync did not return in 3s with a View open that opened during its install: it waits for that View, holding flushMu")
+		closeView()
+		panicOn(<-synced)
+	}
+	// And an Update with that View open begins.
+	done := make(chan error, 1)
+	go func() {
+		done <- db.Update(func(rw *WriteTx) error {
+			_, err := rw.Put("t", []byte("2"), 0)
+			return err
+		})
+	}()
+	select {
+	case err := <-done:
+		panicOn(err)
+	case <-time.After(3 * time.Second):
+		t.Errorf("Update did not begin in 3s with that View open")
+		closeView()
+		panicOn(<-done)
+	}
+	closeView()
+	if v, ok, _, _, _ := db.Get("t"); !ok || string(v) != "2" {
+		t.Errorf("t: %q %v, want 2", v, ok)
+	}
+}
