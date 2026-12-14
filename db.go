@@ -616,7 +616,7 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 				return s.puts[largeIndices[lookupOrder[i]]].Key < s.puts[largeIndices[lookupOrder[j]]].Key
 			})
 			for _, j := range lookupOrder {
-				oldKV, oldFound, _, _ := db.lookupOldKVAndVPtrWithHintNoBloom(s.puts[largeIndices[j]].Key, &nh, x)
+				oldKV, oldFound := db.lookupOldBelowActive(s.puts[largeIndices[j]].Key, &nh, x)
 				if oldFound {
 					largeOldStates[j] = kvToState(oldKV)
 				} else {
@@ -1853,6 +1853,24 @@ func (db *FlexDB) lookupOldKVAndVPtrWithHintNoBloom(key string, nh *memSparseInd
 		return kv, true, kv.Vptr, false
 	}
 	return kv, ok, VPtr{}, false
+}
+
+// lookupOldBelowActive is lookupOldKVAndVPtrWithHintNoBloom without the
+// active memtable: for a batch, whose old states are used only for keys
+// its puts find no version of in the active memtable (a put that
+// replaces one takes the old state from it). The frozen memtable still
+// counts: a key there may not be in FlexSpace yet.
+func (db *FlexDB) lookupOldBelowActive(key string, nh *memSparseIndexTreeHandler, x bool) (KV, bool) {
+	if fz := db.frozen; fz != nil {
+		if kv, ok := fz.get(key, x); ok {
+			return kv, true
+		}
+	}
+	if db.ff.Size() == 0 {
+		return KV{}, false
+	}
+	kv, ok, _ := db.getPassthroughKVWithHint(key, nh, x)
+	return kv, ok
 }
 
 // Len returns the total number of live (non-tombstone) keys in the database.
