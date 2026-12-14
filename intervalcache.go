@@ -77,14 +77,10 @@ func (a *dbAnchor) storeFce(fce *intervalCacheEntry) {
 }
 
 type intervalCacheEntry struct {
-	// First, on one cache line, what a lock-free reader reads: rows, the
-	// first header it points to (vfirst, filled by the first publish,
-	// once), and loading. Entries are never reused, so vfirst too is
-	// written only once.
-	rows       atomic.Pointer[[]KV]
-	vfirst     []KV
-	vfirstUsed bool
-	loading    atomic.Bool // being loaded; set before the entry is published
+	// First, on one cache line, what a lock-free reader reads: rows and
+	// loading.
+	rows    atomic.Pointer[[]KV]
+	loading atomic.Bool // being loaded; set before the entry is published
 
 	anchor    *dbAnchor
 	kvs       []KV                    // decoded KV slice (sorted when unsorted==0)
@@ -111,8 +107,10 @@ type intervalCacheEntry struct {
 	// publish, never written again below its length. kvs, count and size
 	// are the writers' working copy; each change to them ends with
 	// publish.
-	// vfree: headers for publish to fill, each once (publish).
+	// vfree: headers for publish to fill, each once, all of rows array
+	// vbase (its address: a uintptr, so it keeps nothing alive).
 	vfree [][]KV
+	vbase uintptr
 	// held: a split moved rows out of this entry, and its view keeps
 	// them until the next reader index is published (holdView).
 	held bool
@@ -133,19 +131,23 @@ func (fce *intervalCacheEntry) publish() {
 		return // publishLower publishes it
 	}
 	// Headers come a block at a time, each filled once and never
-	// written again (a reader may hold any of them), so a publish
-	// costs an eighth of an allocation.
-	var v *[]KV
-	if !fce.vfirstUsed {
-		fce.vfirstUsed = true
-		v = &fce.vfirst
-	} else {
-		if len(fce.vfree) == 0 {
-			fce.vfree = make([][]KV, 8)
-		}
-		v = &fce.vfree[0]
-		fce.vfree = fce.vfree[1:]
+	// written again (a reader may hold any of them), so a publish of
+	// rows appended in place costs an eighth of an allocation. A block
+	// holds headers of one rows array only: a header left in the entry,
+	// or in a block shared with a newer array, would keep its array
+	// alive after the array was replaced (a split's right side, and
+	// every insert that reallocates). So a new array starts a new block,
+	// and the old block is garbage once no reader holds its headers.
+	base := uintptr(0)
+	if cap(fce.kvs) > 0 {
+		base = uintptr(unsafe.Pointer(unsafe.SliceData(fce.kvs)))
 	}
+	if len(fce.vfree) == 0 || base != fce.vbase {
+		fce.vfree = make([][]KV, 8)
+		fce.vbase = base
+	}
+	v := &fce.vfree[0]
+	fce.vfree = fce.vfree[1:]
 	*v = fce.kvs[:fce.count:fce.count]
 	fce.rows.Store(v)
 }
