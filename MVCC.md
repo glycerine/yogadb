@@ -611,6 +611,11 @@ Physical bytes are rewritten only by a rewrite of the interval (seq) or
 by GC (gcGen), so a read whose checks hold read the page as it was when
 published (`Seq.lean`, `accepted_reads_published`). When the cache has
 room the reader declines, so the striped path caches the interval.
+A GC makes every location stale at once; the writer's next publish
+(`publishLower`, which sees `gcGen` moved) queues every located anchor
+with no cache entry and locates it again. Before e8dddc9 nothing did,
+and every cold read after a GC took a stripe until its interval was
+cached and evicted once more (`TestLocationsAfterGC`).
 
 (5) **A View's iterators** read the lower layer with no stripe
 (`iter_lockfree.go`): the cursor finds intervals in the published index
