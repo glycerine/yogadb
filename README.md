@@ -1,6 +1,17 @@
 YogaDB: a flexible-address-space key-value store in Go (golang)
 ===========
 
+project summary
+---------------
+
+Bottom line up front: with minor modifications, and some
+sophisticated system design, B-trees can beat LSM-trees 
+on both write throughput and latency. (And B-trees have always 
+stomped LSM-trees on reads).
+
+news
+----
+
 * 2026 Dec 14 News: we added MVCC, so writers and readers do not block each other.
 Maintenance operations Vacuum, Clear, and DeleteRange do block Readers to avoid
 ballooning disk use.
@@ -8,8 +19,8 @@ ballooning disk use.
 * 2026 Dec 12 News: performance tuning control knows are available if you
 want to optimize speed or disk footprint. See this newly added section just below.
 
-performance tuning
-------------------
+performance tuning notes
+------------------------
 
 - The vlog.go:44 constant vlogInlineThreshold controls what goes into the VLOG versus
 inline in the B-tree nodes. Beware though: if you change this your data is no longer compatible
@@ -26,13 +37,6 @@ another speed/space trade-off. See vlog_codec.go:64 for the available settings.
 "wormhole" memtable instead of the default; see keystable.go perf measurement comments,
 MemtableKind in db.go:1566; and the constants MemtableKeyStable and MemtableWormhole.
 
-project summary
----------------
-
-Bottom line up front: with minor modifications, and some
-sophisticated system design, B-trees can beat LSM-trees 
-on both write throughput and latency. (And B-trees have always 
-stomped LSM-trees on reads).
 
 # benchmarks up front: 
 
