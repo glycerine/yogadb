@@ -2779,8 +2779,21 @@ func (db *FlexDB) FetchLarge(kv *KV) (val []byte, vtyp uint64, hlc HLC, err erro
 		return nil, 0, 0, fmt.Errorf("flexdb: FetchLarge called with nil KV")
 	}
 	db.requireReadsAllowed()
-	stripe := db.topMutRW.lockRead()
-	defer db.topMutRW.unlockRead(stripe)
+	// As getFast: no read stripe, but inside the gate that keeps
+	// maintenance (a VLOG vacuum's file swap among it) out.
+	L := &db.topMutRW
+	rs := &L.stripes[procHint()&L.stripeMask]
+	rs.fg.Add(1)
+	if !L.fastGate.Load() {
+		defer rs.fg.Add(-1)
+		if db.snapshotFault != nil {
+			return nil, 0, 0, db.snapshotFault
+		}
+		return db.resolveVPtrForUserKV(*kv, false)
+	}
+	rs.fg.Add(-1)
+	stripe := L.lockRead()
+	defer L.unlockRead(stripe)
 	if db.snapshotFault != nil {
 		return nil, 0, 0, db.snapshotFault
 	}

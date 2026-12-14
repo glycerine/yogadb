@@ -165,3 +165,48 @@ func TestViewGetNotBlockedByWriters(t *testing.T) {
 		return nil
 	}))
 }
+
+// TestFetchLargeNotBlockedByFlusher: FetchLarge of a value in the VLOG
+// returns while the flusher holds every read stripe.
+func TestFetchLargeNotBlockedByFlusher(t *testing.T) {
+	db, err := OpenFlexDB(t.TempDir(), &Config{OmitMemWalFsync: true, DisableBackgroundFlush: true})
+	panicOn(err)
+	defer db.Close()
+	db.AllowReads()
+	big := make([]byte, 1000)
+	for i := range big {
+		big[i] = byte('a' + i%26)
+	}
+	_, err = db.Put("big", big, 0)
+	panicOn(err)
+	panicOn(db.Sync())
+	kvc, _, err := db.Find(Exact, "big")
+	panicOn(err)
+	if kvc == nil || !kvc.Large() {
+		t.Fatalf("no large value")
+	}
+	defer kvc.Close()
+	L := &db.topMutRW
+	L.lockFlush()
+	L.sweepR()
+	done := make(chan []byte, 1)
+	go func() {
+		v, _, _, err := db.FetchLarge(&kvc.KV)
+		panicOn(err)
+		done <- v
+	}()
+	var v []byte
+	select {
+	case v = <-done:
+	case <-time.After(3 * time.Second):
+	}
+	L.unsweepR()
+	L.unlockFlush()
+	if v == nil {
+		v = <-done
+		t.Fatalf("FetchLarge waited for the flusher's sweep")
+	}
+	if string(v) != string(big) {
+		t.Fatalf("FetchLarge: %d bytes, not the value", len(v))
+	}
+}
