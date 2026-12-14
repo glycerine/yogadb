@@ -475,6 +475,10 @@ var testHookBetweenChunks func()
 // readers going on, holding nothing, each time it is about to flush.
 var testHookSyncBeforeFlush func()
 
+// testHookVacuumKV, if set, is called at each step of VacuumKV at which
+// a crash leaves a different set of files (recovery_vacuum_test.go).
+var testHookVacuumKV func(step string)
+
 // testHookBatchApplied, if set, is called by a Batch commit once its
 // keys are in the memtable, before it lets the writers and readers go on.
 var testHookBatchApplied func()
@@ -3462,9 +3466,10 @@ func (z *VacuumKVStats) String() (r string) {
 // sequentially to a new file and replacing the old file. This is an exclusive
 // operation that acquires topMutRW.
 //
-// Crash safety: if the process crashes before the rename completes, the old
-// FLEXSPACE.KV.SLOT_BLOCKS and old FlexTree remain intact. The stale .vacuum file (if
-// present) is harmless and will be overwritten on the next vacuum.
+// Crash safety: the new file and the new FlexTree replace the old ones
+// together. A crash at any point leaves, after recovery, the old file
+// under the old tree or the new file under the new tree (flexspace.go,
+// recoverVacuumKV).
 //
 // VacuumKV does a one-time compaction of already-bloated databases. Algorithm:
 // 1. Flush memtable, acquire exclusive locks
@@ -3473,8 +3478,8 @@ func (z *VacuumKVStats) String() (r string) {
 //	Collapse the zero-padding in reverse loff order
 //
 // 2. Walk FlexTree leaf linked list, read/rewrite all live extents sequentially to a .vacuum file
-// 3. Close old fd, rename .vacuum -> FLEXSPACE.KV.SLOT_BLOCKS, reopen
-// 4. Rebuild block manager, checkpoint FlexTree
+// 3. Write the marker (.vacuum.ready), checkpoint the new FlexTree
+// 4. Close old fd, rename .vacuum -> FLEXSPACE.KV.SLOT_BLOCKS, remove the marker, reopen; rebuild block manager
 // 5. Rebuild anchor tree from FlexTree tags (replaces stale anchor loffs)
 // 6. Clean up stale .vacuum files on OpenFlexSpaceCoW
 //
@@ -3547,7 +3552,24 @@ func (db *FlexDB) vacuumKVLocked() (*VacuumKVStats, error) {
 
 	// Create new file.
 	dataPath := filepath.Join(ff.Path, "FLEXSPACE.KV.SLOT_BLOCKS")
-	vacuumPath := dataPath + ".vacuum"
+	vacuumPath := dataPath + vacuumKVSuffix
+	readyPath := dataPath + vacuumKVReadySuffix
+	// Nothing of an earlier vacuum is left: its marker would vouch for
+	// the file written now, before it is complete (flexspace.go,
+	// recoverVacuumKV).
+	if fileExists(db.vfs, readyPath) {
+		if err := db.vfs.Remove(readyPath); err != nil {
+			return stats, fmt.Errorf("vacuumkv: remove old marker: %w", err)
+		}
+		if err := syncDir(db.vfs, ff.Path); err != nil {
+			return stats, fmt.Errorf("vacuumkv: sync directory: %w", err)
+		}
+	}
+	if fileExists(db.vfs, vacuumPath) {
+		if err := db.vfs.Remove(vacuumPath); err != nil {
+			return stats, fmt.Errorf("vacuumkv: remove old vacuum file: %w", err)
+		}
+	}
 	//newFD, err := db.vfs.OpenFile(vacuumPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0644)
 	newFD, err := db.vfs.OpenReadWrite(vacuumPath, vfs.WriteCategoryUnspecified)
 	if err != nil {
@@ -3648,11 +3670,18 @@ func (db *FlexDB) vacuumKVLocked() (*VacuumKVStats, error) {
 	newTree := NewFlexTree(oldTree.fs)
 	newTree.MaxExtentSize = oldTree.MaxExtentSize
 	newTree.cowEnabled = oldTree.cowEnabled
+	newTree.Path = oldTree.Path
 	newTree.metaFD = oldTree.metaFD
 	newTree.nodeFD = oldTree.nodeFD
 	newTree.metaNextOff = oldTree.metaNextOff
 	newTree.metaFileCap = oldTree.metaFileCap
 	newTree.nodesFileCap = oldTree.nodesFileCap
+	// The new tree's pages go where the old tree's are not: in its free
+	// slots and past its last one. Starting at slot 0, the checkpoint
+	// below wrote over the old tree's pages before its commit record,
+	// and a crash between the two left no tree at all.
+	newTree.maxSlotID = oldTree.maxSlotID
+	newTree.freeSlots = append([]int64(nil), oldTree.freeSlots...)
 	// Copy cumulative counters so they survive vacuum.
 	newTree.totalLogicalBytesWrit = oldTree.totalLogicalBytesWrit
 	newTree.totalPhysicalBytesWrit = oldTree.totalPhysicalBytesWrit
@@ -3672,8 +3701,6 @@ func (db *FlexDB) vacuumKVLocked() (*VacuumKVStats, error) {
 		newTree.InsertWTag(loff, ext.poff, ext.len, ext.tag)
 		loff += uint64(ext.len)
 	}
-	ff.tree = newTree
-
 	// Sync the new file to ensure all data is durable before we rename.
 	if err := newFD.Sync(); err != nil {
 		newFD.Close()
@@ -3682,19 +3709,77 @@ func (db *FlexDB) vacuumKVLocked() (*VacuumKVStats, error) {
 	}
 	newFD.Close()
 
+	// The new file and the new tree change places with the old ones in
+	// the steps below, each durable before the next, and a crash after
+	// any of them recovers to the one pair or the other (flexspace.go,
+	// recoverVacuumKV; TestRecovery_CrashInsideVacuumKV). The rename
+	// came first before, then the checkpoint: a crash between them left
+	// the old tree over the new file.
+	//
+	// The marker: the new file is complete, and goes with the tree of
+	// this version.
+	newVersion := oldTree.PersistentVersion + 1
+	if err := writeVacuumKVMarker(db.vfs, readyPath, newVersion, int64(writeOffset)); err != nil {
+		db.vfs.Remove(readyPath)
+		db.vfs.Remove(vacuumPath)
+		return stats, fmt.Errorf("vacuumkv: write marker: %w", err)
+	}
+	if err := syncDir(db.vfs, ff.Path); err != nil {
+		db.vfs.Remove(readyPath)
+		db.vfs.Remove(vacuumPath)
+		return stats, fmt.Errorf("vacuumkv: sync directory after marker: %w", err)
+	}
+	if testHookVacuumKV != nil {
+		testHookVacuumKV("marked")
+	}
+
+	// The new tree's checkpoint: the vacuum has happened once its commit
+	// record is durable. Every node of the new tree is dirty.
+	ff.tree = newTree
+	ff.tree.MarkAllInternalsDirty()
+	err = ff.tree.SyncCoW()
+	if err == nil && ff.tree.PersistentVersion != newVersion {
+		panicf("vacuumkv: the new tree's checkpoint has version %d, the marker says %d", ff.tree.PersistentVersion, newVersion)
+	}
+	if err != nil {
+		// Whether the commit record is durable is not known, and the
+		// marker stays, for recovery to tell. Here the old tree and the
+		// old file go on. The old tree skips the version the marker
+		// names, and the slots the new tree was written to.
+		oldTree.PersistentVersion = newVersion
+		oldTree.maxSlotID = newTree.maxSlotID
+		oldTree.freeSlots = newTree.freeSlots
+		oldTree.nodesFileCap = newTree.nodesFileCap
+		ff.tree = oldTree
+		return stats, fmt.Errorf("vacuumkv: sync cow: %w", err)
+	}
+	// The old tree's slots are free now.
+	ff.tree.rebuildFreeSlots()
+	if testHookVacuumKV != nil {
+		testHookVacuumKV("checkpointed")
+	}
+
 	// Close old fd, rename new -> old, reopen.
 	ff.fdKV128blocks.Close()
 	if err := db.vfs.Rename(vacuumPath, dataPath); err != nil { // oldpath, newpath
 		return stats, fmt.Errorf("vacuumkv: rename: %w", err)
 	}
-	// The rename is made durable now, before the FlexTree checkpoint
-	// below, which describes the new file. Left to the next Sync, a
-	// crash after VacuumKV returned found the new tree over the old
-	// file: every interval unreadable
-	// (TestRecovery_VacuumKVSurvivesCrash). A crash between this and
-	// the checkpoint still leaves the old tree over the new file.
 	if err := syncDir(db.vfs, ff.Path); err != nil {
 		return stats, fmt.Errorf("vacuumkv: sync directory after rename: %w", err)
+	}
+	if testHookVacuumKV != nil {
+		testHookVacuumKV("renamed")
+	}
+	// The marker goes, durably: left behind, it would vouch for the
+	// next vacuum's file before that is complete.
+	if err := db.vfs.Remove(readyPath); err != nil {
+		return stats, fmt.Errorf("vacuumkv: remove marker: %w", err)
+	}
+	if testHookVacuumKV != nil {
+		testHookVacuumKV("unmarked")
+	}
+	if err := syncDir(db.vfs, ff.Path); err != nil {
+		return stats, fmt.Errorf("vacuumkv: sync directory after marker removal: %w", err)
 	}
 	//newFD2, err := db.vfs.OpenFile(dataPath, os.O_RDWR, 0644)
 	newFD2, err := db.vfs.OpenReadWrite(dataPath, vfs.WriteCategoryUnspecified)
@@ -3760,19 +3845,6 @@ func (db *FlexDB) vacuumKVLocked() (*VacuumKVStats, error) {
 
 	// Invalidate the sequential IO cache - poffs have all changed.
 	ff.globalEpoch++
-
-	// Mark ALL internal nodes dirty so SyncCoW will traverse them
-	// and persist the dirty leaves underneath. Without this, SyncCoW's
-	// syncCowRec() skips clean internal nodes (returns nil early),
-	// leaving dirty leaves with updated poff values unpersisted.
-	// On the next open, those leaves would still have stale pre-vacuum
-	// poffs pointing beyond the compacted file, causing EOF errors.
-	ff.tree.MarkAllInternalsDirty()
-
-	// Checkpoint FlexTree (poffs changed, nodes are dirty).
-	if err := ff.tree.SyncCoW(); err != nil {
-		return stats, fmt.Errorf("vacuumkv: sync cow: %w", err)
-	}
 
 	// Truncate and rewrite redo log header.
 	ff.logTruncate()
@@ -5750,6 +5822,7 @@ func (db *FlexDB) writeLockHeldDeleteAll() error {
 	filesToRemove := []string{
 		"FLEXSPACE.KV.SLOT_BLOCKS",
 		"FLEXSPACE.KV.SLOT_BLOCKS.vacuum",
+		"FLEXSPACE.KV.SLOT_BLOCKS.vacuum.ready",
 		"FLEXSPACE.REDO.LOG",
 		"FLEXTREE.PAGES",
 		"FLEXTREE.COMMIT",

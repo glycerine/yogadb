@@ -1,7 +1,9 @@
 package yogadb
 
 import (
+	"bytes"
 	"fmt"
+	"math/rand/v2"
 	"testing"
 
 	"github.com/glycerine/vfs"
@@ -54,7 +56,12 @@ func vacuumCrashFill(t *testing.T, omit bool) (db *FlexDB, fs *vfs.MemFS, dir st
 // large keys that were not deleted, and the 100 small ones that were.
 func vacuumCrashCheck(t *testing.T, fs *vfs.MemFS, dir string, omit bool) *FlexDB {
 	t.Helper()
-	crashed := fs.CrashClone(vfs.CrashCloneCfg{UnsyncedDataPercent: 0})
+	return vacuumCrashCheckClone(t, fs.CrashClone(vfs.CrashCloneCfg{UnsyncedDataPercent: 0}), dir, omit)
+}
+
+// vacuumCrashCheckClone does it for a crash that has happened already.
+func vacuumCrashCheckClone(t *testing.T, crashed *vfs.MemFS, dir string, omit bool) *FlexDB {
+	t.Helper()
 	db2, err := OpenFlexDB(dir, &Config{FS: crashed, OmitFlexSpaceOpsRedoLog: omit, DisableBackgroundFlush: true})
 	if err != nil {
 		t.Fatalf("the database does not open after the crash: %v", err)
@@ -139,5 +146,125 @@ func TestRecovery_CommitAfterVacuumSurvivesCrash(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// A crash in the middle of VacuumKV. It replaces two things that must
+// change together: the file of intervals (by a rename) and the FlexTree
+// that says where in the file each one is (by a checkpoint). After
+// TestRecovery_VacuumKVSurvivesCrash the rename was made durable first,
+// and a crash before the checkpoint left the old tree over the new file.
+//
+// And the new tree's pages were written from slot 0 of FLEXTREE.PAGES, over
+// the old tree's, before the commit record: a crash between the two left
+// the old commit record over the new tree's pages (step "pages").
+//
+// The test crashes at each step VacuumKV reports, three ways: nothing
+// that was not synced survives, all of it does, and some of it (which
+// directory entries and which blocks, by a seeded coin).
+func TestRecovery_CrashInsideVacuumKV(t *testing.T) {
+	for _, omit := range []bool{false, true} {
+		t.Run(fmt.Sprintf("omitRedoLog=%v", omit), func(t *testing.T) {
+			db, fs, dir := vacuumCrashFill(t, omit)
+			type crash struct {
+				name string
+				fs   *vfs.MemFS
+			}
+			var crashes []crash
+			testHookVacuumKV = func(step string) {
+				crashes = append(crashes,
+					crash{step + "/unsynced=0%", fs.CrashClone(vfs.CrashCloneCfg{UnsyncedDataPercent: 0})},
+					crash{step + "/unsynced=100%", fs.CrashClone(vfs.CrashCloneCfg{UnsyncedDataPercent: 100, RNG: rand.New(rand.NewPCG(1, 1))})})
+				for seed := uint64(1); seed <= 6; seed++ {
+					crashes = append(crashes, crash{fmt.Sprintf("%s/unsynced=50%%/seed=%d", step, seed),
+						fs.CrashClone(vfs.CrashCloneCfg{UnsyncedDataPercent: 50, RNG: rand.New(rand.NewPCG(seed, 7))})})
+				}
+			}
+			// And with the new tree's pages written, its commit record not.
+			testHookSyncCoWBeforeCommit = func() { testHookVacuumKV("pages") }
+			defer func() { testHookVacuumKV, testHookSyncCoWBeforeCommit = nil, nil }()
+			_, err := db.VacuumKV()
+			testHookVacuumKV, testHookSyncCoWBeforeCommit = nil, nil
+			panicOn(err)
+			if len(crashes) == 0 {
+				t.Fatalf("VacuumKV reported no step")
+			}
+			for _, c := range crashes {
+				t.Run(c.name, func(t *testing.T) {
+					db2 := vacuumCrashCheckClone(t, c.fs, dir, omit)
+					// And it is whole: it takes a write, a vacuum and another crash.
+					b := db2.NewBatch()
+					panicOn(b.Set("k", []byte("v"), 0))
+					_, err := b.Commit(true)
+					panicOn(err)
+					b.Close()
+					if _, err := db2.VacuumKV(); err != nil {
+						t.Fatalf("VacuumKV after the recovery: %v", err)
+					}
+					db3 := vacuumCrashCheckClone(t, c.fs.CrashClone(vfs.CrashCloneCfg{UnsyncedDataPercent: 0}), dir, omit)
+					if v, ok, _, _, err := db3.Get("k"); err != nil || !ok || string(v) != "v" {
+						t.Errorf("after the second crash k = %q (found %v, err %v), want v", v, ok, err)
+					}
+				})
+			}
+		})
+	}
+}
+
+// A passive open (a snapshot's) changes no file. After a crash between
+// the new tree's checkpoint and the rename it reads the new file where it
+// lies, and leaves the rename to the next open that may write.
+func TestRecovery_PassiveOpenAfterCrashInsideVacuumKV(t *testing.T) {
+	for _, omit := range []bool{false, true} {
+		t.Run(fmt.Sprintf("omitRedoLog=%v", omit), func(t *testing.T) {
+			db, fs, dir := vacuumCrashFill(t, omit)
+			var crashed *vfs.MemFS
+			testHookVacuumKV = func(step string) {
+				if step == "checkpointed" {
+					crashed = fs.CrashClone(vfs.CrashCloneCfg{UnsyncedDataPercent: 0})
+				}
+			}
+			defer func() { testHookVacuumKV = nil }()
+			_, err := db.VacuumKV()
+			testHookVacuumKV = nil
+			panicOn(err)
+			if crashed == nil {
+				t.Fatalf("VacuumKV did not report its checkpoint")
+			}
+			path := crashed.PathJoin("/", dir)
+			newFile := crashed.PathJoin(path, "FLEXSPACE.KV.SLOT_BLOCKS"+vacuumKVSuffix)
+			marker := crashed.PathJoin(path, "FLEXSPACE.KV.SLOT_BLOCKS"+vacuumKVReadySuffix)
+			if !fileExists(crashed, newFile) || !fileExists(crashed, marker) {
+				t.Fatalf("the crash left no new file or no marker")
+			}
+			// Every interval, as the tree of the crash has it.
+			readAll := func(passive bool) []byte {
+				ff, err := openFlexSpaceMode(path, omit, crashed, passive)
+				if err != nil {
+					t.Fatalf("open (passive %v): %v", passive, err)
+				}
+				defer ff.closeWithoutCheckpoint()
+				buf := make([]byte, ff.Size())
+				n, err := ff.Read(buf, 0, uint64(len(buf)))
+				if err != nil || n != len(buf) {
+					t.Fatalf("read (passive %v): %d of %d bytes: %v", passive, n, len(buf), err)
+				}
+				return buf
+			}
+			got := readAll(true)
+			if !fileExists(crashed, newFile) || !fileExists(crashed, marker) {
+				t.Errorf("the passive open changed the files")
+			}
+			// An open that may write does the rename; the same bytes.
+			want := readAll(false)
+			if len(want) == 0 || !bytes.Equal(got, want) {
+				t.Errorf("the passive open read %d bytes, and they are not the %d the tree describes", len(got), len(want))
+			}
+			// The next open that may write finishes the vacuum.
+			vacuumCrashCheckClone(t, crashed, dir, omit)
+			if fileExists(crashed, newFile) || fileExists(crashed, marker) {
+				t.Errorf("the open left the new file or the marker")
+			}
+		})
 	}
 }

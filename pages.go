@@ -318,6 +318,10 @@ func (t *FlexTree) growNodesFile() {
 
 // ======================== CoW Sync ========================
 
+// testHookSyncCoWBeforeCommit, if set, is called with the dirty pages
+// written and synced and the commit record not yet written.
+var testHookSyncCoWBeforeCommit func()
+
 // SyncCoW writes only dirty nodes to disk using copy-on-write.
 // The FLEXTREE.COMMIT file is the commit point: written only after FLEXTREE.PAGES is synced.
 func (t *FlexTree) SyncCoW() error {
@@ -342,6 +346,9 @@ func (t *FlexTree) SyncCoW() error {
 		return fmt.Errorf("cow: fdatasync FLEXTREE.PAGES: %w", err)
 	}
 	atomic.AddInt64(&t.FlexTreePagesFsyncs, 1)
+	if testHookSyncCoWBeforeCommit != nil {
+		testHookSyncCoWBeforeCommit()
+	}
 
 	// Append FLEXTREE.COMMIT record. The FLEXTREE.COMMIT file is an append-only ring-
 	// buffer-in-a-file, so that a torn write never destroys a

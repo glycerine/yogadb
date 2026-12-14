@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"io"
 	//"os"
 	"path/filepath"
 	"sync/atomic"
@@ -656,6 +657,142 @@ func (ff *FlexSpace) logRedo() {
 	panicOn(ff.tree.SyncCoW())
 }
 
+// VacuumKV replaces two things that must change together: the file of
+// intervals, by a rename, and the FlexTree that says where in the file
+// each interval is, by a checkpoint. Neither order of the two is safe
+// against a crash between them, so a marker says which file goes with
+// which tree. The steps, each durable before the next:
+//
+//  1. the new file, FLEXSPACE.KV.SLOT_BLOCKS.vacuum, complete;
+//  2. the marker, FLEXSPACE.KV.SLOT_BLOCKS.vacuum.ready: the version the
+//     new tree's checkpoint will have, and the new file's size;
+//  3. the new tree's checkpoint: from here the vacuum has happened;
+//  4. the rename of the new file over the old;
+//  5. the marker removed.
+//
+// recoverVacuumKV: with both the new file and the marker there, the
+// tree's version tells a crash after step 3 (the rename is done now) from
+// one before it (the new file is dropped). A new file with no marker is
+// not complete; a marker with no new file is step 4 done. The marker is
+// gone, durably, before anything else checkpoints the tree: the redo of
+// the log here would give the old tree the version the marker names.
+const (
+	vacuumKVSuffix      = ".vacuum"
+	vacuumKVReadySuffix = ".vacuum.ready"
+	vacuumKVMagic       = uint64(0x59474b5656414352) // "YGKVVACR"
+	vacuumKVMarkerSize  = 28
+)
+
+func writeVacuumKVMarker(fs vfs.FS, readyPath string, treeVersion uint64, size int64) error {
+	var buf [vacuumKVMarkerSize]byte
+	binary.LittleEndian.PutUint64(buf[0:8], vacuumKVMagic)
+	binary.LittleEndian.PutUint64(buf[8:16], treeVersion)
+	binary.LittleEndian.PutUint64(buf[16:24], uint64(size))
+	binary.LittleEndian.PutUint32(buf[24:28], crc32.Checksum(buf[:24], crc32cTable))
+	f, err := fs.Create(readyPath, vfs.WriteCategoryUnspecified)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(buf[:]); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+func readVacuumKVMarker(fs vfs.FS, readyPath string) (treeVersion uint64, size int64, ok bool) {
+	f, err := fs.Open(readyPath)
+	if err != nil {
+		return 0, 0, false
+	}
+	defer f.Close()
+	var buf [vacuumKVMarkerSize]byte
+	if _, err := io.ReadFull(f, buf[:]); err != nil {
+		return 0, 0, false
+	}
+	if binary.LittleEndian.Uint64(buf[0:8]) != vacuumKVMagic ||
+		binary.LittleEndian.Uint32(buf[24:28]) != crc32.Checksum(buf[:24], crc32cTable) {
+		return 0, 0, false
+	}
+	return binary.LittleEndian.Uint64(buf[8:16]), int64(binary.LittleEndian.Uint64(buf[16:24])), true
+}
+
+// recoverVacuumKV is called with the data file and the tree open, before
+// the redo log is replayed. A passive open changes no file: it reads the
+// new file where it lies.
+func (ff *FlexSpace) recoverVacuumKV(passive bool) error {
+	fs := ff.vfs
+	dataPath := filepath.Join(ff.Path, "FLEXSPACE.KV.SLOT_BLOCKS")
+	vacuumPath := dataPath + vacuumKVSuffix
+	readyPath := dataPath + vacuumKVReadySuffix
+	hasNew := fileExists(fs, vacuumPath)
+	hasReady := fileExists(fs, readyPath)
+	if !hasNew && !hasReady {
+		return nil
+	}
+	forward := false
+	if hasNew && hasReady {
+		ver, size, ok := readVacuumKVMarker(fs, readyPath)
+		if ok && ver == ff.tree.PersistentVersion {
+			fi, err := fs.Stat(vacuumPath)
+			if err != nil {
+				return fmt.Errorf("flexspace: recover vacuum: stat new file: %w", err)
+			}
+			if fi.Size() != size {
+				return fmt.Errorf("flexspace: recover vacuum: the tree (version %d) is the vacuum's, and the new file has %d bytes, not %d",
+					ver, fi.Size(), size)
+			}
+			forward = true
+		}
+	}
+	reopen := func(path string) error {
+		ff.fdKV128blocks.Close()
+		fd, err := fs.OpenReadWrite(path, vfs.WriteCategoryUnspecified)
+		if err != nil {
+			return fmt.Errorf("flexspace: recover vacuum: reopen %s: %w", path, err)
+		}
+		ff.fdKV128blocks = fd
+		return nil
+	}
+	if passive {
+		if forward {
+			return reopen(vacuumPath)
+		}
+		return nil
+	}
+	if forward {
+		if err := fs.Rename(vacuumPath, dataPath); err != nil {
+			return fmt.Errorf("flexspace: recover vacuum: rename: %w", err)
+		}
+		if err := syncDir(fs, ff.Path); err != nil {
+			return fmt.Errorf("flexspace: recover vacuum: sync directory: %w", err)
+		}
+		if err := reopen(dataPath); err != nil {
+			return err
+		}
+	}
+	// The marker first: the new file with no marker is taken for
+	// incomplete, the marker with no new file for a rename done.
+	if hasReady {
+		if err := fs.Remove(readyPath); err != nil {
+			return fmt.Errorf("flexspace: recover vacuum: remove marker: %w", err)
+		}
+	}
+	if hasNew && !forward {
+		if err := fs.Remove(vacuumPath); err != nil {
+			return fmt.Errorf("flexspace: recover vacuum: remove new file: %w", err)
+		}
+	}
+	if err := syncDir(fs, ff.Path); err != nil {
+		return fmt.Errorf("flexspace: recover vacuum: sync directory: %w", err)
+	}
+	return nil
+}
+
 // OpenFlexSpaceCoW opens or creates a FlexSpace using CoW page-based persistence
 // for the FlexTree instead of greenpack full-tree serialization.
 // The directory will contain: FLEXSPACE.KV.SLOT_BLOCKS, FLEXTREE.COMMIT, FLEXTREE.PAGES, FLEXSPACE.REDO.LOG.
@@ -679,11 +816,6 @@ func openFlexSpaceMode(path string, omitRedoLog bool, fs vfs.FS, passive bool) (
 		Path:        path,
 		vfs:         fs,
 		omitRedoLog: omitRedoLog,
-	}
-
-	// Clean up stale vacuum file from a previous interrupted VacuumKV.
-	if !passive {
-		fs.Remove(filepath.Join(path, "FLEXSPACE.KV.SLOT_BLOCKS.vacuum"))
 	}
 
 	// Open the data file
@@ -711,6 +843,16 @@ func openFlexSpaceMode(path string, omitRedoLog bool, fs vfs.FS, passive bool) (
 	}
 	ff.tree = tree
 	ff.tree.MaxExtentSize = FLEXSPACE_BLOCK_SIZE // prevent cross-block extent merging
+
+	// Finish or undo a VacuumKV that a crash interrupted. Before the
+	// redo below, which checkpoints the tree.
+	if err := ff.recoverVacuumKV(passive); err != nil {
+		ff.fdKV128blocks.Close()
+		tree.nodeFD.Close()
+		tree.metaFD.Close()
+		return nil, err
+	}
+	fd = ff.fdKV128blocks
 
 	// Open the redo-log file
 	logPath := filepath.Join(path, "FLEXSPACE.REDO.LOG")
