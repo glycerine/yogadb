@@ -757,7 +757,14 @@ stamp every cached entry the writer loaded or moved cost a flush 1.15
 allocations per key against 0.19 (it re-queried pages still in the write
 buffer at every publish); this one costs none measurable. Left: a page
 the writer moves keeps no location until a publish after it reaches
-disk, and a GC's moves.
+disk, and a GC's moves. Closing the first would mean the entry keeping
+the moved page's new extents (known at the write, which appends to the
+write buffer) and eviction checking they have reached disk; but
+eviction also runs in a reader holding a stripe, and `writePending`
+marks a full block written after the readers are let go, so that check
+would race unless the pending block's state gets its own
+synchronization. Not done: no read has been seen to wait in either
+window.
 
 **Recommendation.** B, if any. A's only gain over B is reads of the
 FlexTree itself with no lock, which no reader needs once locations are
