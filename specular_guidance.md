@@ -7,7 +7,15 @@ Goal
    seeing a correct snapshot and writers never blocking readers. Assess the locking--
    it is complex and sophisticated and therefore a likely source of bugs -- look for 
    correctness and lack of deadlock. We want to demonstrate liveness if we can.
-   
+   Look for dirty reads after Rollback. Look for data consistency issues.
+
+ * Drive spec creation bottom up from code, rather than crib from the prior top-down specs.
+   This repo contains TLA+ and Lean specs creating during the design of the mechanism.
+   I would prefer that you derive your spec from the existing implementation in .go code
+   so that we catch actual bugs in the implementation, which may vary significantly 
+   from the "design specs". We want to create new models of the implementation, so
+   that errors we made from translating the original specs are caught by the new specs.
+
 Scope
 
  * In scope: everything is in scope above the standard Go librarys.
