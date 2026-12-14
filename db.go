@@ -561,6 +561,7 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 	// stores VPtrs (not full values), so large values are written exactly once.
 	var largeIndices []int
 	var largeOldStates []keyState
+	var lookupOrder []int // of largeIndices, in key order, to look up
 	if db.vlog != nil {
 		// Collect large values for batch append. Old FlexSpace probes are done
 		// in key order below so random-key batches do not thrash the interval
@@ -572,12 +573,14 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 				largeValues = append(largeValues, kv.Value)
 			}
 		}
-		// The old state of each key (for the live counts) is looked up
-		// here, before any insert; a bulk initial load does not need it.
+		// The old state of each key (for the live counts): which keys
+		// need a lookup is settled here, and the lookups are done after
+		// the memtable insert, if the batch goes in in one step, or else
+		// before any insert (runOldLookups); a bulk initial load does
+		// not need them.
 		if len(largeIndices) > 0 && !useBulkInitial {
-			var nh memSparseIndexTreeHandler
 			largeOldStates = make([]keyState, len(largeIndices))
-			lookupOrder := make([]int, 0, len(largeIndices))
+			lookupOrder = make([]int, 0, len(largeIndices))
 			if db.keyBloomComplete && db.keyBloom != nil {
 				// A key the bloom filter has not seen is new: add
 				// it now. The probes miss the cache, so a large
@@ -615,14 +618,6 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 			sort.Slice(lookupOrder, func(i, j int) bool {
 				return s.puts[largeIndices[lookupOrder[i]]].Key < s.puts[largeIndices[lookupOrder[j]]].Key
 			})
-			for _, j := range lookupOrder {
-				oldKV, oldFound := db.lookupOldBelowActive(s.puts[largeIndices[j]].Key, &nh, x)
-				if oldFound {
-					largeOldStates[j] = kvToState(oldKV)
-				} else {
-					largeOldStates[j] = ksNotExists
-				}
-			}
 		}
 		if len(largeValues) > 0 {
 			s.allValuesAliasKeys = false
@@ -819,6 +814,35 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 	if batchWalAppended && !useBulkInitial {
 		batchRes = mt.putBatchX(s.puts, x)
 		defer mt.releaseBatchResults(batchRes)
+	}
+
+	// The old states. A key's is used only if its put replaces nothing
+	// in the active memtable (a put that replaces a version takes the
+	// old state from it). After the one-step insert, so, a key whose put
+	// replaced one needs none, and the rest are looked up below the
+	// active memtable, which the batch's puts do not change. Otherwise
+	// the lookups come before any insert, through every layer. In key
+	// order, so random-key batches do not thrash the interval cache.
+	if len(lookupOrder) > 0 {
+		var nh memSparseIndexTreeHandler
+		for _, j := range lookupOrder {
+			idx := largeIndices[j]
+			var oldKV KV
+			var oldFound bool
+			if batchRes != nil {
+				if batchRes[idx].replaced {
+					continue
+				}
+				oldKV, oldFound = db.lookupOldBelowActive(s.puts[idx].Key, &nh, x)
+			} else {
+				oldKV, oldFound, _, _ = db.lookupOldKVAndVPtrWithHintNoBloom(s.puts[idx].Key, &nh, x)
+			}
+			if oldFound {
+				largeOldStates[j] = kvToState(oldKV)
+			} else {
+				largeOldStates[j] = ksNotExists
+			}
+		}
 	}
 
 	// A batch whose records do not fit one MEMWAL record is written one
