@@ -1,6 +1,10 @@
 YogaDB: a flexible-address-space key-value store in Go (golang)
 ===========
 
+* 2026 Dec 14 News: we added MVCC, so writers and readers do not block each other.
+Maintenance operations Vacuum, Clear, and DeleteRange do block Readers to avoid
+ballooning disk use.
+
 Bottom line up front: with minor modifications, and some
 sophisticated system design, B-trees can beat LSM-trees 
 on both write throughput and latency. (And B-trees have always 
