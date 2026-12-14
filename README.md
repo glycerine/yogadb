@@ -22,6 +22,10 @@ is a space/time trade-off.
 - Config.VLOGCompression controls which compression codec is used. This is
 another speed/space trade-off. See vlog_codec.go:64 for the available settings.
 
+- if you alternate single reads and writes alot, you could try using the
+"wormhole" memtable instead of the default; see keystable.go perf measurement comments,
+MemtableKind in db.go:1566; and the constants MemtableKeyStable and MemtableWormhole.
+
 project summary
 ---------------
 
