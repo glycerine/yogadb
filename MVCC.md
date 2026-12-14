@@ -1212,8 +1212,20 @@ latency while a flush installs.
    process does not show it: 200 or 2000 queries, after a Sync or a
    full scan or neither, come out within noise of master or about 5%
    behind (16.7M against 17.5M over eight alternating runs), with no
-   stripe fallbacks and nothing blocking. The cause of the difference
-   inside unified_bench's process is not yet found.
+   stripe fallbacks and nothing blocking. Part of the cause: with
+   -isolate-db-processes the whole sequence still runs in one process
+   (one GC trace), so prefix_scan ran with mvcc's live heap at
+   1.0-1.13GB against master's 0.57-0.66GB. Most of that difference
+   was rows arrays pinned by view headers: an entry's first header
+   lived in the entry, and the rest came eight to a block, so every
+   array replaced (a split's right side, an insert that reallocated)
+   stayed live for the entry's life. A block now holds headers of one
+   array (8f127cf, TestPublishDropsOldRows): the Batch Random repro's
+   live heap went from 572MB to 508MB (master 468MB), the benchmark's
+   live heap at the read tests to 620-730MB, and its prefix scan from
+   6.4-6.6M to 6.9-7.6M (master 7.8-8.8M). Random Read itself
+   allocates 70MB in all; the GC cycles around it are the untimed
+   checkpoint flush before it.
 5. **Lower layer, Tier 1.** Interval views, `lowerMu`, no read sweeps; the
    read stripes go. Acceptance: full scan against flush. A scan running
    through a flush should no longer delay it or be delayed by it.
