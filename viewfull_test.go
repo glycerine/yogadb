@@ -51,11 +51,11 @@ func TestPutInsideViewFullMemtable(t *testing.T) {
 				}
 			}
 			panicOn(db.View(func(ro *ReadOnlyTx) error {
-				db.mt.size.Store(memtableCap)
+				db.mset.Load().mt.size.Store(memtableCap) // the active memtable, read with no lock
 				if err := put("b", "2"); err != nil {
 					t.Errorf("Put past the target in a View: %v, want nil", err)
 				}
-				db.mt.size.Store(memtableCap)
+				db.mset.Load().mt.size.Store(memtableCap) // the active memtable, read with no lock
 				if err := commit("f", "6"); err != nil {
 					t.Errorf("Batch past the target in a View: %v, want nil", err)
 				}
@@ -66,9 +66,9 @@ func TestPutInsideViewFullMemtable(t *testing.T) {
 						t.Errorf("%s at the hard cap in a View: %v, want ErrMemoryFull", what, err)
 					}
 				}
-				db.mt.size.Store(memtableHardCap)
+				db.mset.Load().mt.size.Store(memtableHardCap) // the active memtable, read with no lock
 				hard("Put", put("c", "3"))
-				db.mt.size.Store(memtableHardCap)
+				db.mset.Load().mt.size.Store(memtableHardCap) // the active memtable, read with no lock
 				hard("Batch", commit("g", "7"))
 				if v, ok, _, _, _ := ro.Get("b"); ok {
 					t.Errorf("the View sees b=%q, Put after it began", v)
