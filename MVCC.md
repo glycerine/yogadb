@@ -1182,6 +1182,20 @@ latency while a flush installs.
    rebuilds 85MB) against master's 218MB, and the process faults in
    200K pages against 139K (RSS 685MB against 503MB): 0.2s more system
    time. That is the version record cost noted in step 4.
+   Keeping each slot's key in its slot, not in a slice of its own that
+   doubled and copied, took RSS to 607MB (d2d53e2): Batch Random
+   0.95-0.96M against master's 1.01-1.03M.
+
+   Prefix scan, after zeroing an Iter's memtable cursors only after a
+   merged seek (and allocating the gather cursor on first use, which
+   brings Iter to 2048 bytes; fa4f331): the local repro is 16.6-17.3M
+   items/s against master's 17.7-18.6M, interleaved, from 15-20%
+   behind to about 5%. What is left is spread thin: the btree
+   iterator's seek and its 128-byte allocation (tidwall's Iter returns
+   by value with its stack pointing into itself), the step to the next
+   interval through lfRows, and a cold line per interval entry. A
+   reader index of degree 128 measured 2% better than 64, for twice the
+   flusher's copying per anchor inserted; not taken.
 5. **Lower layer, Tier 1.** Interval views, `lowerMu`, no read sweeps; the
    read stripes go. Acceptance: full scan against flush. A scan running
    through a flush should no longer delay it or be delayed by it.
