@@ -40,8 +40,14 @@ func (db *FlexDB) beginSharedTx(managedByUpdate bool) (*WriteTx, error) {
 	if !ok {
 		return nil, nil
 	}
-	// Flush most of the memtable with the writers running.
-	if busy {
+	// With a View open, which may be the caller's own, the transaction
+	// does not install a frozen memtable it can leave for later: that
+	// waits for every View open before the rotation (its grace period).
+	// The transaction needs only an empty active memtable, which a
+	// rotation gives it with no wait. Without one, flush most of the
+	// memtable with the writers running.
+	views := db.viewsOpen()
+	if busy && !views {
 		if err := db.doFlush(); err != nil {
 			return nil, fmt.Errorf("flexdb: begin write transaction flush: %w", err)
 		}
@@ -56,8 +62,10 @@ func (db *FlexDB) beginSharedTx(managedByUpdate bool) (*WriteTx, error) {
 		release()
 		return nil, nil
 	}
-	// What came in meanwhile, with the writers stopped.
-	if db.frozen != nil {
+	// What came in meanwhile, with the writers stopped. With a View open,
+	// a frozen memtable stays frozen if the active one is empty, or is
+	// installed (waiting for the Views) only to make room to rotate.
+	if db.frozen != nil && (!views || !db.mt.empty.Load()) {
 		if err := db.installFrozenHeld(); err != nil {
 			release()
 			return nil, err
@@ -76,9 +84,11 @@ func (db *FlexDB) beginSharedTx(managedByUpdate bool) (*WriteTx, error) {
 		L.sweepR()
 		db.rotateSwap(nm)
 		L.unsweepR()
-		if err := db.installFrozenHeld(); err != nil {
-			release()
-			return nil, err
+		if !views {
+			if err := db.installFrozenHeld(); err != nil {
+				release()
+				return nil, err
+			}
 		}
 	}
 	// Rule V1: reserve below every HLC the transaction will take.

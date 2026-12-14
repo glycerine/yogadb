@@ -952,9 +952,11 @@ func (roTx *ReadOnlyTx) DescendRange(lessOrEqual, greaterThan string, callback f
 // Do NOT call db.Put/db.Get/db.Delete/db.Sync inside fn - use rw
 // methods on the WriteTx instead (to avoid deadlock).
 //
-// Do NOT call Update inside a View's fn either: it begins by flushing the
-// memtable, which waits for the Views open before it, that one included.
-// (A Put or a Batch commit inside a View is fine.)
+// Update inside a View's fn works: with a View open, Update begins by
+// rotating the memtable rather than flushing it, which would wait for the
+// open Views. It still waits, as a flush, in one case: an older memtable
+// is frozen, not yet installed, and the active one holds writes too;
+// then it waits for the View it was called in, and does not return.
 func (db *FlexDB) Update(fn func(rw *WriteTx) error) (err error) {
 	db.requireReadsAllowed()
 	if tx, err := db.beginSharedTx(true); err != nil {

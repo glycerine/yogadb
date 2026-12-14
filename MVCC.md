@@ -1475,8 +1475,14 @@ not met (no stripe or lower-layer lock in read profiles; Random Read
 runs 20-30% ahead of master, Full Scan ahead or even, writes and Prefix
 Scan at parity within master's spread, in both unified_bench
 configurations). They stay designed and unbuilt; the windows they would
-close are recorded in 8.2. Not supported, as on master: `Update` inside
-a View's fn (it waits for that View).
+close are recorded in 8.2. `Update` inside a View's fn, which waited
+for that View (as on master), now returns: with a View open, a WriteTx
+begins by rotating the active memtable and leaves the frozen one for a
+later install instead of flushing (installing waits for the Views open
+before the rotation). A WriteTx needs only an empty active memtable
+(4.3); the install is the flusher's own step, which the model lets wait.
+It still waits in one case: a frozen memtable pending and the active one
+not empty, where rotating needs the frozen slot.
 
 Reverting is per step: each is a commit, or a few, on `mvcc`.
 
