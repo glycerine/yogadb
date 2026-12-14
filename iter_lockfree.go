@@ -1,9 +1,5 @@
 package yogadb
 
-import (
-	"github.com/tidwall/btree"
-)
-
 // A View's iterator reads the lower layer with no lock (MVCC.md, section
 // 8.1): its cursor (flexCursor with lf set) finds intervals in the
 // published reader index and reads their rows from interval views, or
@@ -14,28 +10,28 @@ import (
 
 // next returns the anchor after the one keyed key.
 func (ri *readerIndex) next(key string) *dbAnchor {
-	var a *dbAnchor
-	ri.ix.Ascend(ridxItem{key: key}, func(it ridxItem) bool {
-		if it.key == key {
-			return true
-		}
-		a = it.a
-		return false
-	})
-	return a
+	var it ridxIter
+	it.Reset(ri.ix)
+	if !it.Seek(key) {
+		return nil
+	}
+	if it.Item().key == key && !it.Next() {
+		return nil
+	}
+	return it.Item().a
 }
 
 // prev returns the anchor before the one keyed key.
 func (ri *readerIndex) prev(key string) *dbAnchor {
-	var a *dbAnchor
-	ri.ix.Descend(ridxItem{key: key}, func(it ridxItem) bool {
-		if it.key == key {
-			return true
-		}
-		a = it.a
-		return false
-	})
-	return a
+	var it ridxIter
+	it.Reset(ri.ix)
+	if !it.Floor(key) {
+		return nil
+	}
+	if it.Item().key == key && !it.Prev() {
+		return nil
+	}
+	return it.Item().a
 }
 
 // lfRows returns anchor a's rows: its interval view, its page read from
@@ -119,26 +115,20 @@ func (fc *flexCursor) lfSet(a *dbAnchor, rows []KV, idx int) {
 // lfIter returns the cursor's iterator over ri, made anew if it was over
 // another reader index. The cursor keeps it at its interval's anchor, so
 // that the next interval is one step away, not a search.
-func (fc *flexCursor) lfIter(ri *readerIndex) *btree.IterG[ridxItem] {
+func (fc *flexCursor) lfIter(ri *readerIndex) *ridxIter {
 	if fc.ritOf != ri {
-		fc.rit = ri.ix.Iter()
+		fc.rit.Reset(ri.ix)
 		fc.ritOf = ri
 	}
 	return &fc.rit
 }
 
 // lfFloor puts it at the anchor at or below target (the last, for "").
-func lfFloor(it *btree.IterG[ridxItem], target string) bool {
+func lfFloor(it *ridxIter, target string) bool {
 	if target == "" {
 		return it.Last()
 	}
-	if !it.Seek(ridxItem{key: target}) {
-		return it.Last()
-	}
-	if it.Item().key > target {
-		return it.Prev()
-	}
-	return true
+	return it.Floor(target)
 }
 
 // lfSeekGE is flexCursorSeekGE with no lock.

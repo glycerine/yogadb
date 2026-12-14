@@ -1,7 +1,5 @@
 package yogadb
 
-import "github.com/tidwall/btree"
-
 // ========== Sparse index tree: memSparseIndexTree ==========
 //
 // In-memory B-tree mapping keys to FlexSpace intervals (anchors).
@@ -61,7 +59,7 @@ type memSparseIndexTree struct {
 	rebaseCount    int // number of rebases triggered
 
 	// ridx: the anchors by key, for the reader index (readerindex.go).
-	ridx      *btree.BTreeG[ridxItem]
+	ridx      *ridxTree
 	ridxDirty bool
 }
 

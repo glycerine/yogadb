@@ -4,14 +4,12 @@ import (
 	"fmt"
 	"sort"
 	"sync/atomic"
-
-	"github.com/tidwall/btree"
 )
 
 // The reader index (MVCC.md, section 8.1): the sparse index's anchors by
 // key, for readers that hold no lock. The sparse index tree is changed in
 // place, so a lock-free reader cannot walk it; it walks a published copy
-// of this persistent B-tree instead, finds the anchor at or below its key,
+// of this persistent B-tree (ridxtree.go) instead, finds the anchor at or below its key,
 // and reads the anchor's published interval view.
 //
 // The writer (who holds the read sweep, or every lock) keeps the tree's
@@ -25,17 +23,13 @@ type ridxItem struct {
 	a   *dbAnchor
 }
 
-func ridxLess(x, y ridxItem) bool { return x.key < y.key }
-
 // readerIndex is a published copy, with the sparse index tree it is of.
 type readerIndex struct {
 	t  *memSparseIndexTree
-	ix *btree.BTreeG[ridxItem]
+	ix *ridxTree
 }
 
-func newRidx() *btree.BTreeG[ridxItem] {
-	return btree.NewBTreeGOptions(ridxLess, btree.Options{Degree: 64, NoLocks: true})
-}
+func newRidx() *ridxTree { return newRidxTree() }
 
 // ridxAdd records a new anchor in the writer's copy.
 func (t *memSparseIndexTree) ridxAdd(a *dbAnchor) {
@@ -147,12 +141,7 @@ func (t *memSparseIndexTree) ridxRebuild() {
 
 // floor returns the anchor with the greatest key at or below key.
 func (ri *readerIndex) floor(key string) *dbAnchor {
-	var a *dbAnchor
-	ri.ix.Descend(ridxItem{key: key}, func(it ridxItem) bool {
-		a = it.a
-		return false
-	})
-	return a
+	return ri.ix.floor(key)
 }
 
 // queueLoc queues an anchor whose cache entry was evicted, for
