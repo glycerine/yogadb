@@ -1244,6 +1244,29 @@ latency while a flush installs.
    against master's 1.20-1.29M, Prefix Scan 7.4-8.7M against 7.1-8.5M,
    Full Scan and Batch Write level, Batch Random 0.95-0.97M against
    1.01-1.03M.
+
+   Batch Random then:
+   - 6d78d68: a batch committed with readers running locked a
+     memtable shard once a put; its puts now go by shard, the lock
+     taken once per run of 32 (a reader waits for 32 puts at most).
+   - b2d1efb, bd8f90b: the old state a batch looks up for each large
+     value's key (for the live counts) is used only if the put
+     replaces nothing in the active memtable. The lookups now run after
+     the one-step insert, only for such keys, below the active
+     memtable; master looks every key up in the active memtable first,
+     a hash probe and a miss each. (Looking up below the active
+     memtable before the insert, b2d1efb alone, loaded intervals of
+     keys already in the active memtable into the cache for nothing:
+     the later prefix scan iterated 15% slower.)
+   unified_bench, three runs each, at bd8f90b: Batch Random
+   1.01-1.03M against 1.02-1.04M, Random Read 1.33-1.49M against
+   1.20-1.23M, Prefix Scan 8.5-8.7M against 7.1-8.5M, Batch Write
+   1.16-1.20M against 1.17-1.24M, Full Scan 3.19-3.60M against
+   3.46-3.74M (both noisy).
+   Tried and dropped: presizing the memtable index (zeroing a big one
+   per memtable costs more than the rebuilds), rebuilding it from the
+   old index in order (no gain), touching index entries ahead in a
+   batch (3ms of 150).
 5. **Lower layer, Tier 1.** Interval views, `lowerMu`, no read sweeps; the
    read stripes go. Acceptance: full scan against flush. A scan running
    through a flush should no longer delay it or be delayed by it.
