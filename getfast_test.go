@@ -418,3 +418,61 @@ func TestLargePutNotBlockedByFlusher(t *testing.T) {
 		t.Fatalf("big: %d bytes, found %v", len(v), found)
 	}
 }
+
+// TestMergeNotBlockedByFlusher: a Merge of a key in the lower layer, in
+// the frozen memtable, and in none, returns while the flusher holds every
+// read stripe, and sees the old value.
+func TestMergeNotBlockedByFlusher(t *testing.T) {
+	db, err := OpenFlexDB(t.TempDir(), &Config{OmitMemWalFsync: true, DisableBackgroundFlush: true})
+	panicOn(err)
+	defer db.Close()
+	db.AllowReads()
+	for i := 0; i < 2000; i++ {
+		_, err := db.Put(fmt.Sprintf("k%05d", i), []byte("1"), 0)
+		panicOn(err)
+	}
+	panicOn(db.Sync())
+	for _, k := range []string{"k00100", "k00200"} { // warm their intervals
+		_, _, _, _, err := db.Get(k)
+		panicOn(err)
+	}
+	L := &db.topMutRW
+	L.lockFlush()
+	L.sweepR()
+	incr := func(old []byte, exists bool, _ uint64) ([]byte, bool, bool, uint64) {
+		if !exists {
+			return []byte("new"), true, false, 0
+		}
+		return append(append([]byte{}, old...), '+'), true, false, 0
+	}
+	done := make(chan error, 1)
+	go func() {
+		for _, k := range []string{"k00100", "k00200", "absent"} {
+			if err := db.Merge(k, incr); err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
+	var ok bool
+	select {
+	case err := <-done:
+		panicOn(err)
+		ok = true
+	case <-time.After(3 * time.Second):
+	}
+	L.unsweepR()
+	L.unlockFlush()
+	if !ok {
+		panicOn(<-done)
+		t.Fatalf("a Merge waited for the flusher's sweep")
+	}
+	for k, want := range map[string]string{"k00100": "1+", "k00200": "1+", "absent": "new"} {
+		v, _, _, _, err := db.Get(k)
+		panicOn(err)
+		if string(v) != want {
+			t.Fatalf("%s: %q, want %q", k, v, want)
+		}
+	}
+}

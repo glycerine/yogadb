@@ -495,7 +495,11 @@ var testHookValueAhead func()
 // then holds no read stripe, which would hold up the flush's sweep and
 // the Gets queued behind it.
 func (db *FlexDB) sharedMergeOld(m *memtable, key string, h uint64) (oldVal []byte, exists bool, oldVtyp uint64, err error) {
+	if v, ok, vt, err, done := db.sharedMergeOldFast(m, key, h); done {
+		return v, ok, vt, err
+	}
 	const x = false
+	db.stripeReads.Add(1)
 	r := db.topMutRW.lockRead()
 	defer db.topMutRW.unlockRead(r)
 	kv, inMem := KV{}, false
@@ -522,6 +526,55 @@ func (db *FlexDB) sharedMergeOld(m *memtable, key string, h uint64) (oldVal []by
 		return nil, false, 0, fmt.Errorf("flexdb: merge getPassthrough: %w", err)
 	}
 	return val, found, vtyp, nil
+}
+
+// sharedMergeOldFast is sharedMergeOld with no read stripe, as getFast:
+// in the fast gate and registered, it reads m (its caller holds the key
+// lock), then the frozen memtable of the set published, then the key's
+// interval if cached or located. A frozen memtable dropped meanwhile was
+// installed first, and is not reused while this is registered
+// (split_lookup_newest). done is false if it could not answer.
+func (db *FlexDB) sharedMergeOldFast(m *memtable, key string, h uint64) (oldVal []byte, exists bool, oldVtyp uint64, err error, done bool) {
+	const x = false
+	L := &db.topMutRW
+	i := procHint() & L.stripeMask
+	rs := &L.stripes[i]
+	rs.fg.Add(1)
+	defer rs.fg.Add(-1)
+	if L.fastGate.Load() {
+		return
+	}
+	e := db.mvcc.register(i)
+	defer db.mvcc.unregister(i, e)
+	kv, ok := KV{}, false
+	if !m.empty.Load() {
+		kv, ok = m.getKeyLocked(key, h)
+	}
+	if !ok {
+		ms := db.mset.Load()
+		if ms == nil {
+			return
+		}
+		if fz := ms.frozen; fz != nil && fz != m {
+			kv, ok = fz.get(key, x)
+		}
+	}
+	if !ok {
+		var handled bool
+		if kv, ok, handled = db.lowerHit(key); !handled {
+			if kv, ok, handled = db.lowerMiss(key); !handled {
+				return
+			}
+		}
+	}
+	if !ok || kv.isTombstone() {
+		return nil, false, 0, nil, true
+	}
+	val, vtyp, _, err := db.resolveVPtr(kv, x)
+	if err != nil {
+		return nil, false, 0, err, true
+	}
+	return val, true, vtyp, nil, true
 }
 
 // sharedCommitKeyLocked assigns kv its HLC, appends it to the MEMWAL,
