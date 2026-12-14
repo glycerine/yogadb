@@ -597,6 +597,24 @@ func (l *dbLocks) lockFlushWaiter() {
 	}
 }
 
+// lockFlushAhead takes flushMu as lockFlush does, ahead of any View or
+// maintenance operation not admitted yet, and counted in flushAwaited as
+// lockFlushWaiter is, so that a flusher holding flushMu in its grace
+// period or between chunks lets it go (yieldFlush), which it does for a
+// counted waiter only. Sync takes it so. Counted, and behind whoever
+// wanted flushMu by lockFlush (08e7850), it gave way to every WriteTx
+// begin that came while it waited: against four goroutines in a loop of
+// Updates a Sync took 32ms on average where it had taken 10ms
+// (TestSyncNotPassedByLaterLockFlush).
+func (l *dbLocks) lockFlushAhead() {
+	l.awaitFlush()
+	l.flushWaiting.Store(true)
+	l.flushMu.Lock()
+	l.flushWaiting.Store(false)
+	l.flushAwaited.Add(-1)
+	l.flushAdmits.Add(1)
+}
+
 // yieldFlush lets flushMu go, between two chunks of a flush, to the View
 // or maintenance operation waiting for it. Holding nothing, it waits until
 // one has been admitted, and then takes flushMu back ahead of any that has

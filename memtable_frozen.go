@@ -396,11 +396,11 @@ func (db *FlexDB) retireFrozen(fz *memtable) error {
 // has just finished, would keep Sync, holding flushMu, until it closed
 // (TestSyncDoesNotWaitForLaterView). Then there is no swap. It returns
 // the memtable it rotated out, now frozen and empty, for the caller to
-// drop (doFlushHeld), or nil. It takes flushMu as a waiter: a flusher
-// waiting out a View lets it go.
+// drop (doFlushHeld), or nil. It takes flushMu as Sync does, counted: a
+// flusher waiting out a View lets it go.
 func (db *FlexDB) swapToSpare() *memtable {
 	L := &db.topMutRW
-	L.lockFlushWaiter()
+	L.lockFlushAhead()
 	defer L.unlockFlush()
 	m, sp := db.mt, db.spare
 	ok := func() bool {

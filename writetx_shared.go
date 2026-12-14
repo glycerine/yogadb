@@ -277,9 +277,10 @@ func (tx *WriteTx) rollbackShared() error {
 // exclusive path.
 func (db *FlexDB) syncShared() (ok bool, err error) {
 	L := &db.topMutRW
-	// flushMu as a waiter, here and below: a flusher that waits out a
-	// View before an install lets it go to one, and to no other.
-	L.lockFlushWaiter()
+	// flushMu counted as a waiter is, here and below: a flusher that
+	// waits out a View before an install lets it go to one, and to no
+	// other. And ahead of the waiters, as that flusher takes it.
+	L.lockFlushAhead()
 	if !db.sharedSyncOK() || db.cfg.PiggybackGC_on_SyncOrFlush {
 		L.unlockFlush()
 		return false, nil
@@ -312,10 +313,10 @@ func (db *FlexDB) syncShared() (ok bool, err error) {
 		}
 		return !(needRot && holds(m0, g0)) && !holds(fz0, gz)
 	}
-	// flushUntil flushes until done, entering as a waiter each time.
+	// flushUntil flushes until done.
 	flushUntil := func(done func() bool) error {
 		for {
-			L.lockFlushWaiter()
+			L.lockFlushAhead()
 			d := done()
 			L.unlockFlush()
 			if d {
@@ -324,7 +325,7 @@ func (db *FlexDB) syncShared() (ok bool, err error) {
 			if testHookSyncBeforeFlush != nil {
 				testHookSyncBeforeFlush()
 			}
-			L.lockFlushWaiter()
+			L.lockFlushAhead()
 			if err := db.doFlushHeld(done); err != nil {
 				return err
 			}
@@ -340,7 +341,7 @@ func (db *FlexDB) syncShared() (ok bool, err error) {
 			return true, err
 		}
 	}
-	L.lockFlushWaiter()
+	L.lockFlushAhead()
 	defer L.unlockFlush()
 	if !needRot && db.cache != nil && db.cache.hasDirtyPages() {
 		L.sweepR()

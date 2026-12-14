@@ -3,6 +3,7 @@ package yogadb
 import (
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -432,5 +433,58 @@ func TestSyncDoesNotWaitForLaterRotation(t *testing.T) {
 		if v, ok, _, _, _ := db.Get(k); !ok || string(v) != want {
 			t.Errorf("%s: %q %v, want %q", k, v, ok, want)
 		}
+	}
+}
+
+// A Sync that asked for flushMu before a WriteTx's begin did is not passed
+// by it. Taking flushMu as a waiter only (08e7850), Sync gave way to every
+// lockFlush that came while it waited: against four goroutines in a loop
+// of Updates it took 32ms on average where it had taken 10ms.
+func TestSyncNotPassedByLaterLockFlush(t *testing.T) {
+	db, _ := openTestDB(t, &Config{DisableBackgroundFlush: true})
+	if _, err := db.Put("a", []byte("1"), 0); err != nil {
+		t.Fatal(err)
+	}
+	L := &db.topMutRW
+	// Set once Sync has had flushMu and found something to flush.
+	var syncGotIn atomic.Bool
+	testHookSyncBeforeFlush = func() { syncGotIn.Store(true) }
+	t.Cleanup(func() { testHookSyncBeforeFlush = nil })
+
+	L.lockFlush()
+	syncDone := make(chan error, 1)
+	go func() { syncDone <- db.Sync() }()
+	for i := 0; L.flushAwaited.Load() == 0; i++ {
+		if i > 5000 {
+			t.Fatalf("Sync did not ask for flushMu")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond) // Sync waits in flushMu.Lock
+
+	// What a WriteTx's begin does with no View open, after Sync asked.
+	asking := make(chan struct{})
+	sawSync := make(chan bool, 1)
+	go func() {
+		close(asking)
+		L.lockFlush()
+		time.Sleep(50 * time.Millisecond)
+		sawSync <- syncGotIn.Load()
+		L.unlockFlush()
+	}()
+	<-asking
+	time.Sleep(50 * time.Millisecond) // it waits in flushMu.Lock, behind Sync
+
+	L.unlockFlush()
+	if !<-sawSync {
+		t.Errorf("a lockFlush that came after Sync got flushMu before it")
+	}
+	select {
+	case err := <-syncDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatalf("Sync did not return")
 	}
 }
