@@ -377,3 +377,44 @@ func TestReadsTakeNoStripe(t *testing.T) {
 		t.Fatalf("%d reads took a stripe", d)
 	}
 }
+
+// TestLargePutNotBlockedByFlusher: a Put of a value that goes to the
+// VLOG returns while the flusher holds every read stripe.
+func TestLargePutNotBlockedByFlusher(t *testing.T) {
+	db, err := OpenFlexDB(t.TempDir(), &Config{OmitMemWalFsync: true, DisableBackgroundFlush: true})
+	panicOn(err)
+	defer db.Close()
+	db.AllowReads()
+	big := make([]byte, 1000)
+	for i := range big {
+		big[i] = byte('a' + i%26)
+	}
+	_, err = db.Put("warm", big, 0)
+	panicOn(err)
+	L := &db.topMutRW
+	L.lockFlush()
+	L.sweepR()
+	done := make(chan error, 1)
+	go func() {
+		_, err := db.Put("big", big, 0)
+		done <- err
+	}()
+	var ok bool
+	select {
+	case err := <-done:
+		panicOn(err)
+		ok = true
+	case <-time.After(3 * time.Second):
+	}
+	L.unsweepR()
+	L.unlockFlush()
+	if !ok {
+		panicOn(<-done)
+		t.Fatalf("a large Put waited for the flusher's sweep")
+	}
+	v, found, _, _, err := db.Get("big")
+	panicOn(err)
+	if !found || string(v) != string(big) {
+		t.Fatalf("big: %d bytes, found %v", len(v), found)
+	}
+}

@@ -442,22 +442,30 @@ type valueAhead struct {
 
 // putValueAhead appends a Put's large value to the VLOG, and waits for its
 // fsync, before the Put takes its write stripe. A write stripe held through
-// an fsync would keep every View waiting for it. The append holds a read
-// stripe, which keeps maintenance out: it may rewrite the VLOG. The fsync
-// holds nothing, as a read stripe held through it would keep the flush's
-// sweep, and the Gets queued behind the sweep, waiting for it. Maintenance
-// may run from then until the Put takes its write stripe: exclEpoch,
-// read with the append, tells, and sharedBuildKV then appends the value
-// again.
+// an fsync would keep every View waiting for it. The append is made inside
+// the fast gate, as getFast reads, which keeps maintenance out: it may
+// rewrite the VLOG. Only while maintenance holds the gate closed does it
+// take a read stripe instead; so the flusher's sweeps do not hold it up.
+// The fsync holds nothing. Maintenance may run from then until the Put
+// takes its write stripe: exclEpoch, read with the append, tells, and
+// sharedBuildKV then appends the value again.
 func (db *FlexDB) putValueAhead(key string, value []byte) (valueAhead, error) {
-	r := db.topMutRW.lockRead()
+	L := &db.topMutRW
+	rs := &L.stripes[procHint()&L.stripeMask]
+	rs.fg.Add(1)
+	leave := func() { rs.fg.Add(-1) }
+	if L.fastGate.Load() {
+		rs.fg.Add(-1)
+		r := L.lockRead()
+		leave = func() { L.unlockRead(r) }
+	}
 	if db.vlog == nil || db.sharedWritesOff.Load() {
-		db.topMutRW.unlockRead(r)
+		leave()
 		return valueAhead{}, nil
 	}
 	epoch := db.exclEpoch.Load()
 	vp, end, err := db.vlog.appendGroup(value, db.hlc.CreateSendOrLocalEvent())
-	db.topMutRW.unlockRead(r)
+	leave()
 	if err != nil {
 		return valueAhead{}, fmt.Errorf("flexdb: vlog append: %w", err)
 	}
