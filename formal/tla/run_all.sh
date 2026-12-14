@@ -1,7 +1,7 @@
 #!/bin/bash
 # Runs every config except the large one (Safety_all) and prints one line
 # each. Configs named Bug_*, *_nopending and *_noturn* are expected to
-# report a violation (ViewSlots_Bug_* too), and so is Reach_viewmidflush: it shows that a View
+# report a violation (ViewSlots_Bug_* and TotalLocs_Bug_* too), and so is Reach_viewmidflush: it shows that a View
 # does run part-way through a flush. The liveness configs take a few minutes each.
 cd "$(dirname "$0")"
 run() { # module config [extra TLC args]
@@ -29,3 +29,7 @@ done
 # The interval view's two slots (intervalcache.go publish/view).
 run ViewSlots ViewSlots
 run ViewSlots ViewSlots_Bug_noannounce
+# Total page locations (MVCC.md 8.2, option B): eviction publishes.
+run TotalLocs TotalLocs
+run TotalLocs TotalLocs_Bug_evictbuffered
+run TotalLocs TotalLocs_Bug_nopublish
