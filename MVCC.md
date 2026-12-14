@@ -1534,7 +1534,11 @@ and buffer reuse (`ensureOrdered`'s scratch is already kept). Left
 open: a key's first version stored in its slot, no version record until
 a second version, which saves the record's bookkeeping and one key
 pointer but not the KV's pointers the GC scans, and changes what
-lock-free readers rely on (new proofs first). Not built.
+lock-free readers rely on (new proofs first). Its most possible gain,
+measured with a throwaway hack that gave every new key one shared dummy
+record (no `newVer`, no copy): 1.51M keys/s against 1.46M, about 3% and
+inside the noise, against master's 1.62M. Not worth new proofs; not
+built.
 
 Reverting is per step: each is a commit, or a few, on `mvcc`.
 
