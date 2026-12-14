@@ -24,7 +24,12 @@ EXTENDS Naturals, FiniteSets
 
 CONSTANTS Anchors, Places, MaxVer, MaxSeq,
           EvictNeedsDisk,  \* rule (ii)
-          EvictPublishes   \* rule (i)
+          EvictPublishes,  \* rule (i)
+          MoveBumpsSeq,    \* a write that moves a page bumps seq (pageWrite)
+          WriterRestamps   \* the writer records eloc when a page reaches disk
+                           \* (the target); FALSE is the code as of 8727075,
+                           \* where only a reader's install sets eloc and the
+                           \* writer locates the rest later (Locate)
 
 None == [place |-> 0, seq |-> 0]   \* no location (places are 1..)
 
@@ -35,12 +40,13 @@ VARIABLES
   seq,      \* anchor -> install count
   pl,       \* anchor -> place of its newest page (0: none yet)
   onDisk,   \* anchor -> its newest page has reached disk
+  bv,       \* anchor -> version its newest page was written with
   eloc,     \* anchor -> location kept in its entry (None: not yet known)
   loc,      \* anchor -> published location (None: none)
   disk,     \* place -> version on disk there (0: garbage)
   owner     \* place -> anchor whose newest page is there, or "free"
 
-vars == <<cached, dirty, cv, seq, pl, onDisk, eloc, loc, disk, owner>>
+vars == <<cached, dirty, cv, seq, pl, onDisk, bv, eloc, loc, disk, owner>>
 
 Init ==
   \* Every anchor starts on disk, uncached, located (as after an open
@@ -58,64 +64,89 @@ Init ==
   /\ cv = [a \in Anchors |-> 1]
   /\ seq = [a \in Anchors |-> 0]
   /\ onDisk = [a \in Anchors |-> TRUE]
+  /\ bv = [a \in Anchors |-> 1]
   /\ eloc = [a \in Anchors |-> None]
 
-(* Install a clean entry, read from disk: seq bumps, loc clears. The page *)
-(* is unchanged, so the entry keeps the location, stamped anew.            *)
+(* Install a clean entry, read from disk: seq bumps, loc clears.          *)
 Install(a) ==
   /\ ~cached[a] /\ seq[a] < MaxSeq
   /\ cached' = [cached EXCEPT ![a] = TRUE]
   /\ seq' = [seq EXCEPT ![a] = @ + 1]
-  /\ eloc' = [eloc EXCEPT ![a] = [place |-> loc[a].place, seq |-> seq[a] + 1]]
+  \* A reader installs from a good location and keeps it, restamped; the
+  \* writer installs from FlexSpace, keeping none.
+  /\ eloc' = [eloc EXCEPT ![a] = IF loc[a] # None /\ loc[a].seq = seq[a]
+                                  THEN [place |-> loc[a].place, seq |-> seq[a] + 1]
+                                  ELSE None]
   /\ loc' = [loc EXCEPT ![a] = None]
-  /\ UNCHANGED <<dirty, cv, pl, onDisk, disk, owner>>
+  /\ UNCHANGED <<dirty, cv, pl, onDisk, bv, disk, owner>>
 
-(* Change the entry: its page is now stale, and so is its location.       *)
+(* Change the entry: its page is now stale. The entry keeps its location: *)
+(* the page is written back, in place or moved, before it can be evicted. *)
 Edit(a) ==
   /\ cached[a] /\ cv[a] < MaxVer
   /\ cv' = [cv EXCEPT ![a] = @ + 1]
   /\ dirty' = [dirty EXCEPT ![a] = TRUE]
-  /\ eloc' = [eloc EXCEPT ![a] = None]
-  /\ UNCHANGED <<cached, seq, pl, onDisk, loc, disk, owner>>
+  /\ UNCHANGED <<cached, seq, pl, onDisk, bv, eloc, loc, disk, owner>>
+
+(* Write the dirty page over its own place (Overwrite): straight to disk, *)
+(* where it already was.                                                   *)
+InPlace(a) ==
+  /\ cached[a] /\ dirty[a] /\ onDisk[a]
+  /\ disk' = [disk EXCEPT ![pl[a]] = cv[a]]
+  /\ bv' = [bv EXCEPT ![a] = cv[a]]
+  /\ dirty' = [dirty EXCEPT ![a] = FALSE]
+  /\ UNCHANGED <<cached, cv, seq, pl, onDisk, eloc, loc, owner>>
 
 (* Write the dirty page to the buffer, at a free place. The old place is  *)
-(* freed. The bytes are not on disk yet.                                   *)
+(* freed. The bytes are not on disk yet. pageWrite bumps seq first.       *)
 WriteBuf(a, p) ==
-  /\ cached[a] /\ dirty[a] /\ owner[p] = "free"
+  /\ cached[a] /\ dirty[a] /\ owner[p] = "free" /\ seq[a] < MaxSeq
   /\ owner' = [q \in Places |-> IF q = p THEN a
                                ELSE IF q = pl[a] THEN "free" ELSE owner[q]]
   /\ pl' = [pl EXCEPT ![a] = p]
   /\ onDisk' = [onDisk EXCEPT ![a] = FALSE]
+  /\ bv' = [bv EXCEPT ![a] = cv[a]]
   /\ dirty' = [dirty EXCEPT ![a] = FALSE]
-  /\ UNCHANGED <<cached, cv, seq, eloc, loc, disk>>
+  /\ seq' = IF MoveBumpsSeq THEN [seq EXCEPT ![a] = @ + 1] ELSE seq
+  /\ UNCHANGED <<cached, cv, eloc, loc, disk>>
 
 (* The buffer reaches disk for anchor a's page: the writer records the    *)
 (* entry's location, stamped with its seq.                                 *)
 FlushBuf(a) ==
   /\ ~onDisk[a] /\ cached[a]
-  /\ disk' = [disk EXCEPT ![pl[a]] = cv[a]]
+  /\ disk' = [disk EXCEPT ![pl[a]] = bv[a]]
   /\ onDisk' = [onDisk EXCEPT ![a] = TRUE]
-  /\ eloc' = [eloc EXCEPT ![a] = IF dirty[a] THEN None
-                                  ELSE [place |-> pl[a], seq |-> seq[a]]]
-  /\ UNCHANGED <<cached, dirty, cv, seq, pl, loc, owner>>
+  /\ eloc' = IF WriterRestamps THEN [eloc EXCEPT ![a] = [place |-> pl[a], seq |-> seq[a]]]
+            ELSE eloc
+  /\ UNCHANGED <<cached, dirty, cv, seq, pl, bv, loc, owner>>
 
 (* A free place is written with anything (another file's block, GC).      *)
 Scribble(p) ==
   /\ owner[p] = "free" /\ disk[p] # 0
   /\ disk' = [disk EXCEPT ![p] = 0]
-  /\ UNCHANGED <<cached, dirty, cv, seq, pl, onDisk, eloc, loc, owner>>
+  /\ UNCHANGED <<cached, dirty, cv, seq, pl, onDisk, bv, eloc, loc, owner>>
 
 (* Evict a clean entry. Rule (ii): only once its page is on disk. Rule    *)
-(* (i): publish the location the entry kept.                               *)
+(* (i): publish the location the entry kept, if good at the anchor's seq  *)
+(* (else the writer locates it later: not modeled, it only adds).         *)
 Evict(a) ==
   /\ cached[a] /\ ~dirty[a]
   /\ EvictNeedsDisk => onDisk[a]
   /\ cached' = [cached EXCEPT ![a] = FALSE]
-  /\ loc' = [loc EXCEPT ![a] = IF EvictPublishes THEN eloc[a] ELSE None]
-  /\ UNCHANGED <<dirty, cv, seq, pl, onDisk, eloc, disk, owner>>
+  /\ loc' = [loc EXCEPT ![a] = IF EvictPublishes /\ eloc[a] # None /\ eloc[a].seq = seq[a]
+                                  THEN eloc[a] ELSE None]
+  /\ UNCHANGED <<dirty, cv, seq, pl, onDisk, bv, eloc, disk, owner>>
+
+(* The writer, between operations, locates an uncached anchor whose page *)
+(* is on disk (publishLocs).                                              *)
+Locate(a) ==
+  /\ ~cached[a] /\ onDisk[a]
+  /\ loc' = [loc EXCEPT ![a] = [place |-> pl[a], seq |-> seq[a]]]
+  /\ UNCHANGED <<cached, dirty, cv, seq, pl, onDisk, bv, eloc, disk, owner>>
 
 Next ==
-  \/ \E a \in Anchors : Install(a) \/ Edit(a) \/ FlushBuf(a) \/ Evict(a)
+  \/ \E a \in Anchors : Install(a) \/ Edit(a) \/ InPlace(a) \/ FlushBuf(a) \/ Evict(a)
+                         \/ Locate(a)
   \/ \E a \in Anchors, p \in Places : WriteBuf(a, p)
   \/ \E p \in Places : Scribble(p)
 

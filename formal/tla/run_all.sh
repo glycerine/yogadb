@@ -31,5 +31,7 @@ run ViewSlots ViewSlots
 run ViewSlots ViewSlots_Bug_noannounce
 # Total page locations (MVCC.md 8.2, option B): eviction publishes.
 run TotalLocs TotalLocs
+run TotalLocs TotalLocs_code
 run TotalLocs TotalLocs_Bug_evictbuffered
 run TotalLocs TotalLocs_Bug_nopublish
+run TotalLocs TotalLocs_Bug_nobump

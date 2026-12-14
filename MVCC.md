@@ -730,6 +730,26 @@ and a reader's install (`installRead`) never evicts. So what B would
 still close is the window inside one sweep, between an eviction and the
 sweep's end, and the time a GC's moves wait for that publish.
 
+**Rule (i), built (8727075).** A cache entry a reader installs from a
+location keeps it (`eloc`, restamped with the new seq), and eviction
+publishes it at once instead of queueing the anchor. A write that may
+move a page (`updateAnchorPage`, an insert) first calls `pageWrite`,
+which bumps the anchor's seq, so no kept location outlives the move; a
+write in place (`Overwrite`) keeps the page where it was, with the
+entry's contents, so its location stays good, and eviction takes the
+anchor's current `unsorted`. (Readers never see a page mid-write: a page
+is written only while its entry is cached, and installing it bumped seq
+and cleared `loc`.) `TestEvictionPublishes` checks that evicted entries
+are located with no publish in between, after moves and after writes in
+place, and that a moved page's old location is never read.
+`TotalLocs.tla` models this code (`TotalLocs_code`: only a reader's
+install keeps a location, the writer locates the rest later) and checks
+that a published location good at its seq always names the anchor's
+contents (514,248 states); without the bump on a move it does not
+(`TotalLocs_Bug_nobump`). What is
+left: entries the writer installs (from FlexSpace, not a location) are
+still queued at eviction, and a GC's moves wait for the next publish.
+
 **Recommendation.** B, if any. A's only gain over B is reads of the
 FlexTree itself with no lock, which no reader needs once locations are
 total. But as measured, neither changes what readers see today; the
