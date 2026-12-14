@@ -1122,6 +1122,17 @@ latency while a flush installs.
    A slot finds its head through its index entry, so a write changes
    one index line and its new record. Puts lost about 10% (1 writer:
    2.0M/s, against 2.22M/s) to the record a write now fills.
+   unified_bench (2026-12-13, 1M keys, durable): Batch Write alone,
+   each from a fresh memtable, mvcc 1.08M/s against master's 946K.
+   After Batch Random and a checkpoint, mvcc 0.86-0.94M against
+   master's 1.15-1.25M: master's Sync flushes the replayed memtable in
+   place under the exclusive lock and clears it, so Batch Write fills a
+   memtable whose index and arrays are already grown (no memtable
+   allocation at all in its heap profile); mvcc's Sync rotates, keeping
+   readers going, and Batch Write fills a fresh memtable (about 400MB
+   of index and arena growth, a live heap of 1.1GB against 0.66GB, and
+   the GC marking it). Swapping the cleared spare's sub-tables into an
+   empty active memtable after the drop would close it; not done.
 5. **Lower layer, Tier 1.** Interval views, `lowerMu`, no read sweeps; the
    read stripes go. Acceptance: full scan against flush. A scan running
    through a flush should no longer delay it or be delayed by it.
