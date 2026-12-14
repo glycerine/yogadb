@@ -1517,6 +1517,25 @@ install a frozen memtable whose grace period has not ended fails with
 frozen slot suffices; a second without the failure would still hang
 (`GraceYield_Bug_twowait`). `TestUpdateInsideViewBehindFlush`.
 
+**Newer unified_bench (gomap `recent`, b66b508e6), 20a3152 against
+master, 3 rounds a configuration.** Prefix Scan 2.0-2.9M keys/s against
+1.0-1.5M (92 B/op against 2,716), Random Read +8-12%, Full Scan even to
++16%, Batch Random at parity; Batch Write 3-8% below master. The newer
+bench writes Batch Write's keys disjoint from Batch Random's, so every
+key is new, where the older one mostly overwrote. Profiled in-process
+(zz test, 4x1M keys, no fsync): the insert costs `setHVLocked` 2.25s
+against master's `setH` 1.47s. The difference: the sub-table hash
+index's rebuilds as it doubles (0.47s), each key's version record and
+its copy (about 0.5s), and the ordered index merged into a new array
+each build, which lock-free readers need (0.89GB allocated against
+0.32GB). Tried and reverted, no measurable change: reserving index room
+for a batch's keys up front, growing a large index 4x instead of 2x,
+and buffer reuse (`ensureOrdered`'s scratch is already kept). Left
+open: a key's first version stored in its slot, no version record until
+a second version, which saves the record's bookkeeping and one key
+pointer but not the KV's pointers the GC scans, and changes what
+lock-free readers rely on (new proofs first). Not built.
+
 Reverting is per step: each is a commit, or a few, on `mvcc`.
 
 ## 14. Open questions
