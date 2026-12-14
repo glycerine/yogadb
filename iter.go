@@ -1537,8 +1537,25 @@ func (it *Iter) Next() {
 	if !it.valid || it.closed {
 		return
 	}
-	if it.lease && !it.lowerHeld && it.nextLeased() {
-		return
+	if it.lease && !it.lowerHeld {
+		// Inline the common case, as below: the next entry of the current
+		// span, not a tombstone (servePrefetch has a loop: no inlining).
+		if it.dir == 1 && !it.memMerge && it.snapshotHLC != 0 && it.pfSpanIdx < it.pfSpanCount {
+			span := &it.pfSpans[it.pfSpanIdx]
+			if pos := span.pos; pos < span.end {
+				pkv := &span.kvs[pos]
+				if pkv.Vptr.Length != rawVlenTombstone {
+					span.pos = pos + 1
+					it.pKV = pkv
+					it.valueNeedsCopy = true
+					it.valueResolved = false
+					return
+				}
+			}
+		}
+		if it.nextLeased() {
+			return
+		}
 	}
 	took := it.lowerEnter()
 	defer it.lowerExit(took)
