@@ -138,8 +138,9 @@ func writeTxRangeDeleteBelowFrozen(t *testing.T, byView bool,
 
 	// viewGate is held when the transaction begins: by a View, or as
 	// dbLocks.Lock holds it while it waits for flushMu, which the
-	// transaction has (the background flusher, finding nothing to rotate,
-	// goes through Lock; so does every maintenance operation).
+	// transaction has (every maintenance operation goes through Lock;
+	// so did the background flusher on each tick that found nothing to
+	// rotate, which is how TestYogaDBAPI came to this).
 	L := &db.topMutRW
 	var ro *ReadOnlyTx
 	if byView {

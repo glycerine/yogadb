@@ -7128,9 +7128,14 @@ flush:
 			// be flushed with everyone held out. Views too: the
 			// exclusive lock is taken from the start, viewGate first
 			// (it ranks below flushMu); doFlushExclusive looks at the
-			// state again under it.
+			// state again under it. With nothing to do there, the
+			// flusher does not take it: Lock waits for the open Views.
+			idle := db.flushExclusiveIdle()
 			L.flusherResumeWriters()
 			L.unlockFlush()
+			if idle {
+				return nil
+			}
 			L.Lock()
 			return db.doFlushExclusive()
 		}
@@ -7230,6 +7235,25 @@ func (db *FlexDB) installChunkDeferred(fz *memtable) (done bool, err error) {
 	bm.deferWrite = true
 	defer func() { bm.deferWrite = false }()
 	return db.flushMemtableChunk(fz, false, flushChunkBudget)
+}
+
+// flushExclusiveIdle reports that doFlushExclusive would find nothing to
+// do: nothing to flush, no snapshot to force, no auto-vacuum due. This is
+// every tick of the flusher on a database that is not being written.
+// The flusher then stays out of the exclusive lock, which waits for the
+// open view group to close and keeps new Views, and whoever else passes
+// the turnstile (a Batch commit), out until it has: an idle flusher held
+// them all up for as long as one View stayed open, and held viewGate
+// with no View open (viewsOpen). Caller holds flushMu and has stopped the
+// writers, as for canRotateXLocked, which reads the same state.
+func (db *FlexDB) flushExclusiveIdle() bool {
+	if db.closed || db.snapshotFault != nil || db.restoreID != "" {
+		return true
+	}
+	if db.snap != nil || !db.mt.empty.Load() {
+		return false
+	}
+	return db.cfg.AutoVacuumPct <= 0 || !db.autoVacuumShouldRunShared()
 }
 
 // doFlushExclusive is doFlush for the states that cannot rotate. The caller

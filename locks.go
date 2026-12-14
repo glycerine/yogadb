@@ -20,7 +20,10 @@ import (
 //	viewMu      guards viewCount.
 //	viewGate    held by an open view group (its first View takes it, its
 //	            last lets it go), and by maintenance: it keeps them apart
-//	            (MVCC.md, step 3c). The flusher never takes it.
+//	            (MVCC.md, step 3c). The flusher takes it only when it
+//	            has a maintenance operation's work to do
+//	            (doFlushExclusive), never on a tick with nothing to
+//	            flush (flushExclusiveIdle).
 //	flushMu     the right to change the frozen memtable and FlexSpace.
 //	writeMu     the right to stop all writers.
 //	wsweepGate  held for the length of a write-stripe sweep.

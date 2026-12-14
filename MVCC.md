@@ -1190,7 +1190,15 @@ latency while a flush installs.
      `exclMu` is in section 6), so it still has the database to itself.
      The flusher never takes it, and no longer yields to Views. This is
      in place of the maintenance flag and counter drain of 4.8 (X1): it
-     keeps the exclusion a lock.
+     keeps the exclusion a lock. (The exception is a flush in a state
+     that keeps the exclusive path, section 4.3: the flusher then is a
+     maintenance operation, and takes the exclusive lock. As first
+     built it did so on every tick that found the memtable empty too.
+     The exclusive lock waits for the open Views, holding the turnstile,
+     so with nothing to flush one open View kept every new View and
+     Batch commit waiting until it closed. Now such a tick takes no
+     exclusive lock: `flushExclusiveIdle`,
+     `TestIdleFlusherLeavesViewsAlone`.)
    - *The flusher's grace period* (4.7, G2). After a rotation, before it
      installs the frozen memtable, the flusher flips the epoch and waits
      until the old parity's counters all read zero (`fFlip`, `fScan`,
