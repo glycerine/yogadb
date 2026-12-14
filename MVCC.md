@@ -1,6 +1,7 @@
 # MVCC: writers never block readers
 
-Status: design, formally checked, not implemented. Branch `mvcc`. This
+Status: steps 1 to 4 and 6 built on branch `mvcc`, step 5 in part
+(section 8.1, "As built so far"); steps 7 and 8 not begun. This
 document is the specification that `formal/lean/NewLocking/MVCC.lean` and
 `formal/tla/MVCC.tla` are written against (section 12). It replaces the
 reader side of NEW_LOCKING.md; the writer side mostly stays.
@@ -572,12 +573,17 @@ the read stripes still in place until the last:
    the gate (rule X1, step 7) instead of with the stripes.
 
 **As built so far.** (1) Interval views are as above (`publish`; an
-append past the view goes in place, the headers come eight to an
-allocation). (2) The sparse index stays as it was for its writer; the
+append past the view goes in place). A view is two (pointer, length)
+slots in the cache entry, not a header object: a publish announces the
+slot it fills (`vbeg`), fills it, then makes it current (`vseq`), and a
+reader checks that no publish began rewriting the slot it read
+(`formal/tla/ViewSlots.tla`). (2) The sparse index stays as it was for its writer; the
 readers get their own index instead: the anchors by key in a persistent
-tidwall/btree (`readerindex.go`), kept up to date as anchors are
+B+tree (`readerindex.go`), kept up to date as anchors are
 inserted (never removed) and published as an `IsoCopy` when each read
-sweep ends (`publishLower`, in `beforeUnsweepR`). A reader finds the
+sweep ends. Since 9b60e19 the tree is `ridxtree.go`, a copy-on-write
+B+tree built for a cold lookup (keys inline, an 8-byte window per key
+after the node's common prefix), in place of tidwall/btree (`publishLower`, in `beforeUnsweepR`). A reader finds the
 anchor at or below its key (`floor`) and reads its view (`lowerHit`); a
 split holds its left view's moved rows (`holdView`) until the index
 with the new anchor is published, and a reader that finds a newer index
