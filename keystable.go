@@ -186,7 +186,13 @@ const (
 // rebuilt: so a write changes one line of the index, not one here too.
 type ksSlot struct {
 	hash uint64
-	ent  int32  // the slot's entry in the index; under mu
+	ent  int32 // the slot's entry in the index; under mu
+	// head is the slot's head, as its index entry has it: stored with
+	// it, by the writer, before either is visible (both before the
+	// watermark passes the version). An ordered read (headOf) goes from
+	// the slot to the head's KV, one miss fewer than by the entry; a
+	// point read finds the entry first, and reads the head there.
+	head atomic.Int32
 	key  string // the slot's key; under mu. In the slot, not a slice
 	// of its own, so that it is never copied as the slots grow.
 }
@@ -331,6 +337,7 @@ func (s *keyStable) clear(x bool) {
 		sl := s.slot(i)
 		sl.hash = 0
 		sl.ent = 0
+		sl.head.Store(0)
 		sl.key = ""
 	}
 	for e := int32(1); int(e) <= s.nvers; e++ {
@@ -414,6 +421,7 @@ func ksIndexAdd(ix *ksIndex, sl *ksSlot, slot int, head int32) {
 	en := &ix.ents[i]
 	en.tag = ksTag(sl.hash)
 	en.head.Store(head)
+	sl.head.Store(head)
 	en.slot1.Store(int32(slot + 1))
 	sl.ent = int32(i)
 	ix.n++
@@ -443,7 +451,7 @@ func (s *keyStable) rebuildIndex(n, nslot int, nhead int32) {
 			if en.slot1.Load() != int32(slot+1) {
 				continue // removed
 			}
-			head = en.head.Load()
+			head = sl.head.Load()
 		}
 		ksIndexFill(ix, sl, slot, head)
 	}
@@ -470,6 +478,9 @@ func ksIndexFill(ix *ksIndex, sl *ksSlot, slot int, head int32) {
 	}
 	*(*ksEntPlain)(unsafe.Pointer(&ix.ents[i])) = ksEntPlain{tag: ksTag(sl.hash), slot1: int32(slot + 1), head: head}
 	sl.ent = int32(i)
+	if sl.head.Load() != head { // a new slot's (an atomic store is a barrier)
+		sl.head.Store(head)
+	}
 	ix.n++
 }
 
@@ -479,7 +490,7 @@ var _ = [1]struct{}{}[unsafe.Offsetof(ksEnt{}.head)-unsafe.Offsetof(ksEntPlain{}
 
 // headOf is slot's head, for a caller holding mu (or x).
 func (s *keyStable) headOf(slot int) int32 {
-	return s.ix.Load().ents[s.slot(slot).ent].head.Load()
+	return s.slot(slot).head.Load()
 }
 
 // newVer returns a record for a new version, as index+1: a free one, one
@@ -751,6 +762,7 @@ func (s *keyStable) removeSlotFromHeadmap(slotIdx int) {
 	if en := &ix.ents[s.slot(slotIdx).ent]; en.slot1.Load() == int32(slotIdx+1) {
 		en.slot1.Store(-1)
 		en.head.Store(0)
+		s.slot(slotIdx).head.Store(0)
 	}
 }
 
@@ -876,7 +888,7 @@ func (s *keyStable) setHVLocked(kv *KV, h uint64, x bool, floor HLC) (old KV, re
 	nkv := s.vkv(e)
 	*nkv = *kv
 	nv.pinfo = 0 // its line too
-	en, _ := s.findEnt(kv.Key, h)
+	en, slot := s.findEnt(kv.Key, h)
 	if en == nil {
 		nv.prev.Store(0)
 		nv.trimF = 0
@@ -890,6 +902,7 @@ func (s *keyStable) setHVLocked(kv *KV, h uint64, x bool, floor HLC) (old KV, re
 		nv.trimF = 0
 		nv.pinfo = 0
 		en.head.Store(e)
+		s.slot(slot).head.Store(e)
 		return KV{}, false, 0
 	}
 	ov := s.ver(hd)
@@ -917,6 +930,7 @@ func (s *keyStable) setHVLocked(kv *KV, h uint64, x bool, floor HLC) (old KV, re
 	nv.trimF = trimF
 	nv.pinfo = ksPinfo(&old, ov.prev.Load())
 	en.head.Store(e)
+	s.slot(slot).head.Store(e)
 	return old, true, freed
 }
 
