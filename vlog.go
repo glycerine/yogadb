@@ -29,8 +29,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"hash/crc32"
-	///"os"
 	"sync"
+	///"os"
 	"sync/atomic"
 
 	"github.com/glycerine/vfs"
@@ -70,10 +70,12 @@ type valueLog struct {
 	// codec stores new values; vlogDefaultCodec unless a test changes it.
 	codec CompressCodec
 
-	vfs  vfs.FS
-	fd   vfs.File
-	mu   sync.Mutex // protects writes (appends are serialized)
-	tail int64      // next write offset (logical end: file size + len(wbuf))
+	vfs vfs.FS
+	fd  vfs.File
+	mu  sync.Mutex // protects writes (appends are serialized)
+	// raFree: read-ahead buffers for iterators to reuse.
+	raFree vlogRAFree
+	tail   int64 // next write offset (logical end: file size + len(wbuf))
 
 	// wbuf buffers single-entry appends (Put) so each one does not cost a
 	// pwrite syscall. wbuf holds the entries for file offsets
@@ -810,6 +812,68 @@ type vlogReadahead struct {
 	lastStart int64
 	lastEnd   int64
 	have      bool // lastStart/lastEnd valid
+	pooled    bool // buf came from a value log's free list (vlogRAFree)
+}
+
+// vlogRAFreeMax bounds the read-ahead buffers a value log keeps free for
+// its iterators: 32 of vlogReadaheadMax bytes, 8MB.
+const vlogRAFreeMax = 32
+
+// vlogRAFree is a value log's free list of read-ahead buffers of
+// vlogReadaheadMax bytes: an iterator takes one when its window first
+// grows and gives it back on Close (vlogReadahead.release), so a short
+// scan per iterator does not allocate a quarter megabyte each time. A
+// free list, not a sync.Pool, so the buffers outlast a GC.
+type vlogRAFree struct {
+	mu   sync.Mutex
+	bufs [][]byte
+}
+
+func (f *vlogRAFree) get() []byte {
+	f.mu.Lock()
+	if n := len(f.bufs); n > 0 {
+		b := f.bufs[n-1]
+		f.bufs[n-1] = nil
+		f.bufs = f.bufs[:n-1]
+		f.mu.Unlock()
+		return b
+	}
+	f.mu.Unlock()
+	return make([]byte, 0, vlogReadaheadMax)
+}
+
+func (f *vlogRAFree) put(b []byte) {
+	f.mu.Lock()
+	if len(f.bufs) < vlogRAFreeMax {
+		f.bufs = append(f.bufs, b[:0])
+	}
+	f.mu.Unlock()
+}
+
+// grow returns ra.buf with length need, from vl's free list if it fits a
+// listed buffer.
+func (ra *vlogReadahead) grow(vl *valueLog, need int) []byte {
+	if cap(ra.buf) >= need {
+		return ra.buf[:need]
+	}
+	ra.release(vl)
+	if need <= vlogReadaheadMax {
+		ra.buf = vl.raFree.get()[:need]
+		ra.pooled = true
+		return ra.buf
+	}
+	ra.buf = make([]byte, need)
+	return ra.buf
+}
+
+// release gives a listed buffer back to vl (nil: drop it). The values
+// served from it were copied out (vlogAppendEntryValue appends to the
+// caller's buffer).
+func (ra *vlogReadahead) release(vl *valueLog) {
+	if ra.pooled && vl != nil {
+		vl.raFree.put(ra.buf)
+	}
+	ra.buf, ra.n, ra.pooled = nil, 0, false
 }
 
 const (
@@ -853,7 +917,7 @@ func (vl *valueLog) readAheadAppend(dst []byte, vp VPtr, ra *vlogReadahead, back
 	maxEnd := start + vlogEntryHeaderSize + int64(vp.Length)
 	gen := vl.gen.Load()
 	if ra.gen != gen {
-		*ra = vlogReadahead{buf: ra.buf, gen: gen}
+		*ra = vlogReadahead{buf: ra.buf, gen: gen, pooled: ra.pooled}
 	}
 	if ra.n > 0 && start >= ra.off && start+vlogEntryHeaderSize <= ra.off+ra.n {
 		// The header is in the window; is the whole entry? (The stored
@@ -887,11 +951,8 @@ func (vl *valueLog) readAheadAppend(dst []byte, vp VPtr, ra *vlogReadahead, back
 		// Single-entry read into ra.buf as scratch. The window is not
 		// kept (ra.n = 0): the entry may have come from the append buffer.
 		need := int(maxEnd - start)
-		if cap(ra.buf) < need {
-			ra.buf = make([]byte, need)
-		}
-		ra.buf = ra.buf[:need]
 		ra.n = 0
+		ra.buf = ra.grow(vl, need)
 		n, err := vl.readUpTo(ra.buf, start, "vlog")
 		if err != nil {
 			return dst, err
@@ -907,10 +968,7 @@ func (vl *valueLog) readAheadAppend(dst []byte, vp VPtr, ra *vlogReadahead, back
 		ce = min(start+max(ra.win, maxEnd-start), limit)
 	}
 	need := int(ce - cs)
-	if cap(ra.buf) < need {
-		ra.buf = make([]byte, need, max(need, int(vlogReadaheadMax)))
-	}
-	ra.buf = ra.buf[:need]
+	ra.buf = ra.grow(vl, need)
 	if err := vl.readFile(ra.buf, cs, "vlog readahead"); err != nil {
 		ra.n = 0
 		return dst, err

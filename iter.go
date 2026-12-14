@@ -1884,6 +1884,7 @@ func (it *Iter) Close() {
 	took := it.lowerEnter()
 	defer it.lowerExit(took)
 	it.releaseIterState()
+	it.ra.release(it.db.vlog)
 	if it.sc != nil {
 		it.sc.reset() // no reader may still be filling in its batch
 	}
