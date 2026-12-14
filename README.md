@@ -6,7 +6,10 @@ Maintenance operations Vacuum, Clear, and DeleteRange do block Readers to avoid
 ballooning disk use.
 
 * 2026 Dec 12 News: performance tuning control knows are available if you
-want to optimize speed or disk footprint. 
+want to optimize speed or disk footprint. See this newly added section just below.
+
+performance tuning
+------------------
 
 - The vlog.go:44 constant vlogInlineThreshold controls what goes into the VLOG versus
 inline in the B-tree nodes. Beware though: if you change this your data is no longer compatible
