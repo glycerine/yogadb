@@ -1482,7 +1482,12 @@ later install instead of flushing (installing waits for the Views open
 before the rotation). A WriteTx needs only an empty active memtable
 (4.3); the install is the flusher's own step, which the model lets wait.
 It still waits in one case: a frozen memtable pending and the active one
-not empty, where rotating needs the frozen slot.
+not empty, where rotating needs the frozen slot. Closing it means the code's frozen
+memtable becoming the model's frozen list (`MaxFrozen` in MVCC.tla,
+checked at 2): `memSet`, `memView{a, f}` and the iterators' merge, Get's
+memtable walk (`memGetIn`), the pending key counts (`pending_keystate`),
+and install with its grace period per frozen memtable, oldest first.
+Not built: it reworks every read path for one case.
 
 Reverting is per step: each is a commit, or a few, on `mvcc`.
 
