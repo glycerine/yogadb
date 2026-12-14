@@ -271,7 +271,7 @@ func (db *FlexDB) rotatePrepare() (*memtable, error) {
 	if err != nil {
 		fd.Close()
 		nm.memWalFD = nil
-		db.spare, db.spareDropE = nm, 0 // no reader had it
+		db.spare, db.spareDropE, db.spareFresh = nm, 0, true // no reader had it
 		putBack()
 		return nil, fmt.Errorf("start memwal: %w", err)
 	}
@@ -379,7 +379,7 @@ func (db *FlexDB) retireFrozen(fz *memtable) error {
 	fz.memWalFD = nil
 	// A View that loaded fz may still read it: it is emptied when it is
 	// reused (takeSpare). The epoch is read after the drop is published.
-	db.spare, db.spareDropE = fz, db.mvcc.epoch.Load()
+	db.spare, db.spareDropE, db.spareFresh = fz, db.mvcc.epoch.Load(), false
 	return nil
 }
 
@@ -412,7 +412,7 @@ func (db *FlexDB) swapToSpare() bool {
 	if cs < swapToSpareMin || cs < 4*c {
 		return false
 	}
-	if db.spareDropE != 0 && !db.mvcc.graceEndsSoon(db.spareDropE) {
+	if !db.spareFresh && !db.mvcc.graceEndsSoon(db.spareDropE) {
 		return false
 	}
 	L.flusherStopWriters()
@@ -440,7 +440,7 @@ const swapToSpareMin = 1 << 14
 func (db *FlexDB) takeSpare() *memtable {
 	fz := db.spare
 	db.spare = nil
-	if fz == nil || (db.spareDropE != 0 && !db.mvcc.graceEndedSince(db.spareDropE)) {
+	if fz == nil || (!db.spareFresh && !db.mvcc.graceEndedSince(db.spareDropE)) {
 		return nil
 	}
 	fz.immutable.Store(false)

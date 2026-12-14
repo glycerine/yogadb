@@ -256,7 +256,7 @@ func (tx *WriteTx) rollbackShared() error {
 	L.unsweepR()
 	old.memWalFD = nil
 	old.immutable.Store(true)
-	db.spare, db.spareDropE = old, db.mvcc.epoch.Load()
+	db.spare, db.spareDropE, db.spareFresh = old, db.mvcc.epoch.Load(), false
 
 	db.liveKeys.Store(tx.beginLiveKeys)
 	db.liveBigKeys.Store(tx.beginBigKeys)

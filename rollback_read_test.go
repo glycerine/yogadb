@@ -68,3 +68,39 @@ func TestGetDoesNotReadRolledBackWrite(t *testing.T) {
 		})
 	}
 }
+
+// TestRolledBackMemtableNotReusedUnderView: the memtable a View loaded is
+// not emptied and reused while the View is open.
+//
+// A rolled-back transaction's memtable is kept as the spare, and reused
+// by a later rotation or Rollback only after a grace period begun after
+// the epoch read when it was swapped out (spareDropE). An epoch of 0 also
+// meant "no reader ever had this memtable, reuse it at once", and 0 is
+// the epoch from Open until the first grace period. So on a database that
+// had not flushed yet, the second Rollback emptied, and made the active
+// memtable again, the one a View opened before the first still read.
+func TestRolledBackMemtableNotReusedUnderView(t *testing.T) {
+	db, _ := openTestDB(t, &Config{DisableBackgroundFlush: true})
+	if e := db.mvcc.epoch.Load(); e != 0 {
+		t.Fatalf("epoch %d at open: this test needs a database with no grace period yet", e)
+	}
+	ro := db.BeginView()
+	defer ro.Close()
+	held := ro.memv.a
+	for i := 0; i < 2; i++ {
+		tx, err := db.BeginUpdate()
+		panicOn(err)
+		if !tx.shared {
+			t.Fatalf("this test needs a transaction that runs with readers going on")
+		}
+		_, err = tx.Put("k", []byte("dirty"), 0)
+		panicOn(err)
+		panicOn(tx.Rollback())
+		if db.mt == held {
+			t.Fatalf("after Rollback %d the active memtable is the one an open View loaded: emptied and reused under it", i+1)
+		}
+	}
+	if _, ok, _, _, _ := ro.Get("k"); ok {
+		t.Errorf("the View reads k, which was never committed")
+	}
+}

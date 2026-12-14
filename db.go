@@ -1725,9 +1725,14 @@ type FlexDB struct {
 	// and reused only once a grace period begun after spareDropE, the
 	// epoch read after it was dropped, has ended (reuse_safe in
 	// formal/lean/NewLocking/MVCC.lean); until then a rotation makes a
-	// new memtable. spareDropE is 0 for one no reader ever had.
+	// new memtable. spareFresh: no reader ever had it (a memtable made
+	// for a rotation that failed), so it needs no grace period. That is
+	// not told by spareDropE: the epoch is 0 from Open until the first
+	// grace period, and a memtable swapped out by a Rollback then is one
+	// that open Views read (TestRolledBackMemtableNotReusedUnderView).
 	spare      *memtable
 	spareDropE uint64
+	spareFresh bool
 
 	// sharedTx is set while a WriteTx runs with readers going on (MVCC.md,
 	// section 4.3): the lock-held write paths then take the memtable's
