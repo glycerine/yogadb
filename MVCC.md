@@ -610,15 +610,27 @@ room the reader declines, so the striped path caches the interval.
 (`iter_lockfree.go`): the cursor finds intervals in the published index
 and reads each interval's rows as a slice (a view, or a page read as in
 (4)), never written while held, since every change to an interval's rows
-is copy-on-write. It moves to the next interval by key, past the last row
-it read, in the index published then, and starts a seek again if the
-index changed while it read an interval (a split's shorter left view
-read with the older index, which lacks the right anchor, would skip the
-right interval's rows: `TestLockFreeScanAcrossSplit`). Only an interval
+is copy-on-write. It keeps an iterator over the published index at its
+interval's anchor and steps it to the next interval; if a new index was
+published while it read an interval, it seeks again by key, past the
+last row it read, in the index published then (a split's shorter left
+view read with the older index, which lacks the right anchor, would skip
+the right interval's rows: `TestLockFreeScanAcrossSplit`,
+`TestLockFreeStepAcrossSplit`). A seek by key for every interval, the
+first version, cost unified_bench's prefix scan two thirds of its rate
+(7.6M to 2.3M items/s); the step brought it back. Only an interval
 neither cached nor located is loaded under a stripe. A full scan against
 a flush no longer pauses the flusher (563 pauses to none in one flush);
 the flush still waits for a View begun before the rotation (G2).
-Iterators outside a View, and the flusher's sweeps, remain.
+
+(6) **Views, Finds and FetchLarge with no stripe.** A View loads its
+memtables from the published set in one step after registering, as
+`getFast` does (`rVer`), not under a stripe. An ordered `db.Find` runs
+in a View. `Find(Exact)`, `GetKV` and `FetchLarge` read as `getFast`
+does, in the fast gate (`findExactFast`). What still takes a stripe:
+an interval neither cached nor located, LAZY_SMALL's pinned result,
+iterators outside a View, `Len`'s count, and the writers' large-value
+append and Merge's read of the old value. The flusher's sweeps remain.
 
 Proofs: `Split.lean`, `split_lookup_newest`: a reader that found nothing
 visible in its memtables and reads the lower layer any number of steps
