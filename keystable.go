@@ -1027,6 +1027,25 @@ func (s *keyStable) getVisH(key string, h uint64, vis HLC, snap func() HLC, x bo
 	return KV{}, false, S
 }
 
+// slotAtLF is slotAt for a registered reader at snapshot S, with no lock,
+// as getAtH: the slot's own copy of its head, then the chain. The slot's
+// copy is its only one, current as soon as it is stored, so there is no
+// replaced index to look in again.
+func (s *keyStable) slotAtLF(slot int, S HLC) (KV, bool) {
+	e := ksSlotIn(*s.slotsP.Load(), slot).head.Load()
+	if e <= 0 {
+		return KV{}, false
+	}
+	d := *s.versP.Load() // after the head: it has the head's record
+	for e > 0 {
+		if v := ksKVIn(d, e); v.Hlc <= S {
+			return *v, true
+		}
+		e = ksVerIn(d, e).prev.Load()
+	}
+	return KV{}, false
+}
+
 // getAt returns key's newest version with an HLC at or below S.
 func (s *keyStable) getAt(key string, S HLC, x bool) (kv KV, found bool) {
 	return s.getAtH(key, xxhash.Sum64String(key), S, x)

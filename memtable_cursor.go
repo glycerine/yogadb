@@ -16,6 +16,9 @@ type memCursor struct {
 	w    int
 	cur  KV
 	have bool
+	// lf: a registered reader at a snapshot, which reads each entry with
+	// no lock (slotAtLF), one at a time, as it steps.
+	lf bool
 
 	// The versions at S of ord[bw:bw+len(buf)], read ahead (fill).
 	bw  int
@@ -46,6 +49,10 @@ func (c *memCursor) seek(m *memtable, target string, strict, x bool, S HLC) {
 		if c.ord == nil {
 			c.ord = []memOrdEnt{}
 		}
+		// A View (the one reader with a snapshot and no lock) is
+		// registered until it ends: no record it reaches is reused
+		// under it, and the floor stays at or below S.
+		c.lf = !x && S != hlcLatest
 		c.load()
 		return
 	}
@@ -55,6 +62,17 @@ func (c *memCursor) seek(m *memtable, target string, strict, x bool, S HLC) {
 // load sets cur to the entry at w, or the first after it, with a version
 // at or below S.
 func (c *memCursor) load() {
+	if c.lf {
+		for ; c.w < len(c.ord); c.w++ {
+			e := c.ord[c.w]
+			if kv, ok := c.m.shards[e.sh].ks.slotAtLF(int(e.slot), c.S); ok {
+				c.cur, c.have = kv, true
+				return
+			}
+		}
+		c.cur, c.have = KV{}, false
+		return
+	}
 	for ; c.w < len(c.ord); c.w++ {
 		i := c.w - c.bw
 		if i < 0 || i >= len(c.buf) {
