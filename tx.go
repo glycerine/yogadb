@@ -71,10 +71,16 @@ type txBase struct {
 	S HLC
 	// mem, for a ReadOnlyTx, is the memtables it loaded after taking S.
 	mem *memView
+	// iters0 backs iters for a transaction's first iterator, so the
+	// common one-iterator transaction appends without an allocation.
+	iters0 [1]*Iter
 }
 
 func (tx *txBase) newIter(x bool) *Iter {
 	it := &Iter{db: tx.db, x: x, S: tx.S, mem: tx.mem}
+	if tx.iters == nil {
+		tx.iters = tx.iters0[:0]
+	}
 	it.lease = tx.mem != nil && !tx.db.topMutRW.viewStopsWriters
 	it.fc.lf = it.lease
 	tx.iters = append(tx.iters, it)
@@ -732,6 +738,9 @@ type ReadOnlyTx struct {
 	// The registration of the View's snapshot (beginSnapshot).
 	regStripe uint32
 	regEpoch  uint64
+	// memv is what mem points to: in the transaction, so a View costs
+	// one allocation fewer.
+	memv memView
 }
 
 // beginReadOnlyTx starts a View's transaction: the caller has entered the
@@ -745,15 +754,14 @@ func (db *FlexDB) beginReadOnlyTx() *ReadOnlyTx {
 	// R1: the memtables are loaded after the snapshot is taken, in one
 	// step: the set a rotation or drop publishes (rVer in
 	// formal/lean/NewLocking/MVCC.lean, as getFast), with no read stripe.
-	var v memView
 	if ms := db.mset.Load(); ms != nil {
-		v = memView{a: ms.mt, f: ms.frozen}
+		tx.memv = memView{a: ms.mt, f: ms.frozen}
 	} else {
 		i := db.topMutRW.lockRead()
-		v = db.curMem()
+		tx.memv = db.curMem()
 		db.topMutRW.unlockRead(i)
 	}
-	tx.mem = &v
+	tx.mem = &tx.memv
 	return tx
 }
 
