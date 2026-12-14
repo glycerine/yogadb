@@ -1161,6 +1161,27 @@ latency while a flush installs.
    (no less-function calls); a seek by floor, with the iterator made
    only on a step; the first view header inside the cache entry, on
    the line with rows and loading.
+
+   Then three that helped. A fresh Iter misses on each line it first
+   touches, and Seek's first store (pfSpanCount) sat past the 960-byte
+   span array: moved ahead of the cursor, +9% (8b18597). A View's Next
+   now serves the next prefetched entry inline, as master's does, +3%
+   (bd61bba). The reader index's B-tree went from degree 16 to 64,
+   closer to the sparse index's 122 anchors a leaf, +4% (498d5d3). And
+   for Gets, the reader fields of a cache entry share one line, with
+   the first view header inside the entry, +6% cold (5b2e919).
+   unified_bench after these (2 runs each, master in brackets): Batch
+   Random 0.93-0.95M (1.03-1.05M), Batch Write 1.12-1.23M (1.22-1.25M),
+   Random Read 1.18M (1.20-1.21M), Full Scan 3.43-3.49M (3.18-3.62M),
+   Prefix Scan 6.42-6.52M (7.38-7.48M).
+
+   Batch Random's gap is the multi-version memtable's memory, not its
+   code: in a local repro (1M random keys, batches of 8000) the commit
+   path is the same code as master's and takes the same CPU, but the
+   memtable allocates 284MB (slots 119MB, version records 80MB, index
+   rebuilds 85MB) against master's 218MB, and the process faults in
+   200K pages against 139K (RSS 685MB against 503MB): 0.2s more system
+   time. That is the version record cost noted in step 4.
 5. **Lower layer, Tier 1.** Interval views, `lowerMu`, no read sweeps; the
    read stripes go. Acceptance: full scan against flush. A scan running
    through a flush should no longer delay it or be delayed by it.
