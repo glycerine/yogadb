@@ -363,6 +363,15 @@ func (db *FlexDB) endWrite(w uint32, h HLC) {
 // its first View in to its last one out, and maintenance (makeRoom, by
 // lockMaint) takes viewGate first. A caller inside a View always finds
 // one open.
+//
+// It also says yes, with no View open, while a maintenance operation
+// holds viewGate (ViewGate.tla, ProbeMeansView, which
+// ViewGate_Known_maintprobe.cfg shows to fail). The callers act as with
+// a View open, which is safe and costs something only in the time
+// between a maintenance operation's taking viewGate and its having the
+// write stripes: a writer that finds the memtable full then writes past
+// its target, and at twice the target fails with ErrMemoryFull, where it
+// could have waited for the maintenance operation.
 func (db *FlexDB) viewsOpen() bool {
 	if db.topMutRW.viewGate.TryLock() {
 		db.topMutRW.viewGate.Unlock()

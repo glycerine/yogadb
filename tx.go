@@ -1039,6 +1039,13 @@ func (roTx *ReadOnlyTx) DescendRange(lessOrEqual, greaterThan string, callback f
 // for an open View, and the active one holds writes too, Update fails
 // with ErrMemoryFull rather than wait for that View, which may be its
 // own (GraceYield.tla); the flusher, waiting for Views, lets it in.
+//
+// Not so when the transaction needs the database to itself (sharedTxOK
+// is false): with Config.AutoVacuumPct set, a snapshot or a restore
+// active, or a memtable other than the default. Update then takes the
+// exclusive lock, which waits for every open View: called inside a
+// View's fn, for that View too, and it never returns
+// (formal/tla/ViewGate_Known_txexclusive.cfg).
 func (db *FlexDB) Update(fn func(rw *WriteTx) error) (err error) {
 	db.requireReadsAllowed()
 	if tx, err := db.beginSharedTx(true); err != nil {
