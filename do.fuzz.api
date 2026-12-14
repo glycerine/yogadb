@@ -1,0 +1,4 @@
+#!/bin/bash
+
+YOGADB_API_FUZZ_GOROUTINES=20 YOGADB_API_FUZZ_RUNS=100 YOGADB_API_FUZZ_SEED=100 go test -v -run TestYogaDBAPI -timeout=0 -count=1
+
