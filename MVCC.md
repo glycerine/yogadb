@@ -627,10 +627,18 @@ the flush still waits for a View begun before the rotation (G2).
 memtables from the published set in one step after registering, as
 `getFast` does (`rVer`), not under a stripe. An ordered `db.Find` runs
 in a View. `Find(Exact)`, `GetKV` and `FetchLarge` read as `getFast`
-does, in the fast gate (`findExactFast`). What still takes a stripe:
-an interval neither cached nor located, LAZY_SMALL's pinned result,
-iterators outside a View, `Len`'s count, and the writers' large-value
-append and Merge's read of the old value. The flusher's sweeps remain.
+does, in the fast gate (`findExactFast`). So do the writers' two
+reads that held a stripe: a large-value Put's VLOG append
+(`putValueAhead`, as batch commits already append during sweeps) and
+Merge's read of the old value (`sharedMergeOldFast`: the key's lock
+for the active memtable, then the published frozen one and the lower
+layer as getFast reads them). Iterators outside a View are a WriteTx's,
+which holds flushMu, so no sweep runs under them. What still takes a
+stripe: an interval neither cached nor located (loaded through the
+FlexTree), LAZY_SMALL's pinned result, and `Len`'s count (which stops
+the flusher's installs to read the counters). The flusher's sweeps
+remain for these; the first is why: it needs part 3, the
+copy-on-write FlexTree (Tier 2), to go.
 `stripeReads` counts the reads that fell back to a stripe: with an 8MB
 cache over 30MB of intervals, 8 readers and a writer forcing a flush
 every 100K Puts, 72 of 67.7M Gets did (50 flushes, no FlexSpace GC,
