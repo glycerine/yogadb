@@ -9,17 +9,19 @@
 # Bug_* or Known_* must report a violation, the others must pass.
 # Arguments: config names, to run only those.
 # TLC_WORKERS and TLC_HEAP are passed on to check.sh; the largest config
-# (ViewGate_two) wants 24 workers and 40g.
+# (ViewGate_two) wants 24 workers and 40g. A run is given TLC_CAP seconds
+# (1800) and counts as not expected if it is not done by then.
 cd "$(dirname "$0")"
 bad=0
 run() { # module config [extra TLC args]
   m=$1; c=$2; shift; shift
-  out=$(./check.sh "$m" "$c.cfg" "$@" 2>&1)
-  if echo "$out" | grep -q "No error has been found"; then r=pass; got=pass
+  out=$(timeout ${TLC_CAP:-1800} ./check.sh "$m" "$c.cfg" "$@" 2>&1)
+  if [ $? = 124 ]; then got=timeout; r="NOT DONE in ${TLC_CAP:-1800}s"
+  elif echo "$out" | grep -q "No error has been found"; then r=pass; got=pass
   else got=fail; r="VIOLATION: $(echo "$out" | grep -m1 -E 'is violated|was violated|were violated|Deadlock|rror' | sed 's/^Error: //')"; fi
   case $c in *_Bug_*|*_Known_*) want=fail ;; *) want=pass ;; esac
   if [ $got = $want ]; then ok="as expected"; else ok="NOT EXPECTED"; bad=1; fi
-  n=$(echo "$out" | grep -oE '[0-9]+ distinct states found, 0 states' | grep -oE '^[0-9]+' | tail -1)
+  n=$(echo "$out" | grep -oE '[0-9,]+ distinct states found' | grep -oE '^[0-9,]+' | tail -1 | tr -d ,)
   printf '%-32s %-11s %-13s %s\n' "$c" "${n:--}" "$ok" "$r"
 }
 all="ViewGate ViewGate_maint ViewGate_two ViewGate_syncmaint
@@ -31,7 +33,7 @@ all="ViewGate ViewGate_maint ViewGate_two ViewGate_syncmaint
      ViewGate_Bug_idletick_live ViewGate_Bug_writerturn_live ViewGate_Bug_waiter_live
      ViewGate_Bug_txgrace_live ViewGate_Bug_sparegrace_live ViewGate_Bug_emptygrace_live
      ViewGate_Bug_syncrot_live ViewGate_Bug_synclater_live ViewGate_Bug_maintnoturn_live
-     ViewGate_Known_txexclusive
+     ViewGate_Known_txexclusive ViewGate_Known_storm_live ViewGate_Known_tickstorm_live
      TxRange TxRange_three TxRange_old_nofrozen
      TxRange_Bug_old TxRange_Bug_shadow TxRange_Bug_shadow_view
      TxRange_Bug_frozenall TxRange_Bug_frozenall_view TxRange_Bug_noscan

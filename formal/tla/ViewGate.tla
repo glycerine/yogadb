@@ -59,9 +59,21 @@
 (*   its own memtable installed by someone else, and a flusher waiting   *)
 (*   out a View before the install of the next one, it queued behind     *)
 (*   that flusher, which lets flushMu go to a counted waiter only, and   *)
-(*   returned when the View closed (SyncReturnsWhenDone). Now it takes   *)
-(*   flushMu as a counted waiter, knows its own memtables (ydata: their  *)
-(*   identity and clearGen in the code), and flushes no other.           *)
+(*   returned when the View closed (SyncReturnsWhenDone). Now it is      *)
+(*   counted, and takes flushMu ahead of the waiters still, as that      *)
+(*   flusher does (lockFlushAhead); it knows its own memtables (ydata:   *)
+(*   their identity and clearGen in the code), and flushes no other.     *)
+(*                                                                         *)
+(* MaxStarts bounds how many operations that take flushMu ahead of the    *)
+(* waiters start: the flusher's ticks, the Syncs, the WriteTxs. 0 is no   *)
+(* bound. Ahead means what it says: a waiter (a maintenance operation, an *)
+(* Update inside a View) gets flushMu when nobody who goes ahead wants    *)
+(* it, and a stream of those that never lets up holds it off for ever.    *)
+(* ViewGate_Known_storm_live.cfg and ViewGate_Known_tickstorm_live.cfg    *)
+(* state that. With a bound the waiter gets in whatever the ones ahead    *)
+(* do and wherever they are when they stop. In the code the stream has    *)
+(* gaps: the tick comes 5 seconds apart, and against four goroutines in a *)
+(* loop of Updates a VacuumKV waited 42ms at most.                        *)
 (*                                                                         *)
 (* MaintHoldsTurn is the turnstile's remaining use: FALSE lets Views that *)
 (* keep joining hold maintenance off for ever. TxMayNeedX = TRUE admits   *)
@@ -94,7 +106,8 @@ CONSTANTS Views, Writers, Stoppers, Maints, Txs, Flushers, Syncers, Group, None,
           SpareWaitsGrace,     \* swapToSpare waits out a grace period holding flushMu
           EmptyNeedsGrace,     \* an empty frozen memtable is dropped only after a grace period
           SyncNeedsRotation,   \* Sync is done only after a rotation
-          SyncCountsOwn        \* Sync waits for its own memtables only, flushMu as a waiter
+          SyncCountsOwn,       \* Sync waits for its own memtables only, counted in flushAwaited
+          MaxStarts            \* at most so many ticks, Syncs and WriteTxs start; 0: any number
 
 DoFl  == Flushers \cup Syncers \cup Txs        \* callers of doFlush
 Xers  == Maints \cup DoFl                      \* callers of dbLocks.Lock
@@ -132,7 +145,8 @@ VARIABLES
   sold,      \* [Syncers -> the Views that swapToSpare's grace period waits for]
   ydata,     \* [Syncers -> where what was written before it still is: "A", "F"; and
              \*  "E": the empty memtable its swapToSpare rotated is still frozen]
-  ylook      \* [Syncers -> which of its acquisitions of flushMu]
+  ylook,     \* [Syncers -> which of its acquisitions of flushMu]
+  starts     \* ticks, Syncs and WriteTxs started, if MaxStarts bounds them
 
 L1 == <<turn, vmu, vcount, gate>>
 L2 == <<fmu, wmu, wh>>
@@ -142,7 +156,14 @@ GV == <<gOn, gSet, gAfter, gdone, rotOpen, g2bad>>
 TXa == <<fx, tex>>
 TXb == <<txw, txv, tsaw, tbusy, tph>>
 SY == <<need, swapped, sold, ydata, ylook>>
-vars == <<pc, L1, L2, L3, M, GV, TXa, TXb, SY>>
+vars == <<pc, L1, L2, L3, M, GV, TXa, TXb, SY, starts>>
+
+(* starts changes when an operation that goes ahead at flushMu starts, and *)
+(* in no other step. The steps below say nothing of it: Begin and NS do.   *)
+NS(A) == A /\ UNCHANGED starts
+Begin(A) == /\ MaxStarts = 0 \/ starts < MaxStarts
+            /\ A
+            /\ starts' = IF MaxStarts = 0 THEN starts ELSE starts + 1
 
 Rel(p, l) == IF l = p THEN None ELSE l
 Open == {v \in Views : pc[v] = "v_open"}      \* the registered Views
@@ -169,6 +190,7 @@ Init ==
   /\ need = [y \in Syncers |-> FALSE] /\ swapped = [y \in Syncers |-> FALSE]
   /\ sold = [y \in Syncers |-> {}] /\ ydata = [y \in Syncers |-> {}]
   /\ ylook = [y \in Syncers |-> "first"]
+  /\ starts = 0
 
 -----------------------------------------------------------------------------
 (* The grace period (mvcc.go). A reader registers in the current epoch's   *)
@@ -516,7 +538,7 @@ FYield(p) ==
 DoFlush(p) == FTick(p) \/ FFmu(p) \/ FWmu(p) \/ FWait(p) \/ FLook(p) \/ FInst(p) \/ FYield(p)
               \/ XLock(p) \/ FXWork(p)
 
-FMove(f) == FIdle(f) \/ DoFlush(f)
+FMove(f) == Begin(FIdle(f)) \/ NS(DoFlush(f))
 FlusherNext(f) == FMove(f)
 
 -----------------------------------------------------------------------------
@@ -525,37 +547,21 @@ FlusherNext(f) == FMove(f)
 (* memtable for the spare (swapToSpare), a rotation of an empty memtable,  *)
 (* which it then drops with one more flush. Each look is a lockFlush.      *)
 
-\* Sync asks for flushMu: as a counted waiter (lockFlushWaiter), or,
-\* before, ahead of the waiters (lockFlush).
+\* Sync asks for flushMu, ahead of the waiters: counted among them
+\* (lockFlushAhead), or, before, not (lockFlush).
 YAsk(y, look) ==
   /\ ylook' = [ylook EXCEPT ![y] = look]
-  /\ IF SyncCountsOwn
-       THEN fawaited' = fawaited + 1 /\ Goto(y, "y_wflag") /\ UNCHANGED fwaiting
-       ELSE fwaiting' = TRUE /\ Goto(y, "y_fmu") /\ UNCHANGED fawaited
+  /\ fwaiting' = TRUE /\ Goto(y, "y_fmu")
+  /\ fawaited' = IF SyncCountsOwn THEN fawaited + 1 ELSE fawaited
   /\ UNCHANGED <<L1, L2, yielders, M, GV, TXa, TXb, need, sold, ydata>>
 
-YWFlag(y) ==
-  /\ pc[y] = "y_wflag" /\ ~fwaiting /\ Goto(y, "y_wfmu")
-  /\ UNCHANGED <<L1, L2, L3, M, GV, TXa, TXb, SY>>
-
-\* It got flushMu with flushWaiting set: it lets it go, and starts again.
-YAway(y) ==
-  /\ pc[y] = "y_wfmu" /\ fmu = None /\ fwaiting
-  /\ fawaited' = fawaited - 1 /\ Goto(y, "y_acq")
-  /\ UNCHANGED <<L1, L2, fwaiting, yielders, M, GV, TXa, TXb, SY>>
-
-YAcq(y) ==
-  /\ pc[y] = "y_acq"
-  /\ fawaited' = fawaited + 1 /\ Goto(y, "y_wflag")
-  /\ UNCHANGED <<L1, L2, fwaiting, yielders, M, GV, TXa, TXb, SY>>
-
-\* It has flushMu.
+\* It has flushMu. Counted, it is the waiter a yielding flusher let in.
 YGot(y, look) ==
-  /\ ylook[y] = look /\ fmu = None
-  /\ \/ /\ pc[y] = "y_fmu"
-        /\ fwaiting' = FALSE /\ UNCHANGED <<fawaited, yielders>>
-     \/ /\ pc[y] = "y_wfmu" /\ ~fwaiting
-        /\ fawaited' = fawaited - 1 /\ yielders' = {} /\ UNCHANGED fwaiting
+  /\ ylook[y] = look /\ pc[y] = "y_fmu" /\ fmu = None
+  /\ fwaiting' = FALSE
+  /\ IF SyncCountsOwn
+       THEN fawaited' = fawaited - 1 /\ yielders' = {}
+       ELSE UNCHANGED <<fawaited, yielders>>
 
 YStart(y) ==
   /\ pc[y] = "y_idle" /\ YAsk(y, "first")
@@ -571,7 +577,7 @@ YFirst(y) ==
 YPeek(y) ==
   /\ pc[y] = "y_peek" /\ YAsk(y, "peek") /\ UNCHANGED swapped
 
-(* Not done: doFlush. Now it is entered as a waiter (doFlushHeld), with    *)
+(* Not done: doFlush. Now it is entered counted (doFlushHeld), with        *)
 (* flushMu let go in between (the test hook is there).                     *)
 YPeeked(y) ==
   /\ YGot(y, "peek")
@@ -648,11 +654,11 @@ YFin(y) ==
 \* It is admitted to flushMu.
 YGotStep(y) == YFirst(y) \/ YPeeked(y) \/ YFlushGot(y) \/ YSpareFmu(y) \/ YLooked(y) \/ YFin(y)
 
-YMove(y) == YWFlag(y) \/ YAway(y) \/ YAcq(y) \/ YGotStep(y)
+YMove(y) == YGotStep(y)
             \/ YPeek(y) \/ YFlush(y) \/ YSpare(y) \/ YGrace(y)
             \/ YSwmu(y) \/ YSwait(y) \/ YSwap(y) \/ YLoop(y) \/ YFinal(y)
             \/ DoFlush(y)
-SyncNext(y) == YStart(y) \/ YMove(y)
+SyncNext(y) == Begin(YStart(y)) \/ NS(YMove(y))
 
 -----------------------------------------------------------------------------
 (* A WriteTx: beginSharedTx to endSharedTx. It asks viewsOpen(), a TryLock *)
@@ -819,19 +825,19 @@ TBeginSteps(t) == TBeginA(t) \/ TBeginB(t) \/ TBeginC(t) \/ TGrace(t)
 TMove(t) == TProbe1(t) \/ TAcq(t) \/ TWFlag(t) \/ TFmu(t) \/ TWFmuAdmit(t) \/ TWFmuAway(t)
             \/ TPeeked(t) \/ TProbe2(t) \/ TWmu(t) \/ TWait(t) \/ TBeginSteps(t)
             \/ DoFlush(t) \/ TXWork(t)
-TxNext(t) == TStart(t) \/ TEnd(t) \/ TMove(t)
+TxNext(t) == Begin(TStart(t)) \/ NS(TEnd(t) \/ TMove(t))
 
 -----------------------------------------------------------------------------
 
 Next ==
-  \/ \E v \in Views : ViewNext(v)
-  \/ \E w \in Writers : WriterNext(w)
-  \/ \E s \in Stoppers : StopperNext(s)
-  \/ \E m \in Maints : MaintNext(m)
+  \/ \E v \in Views : NS(ViewNext(v))
+  \/ \E w \in Writers : NS(WriterNext(w))
+  \/ \E s \in Stoppers : NS(StopperNext(s))
+  \/ \E m \in Maints : NS(MaintNext(m))
   \/ \E t \in Txs : TxNext(t)
   \/ \E f \in Flushers : FlusherNext(f)
   \/ \E y \in Syncers : SyncNext(y)
-  \/ GAdvance
+  \/ NS(GAdvance)
 
 Spec == Init /\ [][Next]_vars
 
@@ -841,25 +847,25 @@ Spec == Init /\ [][Next]_vars
 (* that has waited 1ms), and for a waiter's getting flushMu with           *)
 (* flushWaiting clear, between two callers of lockFlush.                   *)
 Fair ==
-  /\ \A v \in Views : SF_vars(VMove(v))
-  /\ \A w \in Writers : SF_vars(WMove(w))
-  /\ \A s \in Stoppers : SF_vars(SMove(s))
-  /\ \A m \in Maints : SF_vars(MMove(m)) /\ SF_vars(XFmuAdmit(m))
-  /\ \A t \in Txs : SF_vars(TMove(t)) /\ SF_vars(TWFmuAdmit(t)) /\ SF_vars(XFmuAdmit(t))
-  /\ \A f \in Flushers : SF_vars(FMove(f)) /\ SF_vars(XFmuAdmit(f))
-  /\ \A y \in Syncers : SF_vars(YMove(y)) /\ SF_vars(YGotStep(y)) /\ SF_vars(XFmuAdmit(y))
+  /\ \A v \in Views : SF_vars(NS(VMove(v)))
+  /\ \A w \in Writers : SF_vars(NS(WMove(w)))
+  /\ \A s \in Stoppers : SF_vars(NS(SMove(s)))
+  /\ \A m \in Maints : SF_vars(NS(MMove(m))) /\ SF_vars(NS(XFmuAdmit(m)))
+  /\ \A t \in Txs : SF_vars(NS(TMove(t))) /\ SF_vars(NS(TWFmuAdmit(t))) /\ SF_vars(NS(XFmuAdmit(t)))
+  /\ \A f \in Flushers : SF_vars(FMove(f)) /\ SF_vars(NS(XFmuAdmit(f)))
+  /\ \A y \in Syncers : SF_vars(NS(YMove(y))) /\ SF_vars(NS(YGotStep(y))) /\ SF_vars(NS(XFmuAdmit(y)))
 
 \* A View may stay open for ever, and a WriteTx may never end.
 LiveSpec == Spec /\ Fair
 
 \* A View may stay open for ever; every WriteTx ends.
-LiveTxSpec == Spec /\ Fair /\ \A t \in Txs : WF_vars(TEnd(t))
+LiveTxSpec == Spec /\ Fair /\ \A t \in Txs : WF_vars(NS(TEnd(t)))
 
 \* Every View closes and every WriteTx ends.
 FairAll ==
   /\ Fair
-  /\ \A v \in Views : WF_vars(VClose(v))
-  /\ \A t \in Txs : WF_vars(TEnd(t))
+  /\ \A v \in Views : WF_vars(NS(VClose(v)))
+  /\ \A t \in Txs : WF_vars(NS(TEnd(t)))
 LiveAllSpec == Spec /\ FairAll
 
 -----------------------------------------------------------------------------
@@ -877,6 +883,7 @@ TypeOK ==
   /\ yielders \subseteq DoFl
   /\ gSet \subseteq Views /\ rotOpen \subseteq Views
   /\ ylook \in [Syncers -> {"first", "peek", "flush", "spare", "loop", "final"}]
+  /\ starts \in 0..MaxStarts
   /\ \A y \in Syncers : ydata[y] \subseteq {"A", "F", "E"}
 
 InGroupPcs == {"v_open", "v_xmu", "v_xcnt"}
@@ -1002,7 +1009,7 @@ WritersRun ==
 (* was written before it is in FlexSpace: it waits for the Views that its  *)
 (* own writes' install waits for (G2), and for no other.                   *)
 YStarting(y) == pc[y] = "y_idle"
-                \/ (ylook[y] = "first" /\ pc[y] \in {"y_fmu", "y_wflag", "y_wfmu", "y_acq"})
+                \/ (ylook[y] = "first" /\ pc[y] = "y_fmu")
 SyncReturnsWhenDone ==
   \A y \in Syncers : (~YStarting(y) /\ ydata[y] \cap {"A", "F"} = {}) ~> pc[y] = "y_idle"
 
