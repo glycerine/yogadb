@@ -2,6 +2,7 @@ import NewLocking.Basic
 import NewLocking.LockOrder
 import NewLocking.Striped
 import NewLocking.Layers
+import NewLocking.RangeDelete
 import NewLocking.Order
 import NewLocking.Counters
 import NewLocking.Recovery
