@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"sort"
 	"sync/atomic"
+
+	"github.com/tidwall/btree"
 )
 
 // iterPreFetchKeyCount is the number of keys to prefetch into the iterator's
@@ -50,6 +52,9 @@ type flexCursor struct {
 	// the interval rows are of.
 	lf     bool
 	anchor *dbAnchor
+	// rit, over reader index ritOf, is at anchor (lfIter).
+	rit   btree.IterG[ridxItem]
+	ritOf *readerIndex
 }
 
 // release drops the reference on the currently held cache entry.

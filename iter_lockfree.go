@@ -1,6 +1,10 @@
 package yogadb
 
-import "sort"
+import (
+	"sort"
+
+	"github.com/tidwall/btree"
+)
 
 // A View's iterator reads the lower layer with no lock (MVCC.md, section
 // 8.1): its cursor (flexCursor with lf set) finds intervals in the
@@ -113,6 +117,31 @@ func (fc *flexCursor) lfSet(a *dbAnchor, rows []KV, idx int) {
 	fc.positioned = true
 }
 
+// lfIter returns the cursor's iterator over ri, made anew if it was over
+// another reader index. The cursor keeps it at its interval's anchor, so
+// that the next interval is one step away, not a search.
+func (fc *flexCursor) lfIter(ri *readerIndex) *btree.IterG[ridxItem] {
+	if fc.ritOf != ri {
+		fc.rit = ri.ix.Iter()
+		fc.ritOf = ri
+	}
+	return &fc.rit
+}
+
+// lfFloor puts it at the anchor at or below target (the last, for "").
+func lfFloor(it *btree.IterG[ridxItem], target string) bool {
+	if target == "" {
+		return it.Last()
+	}
+	if !it.Seek(ridxItem{key: target}) {
+		return it.Last()
+	}
+	if it.Item().key > target {
+		return it.Prev()
+	}
+	return true
+}
+
 // lfSeekGE is flexCursorSeekGE with no lock.
 func (db *FlexDB) lfSeekGE(fc *flexCursor, target string, strict bool) error {
 	fc.release()
@@ -122,12 +151,21 @@ restart:
 	if ri == nil {
 		return nil
 	}
-	for a := ri.floor(target); a != nil; a = ri.next(a.key) {
-		rows, ok, err := db.lfRows(a)
+	it := fc.lfIter(ri)
+	// The anchor at or below target ("" is below every key: the first).
+	var ok bool
+	if target == "" {
+		ok = it.First()
+	} else {
+		ok = lfFloor(it, target)
+	}
+	for ; ok; ok = it.Next() {
+		a := it.Item().a
+		rows, found, err := db.lfRows(a)
 		if err != nil {
 			return err
 		}
-		if !ok || db.ridxPub.Load() != ri {
+		if !found || db.ridxPub.Load() != ri {
 			goto restart
 		}
 		idx := sort.Search(len(rows), func(i int) bool { return rows[i].Key >= target })
@@ -151,21 +189,15 @@ restart:
 	if ri == nil {
 		return nil
 	}
+	it := fc.lfIter(ri)
 	// target "" is the end: the last row.
-	var a *dbAnchor
-	if target == "" {
-		if it, ok := ri.ix.Max(); ok {
-			a = it.a
-		}
-	} else {
-		a = ri.floor(target)
-	}
-	for ; a != nil; a = ri.prev(a.key) {
-		rows, ok, err := db.lfRows(a)
+	for ok := lfFloor(it, target); ok; ok = it.Prev() {
+		a := it.Item().a
+		rows, found, err := db.lfRows(a)
 		if err != nil {
 			return err
 		}
-		if !ok || db.ridxPub.Load() != ri {
+		if !found || db.ridxPub.Load() != ri {
 			goto restart
 		}
 		// The last row at or below target (below, if strict).
@@ -184,22 +216,60 @@ restart:
 	return nil
 }
 
-// lfNextInterval moves past the current interval's last row.
-func (db *FlexDB) lfNextInterval(fc *flexCursor) error {
+// lfStep moves to the interval after (dir > 0) or before the current one:
+// one step of the cursor's iterator, if the reader index it is over is
+// still the one published and it is at the current anchor. An interval
+// read while a new index was published is read again by key, as is any
+// step the iterator cannot take.
+func (db *FlexDB) lfStep(fc *flexCursor, dir int) error {
 	if len(fc.rows) == 0 {
 		fc.release()
 		fc.positioned = false
 		return nil
 	}
-	return db.lfSeekGE(fc, fc.rows[len(fc.rows)-1].Key, true)
+	last, first := fc.rows[len(fc.rows)-1].Key, fc.rows[0].Key
+	ri := db.ridxPub.Load()
+	it := &fc.rit
+	if ri != nil && fc.ritOf == ri && fc.anchor != nil && it.Item().a == fc.anchor {
+		for {
+			var ok bool
+			if dir > 0 {
+				ok = it.Next()
+			} else {
+				ok = it.Prev()
+			}
+			if !ok {
+				fc.release()
+				fc.positioned = false
+				return nil
+			}
+			a := it.Item().a
+			rows, found, err := db.lfRows(a)
+			if err != nil {
+				return err
+			}
+			if !found || db.ridxPub.Load() != ri {
+				break
+			}
+			if len(rows) == 0 {
+				continue
+			}
+			if dir > 0 {
+				fc.lfSet(a, rows, 0)
+			} else {
+				fc.lfSet(a, rows, len(rows)-1)
+			}
+			return nil
+		}
+	}
+	if dir > 0 {
+		return db.lfSeekGE(fc, last, true)
+	}
+	return db.lfSeekLE(fc, first, true)
 }
 
+// lfNextInterval moves past the current interval's last row.
+func (db *FlexDB) lfNextInterval(fc *flexCursor) error { return db.lfStep(fc, 1) }
+
 // lfPrevInterval moves before the current interval's first row.
-func (db *FlexDB) lfPrevInterval(fc *flexCursor) error {
-	if len(fc.rows) == 0 {
-		fc.release()
-		fc.positioned = false
-		return nil
-	}
-	return db.lfSeekLE(fc, fc.rows[0].Key, true)
-}
+func (db *FlexDB) lfPrevInterval(fc *flexCursor) error { return db.lfStep(fc, -1) }

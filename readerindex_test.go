@@ -285,3 +285,81 @@ func TestLockFreeScanAcrossSplit(t *testing.T) {
 		})
 	}
 }
+
+// TestLockFreeStepAcrossSplit: a lock-free cursor stepping from one
+// interval to the next (lfStep), when the next splits and the new index
+// and the next's shorter view are published while it reads that view,
+// must not step on in the old index, which has not the right interval's
+// anchor.
+func TestLockFreeStepAcrossSplit(t *testing.T) {
+	db, err := OpenFlexDB(t.TempDir(), &Config{OmitMemWalFsync: true})
+	panicOn(err)
+	defer db.Close()
+	db.AllowReads()
+	pad := string(make([]byte, 200))
+	for i := 0; i < 200; i++ {
+		_, err := db.Put(fmt.Sprintf("k%04d0", i), []byte(fmt.Sprintf("v%d%s", i, pad)), 0)
+		panicOn(err)
+	}
+	panicOn(db.Sync())
+	before := db.ridxPub.Load().ix.Len()
+	if before < 2 {
+		t.Fatalf("%d anchors: the test needs an interval to step to", before)
+	}
+
+	found, ready, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	calls := 0
+	db.testHookLfRows = func() {
+		calls++
+		if calls == 2 { // the step to the second interval
+			close(found)
+			<-ready
+		}
+	}
+	db.testHookPublishLower = func(s int) {
+		if s == 1 {
+			db.testHookPublishLower = nil
+			close(ready)
+			<-done
+		}
+	}
+	var keys []string
+	go func() {
+		defer close(done)
+		fc := flexCursor{lf: true}
+		panicOn(db.lfSeekGE(&fc, "", false))
+		for fc.positioned {
+			for _, kv := range fc.rows[fc.kvIdx:] {
+				keys = append(keys, kv.Key)
+			}
+			panicOn(db.lfNextInterval(&fc))
+		}
+	}()
+	<-found
+	// Split the second interval only: new keys among its rows.
+	for i := 70; i < 200; i++ {
+		_, err := db.Put(fmt.Sprintf("k%04d5", i), []byte("w"+pad), 0)
+		panicOn(err)
+	}
+	panicOn(db.Sync())
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("no reader index published with a split")
+	}
+	if after := db.ridxPub.Load().ix.Len(); after <= before {
+		t.Fatalf("no split: %d anchors before, %d after", before, after)
+	}
+	have := map[string]bool{}
+	for i, k := range keys {
+		if i > 0 && k <= keys[i-1] {
+			t.Fatalf("row %d: %q after %q", i, k, keys[i-1])
+		}
+		have[k] = true
+	}
+	for i := 0; i < 200; i++ {
+		if k := fmt.Sprintf("k%04d0", i); !have[k] {
+			t.Fatalf("the scan stepping across the split lost %q (%d rows)", k, len(keys))
+		}
+	}
+}
