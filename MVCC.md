@@ -1552,7 +1552,12 @@ fresh process the dummy-record hack gains 7% (1.44M keys/s against
 1.35M, master 1.53M), about half the gap, so the 3% above was the warm
 process. Shrinking the record (the KV's Key duplicates the slot's: 16
 bytes) is the lever left; every reader that returns a version's KV
-would fill the key from its slot.
+would fill the key from its slot. Timed by stage in a fresh process (temporary
+timers, reverted): of the first run's 90ms more for 1M keys, the
+memtable insert (`putBatchX`) is 33ms; the rest of the commit and
+`Batch.Set`, the same code on both branches, are 57ms, slowed by the GC:
+the version records add live pointer-holding memory, so marking runs
+longer and its write barriers and assist overlap more of the phase.
 
 Reverting is per step: each is a commit, or a few, on `mvcc`.
 
