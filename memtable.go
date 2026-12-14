@@ -33,11 +33,12 @@ type memtable struct {
 	// (FlexDB.autoVacuumDeferred).
 	deferredOut *atomic.Int64
 
-	ordMu    sync.Mutex  // serializes rebuilds of ord by readers
-	ord      []memOrdEnt // every key, in ascending key order
-	ordDirty atomic.Bool // keys were added since ord was built
-	ordTail  []memOrdEnt // scratch
-	ordHLCs  []HLC       // scratch: the HLCs of the new keys
+	ordMu    sync.Mutex   // serializes rebuilds of ord by readers
+	ord      []memOrdEnt  // every key, in ascending key order
+	ordDirty atomic.Bool  // keys were added since ord was built
+	ordTail  []memOrdKey  // scratch
+	ordHints []memOrdHint // scratch: the heads of the new keys
+	ordHLCs  []HLC        // scratch: the HLCs of the new keys
 	// scratch for putBatchX, which runs with exclusive access
 	batchHashes []uint64
 	batchSlots  []uint32
@@ -46,7 +47,7 @@ type memtable struct {
 	// ordSorted counts the keys that ensureOrdered has put through a
 	// comparison sort. Keys that arrive in ascending order need none.
 	ordSorted  int
-	ordScratch []memOrdEnt // scratch
+	ordScratch []memOrdKey // scratch
 
 	// bulk is used only for pristine initial batch loads. It
 	// avoid per-key sorted-table insertion until a read requires materialization or

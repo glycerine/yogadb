@@ -154,6 +154,11 @@ type keyStable struct {
 	// can be on them. x == true means the caller has the database to
 	// itself, and then mu is not taken.
 	mu sync.Mutex
+	// ovw counts the changes to an existing slot's head (an overwrite,
+	// a removal, a clear), each made after the head's store: a reader
+	// that sees it unchanged since it read a head knows that head is
+	// still current, as of every version at or below its snapshot.
+	ovw atomic.Uint64
 
 	// The records of versions unlinked from their chains (dropBelowFloor):
 	// in limbo, tagged with the epoch when unlinked, until a grace period
@@ -340,6 +345,7 @@ func (s *keyStable) clear(x bool) {
 		sl.head.Store(0)
 		sl.key = ""
 	}
+	s.ovw.Add(1)
 	for e := int32(1); int(e) <= s.nvers; e++ {
 		*s.vkv(e) = KV{}
 		v := s.ver(e)
@@ -763,6 +769,7 @@ func (s *keyStable) removeSlotFromHeadmap(slotIdx int) {
 		en.slot1.Store(-1)
 		en.head.Store(0)
 		s.slot(slotIdx).head.Store(0)
+		s.ovw.Add(1)
 	}
 }
 
@@ -903,6 +910,7 @@ func (s *keyStable) setHVLocked(kv *KV, h uint64, x bool, floor HLC) (old KV, re
 		nv.pinfo = 0
 		en.head.Store(e)
 		s.slot(slot).head.Store(e)
+		s.ovw.Add(1)
 		return KV{}, false, 0
 	}
 	ov := s.ver(hd)
@@ -931,6 +939,7 @@ func (s *keyStable) setHVLocked(kv *KV, h uint64, x bool, floor HLC) (old KV, re
 	nv.pinfo = ksPinfo(&old, ov.prev.Load())
 	en.head.Store(e)
 	s.slot(slot).head.Store(e)
+	s.ovw.Add(1)
 	return old, true, freed
 }
 
@@ -1031,8 +1040,14 @@ func (s *keyStable) getVisH(key string, h uint64, vis HLC, snap func() HLC, x bo
 // as getAtH: the slot's own copy of its head, then the chain. The slot's
 // copy is its only one, current as soon as it is stored, so there is no
 // replaced index to look in again.
-func (s *keyStable) slotAtLF(slot int, S HLC) (KV, bool) {
-	e := ksSlotIn(*s.slotsP.Load(), slot).head.Load()
+//
+// hd, if not 0, is the slot's head as the caller knows it is current
+// (memOrdEnt.hd, while ovw is unchanged), and saves reading the slot.
+func (s *keyStable) slotAtLF(slot int, hd int32, S HLC) (KV, bool) {
+	e := hd
+	if e == 0 {
+		e = ksSlotIn(*s.slotsP.Load(), slot).head.Load()
+	}
 	if e <= 0 {
 		return KV{}, false
 	}

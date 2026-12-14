@@ -64,8 +64,15 @@ func (c *memCursor) seek(m *memtable, target string, strict, x bool, S HLC) {
 func (c *memCursor) load() {
 	if c.lf {
 		for ; c.w < len(c.ord); c.w++ {
-			e := c.ord[c.w]
-			if kv, ok := c.m.shards[e.sh].ks.slotAtLF(int(e.slot), c.S); ok {
+			e := &c.ord[c.w]
+			ks := &c.m.shards[e.sh].ks
+			// The entry's head, while its sub-table has had no change to
+			// a head since: one read where the slot's would be two.
+			hd := int32(0)
+			if ks.ovw.Load() == uint64(e.hovw) {
+				hd = e.hd
+			}
+			if kv, ok := ks.slotAtLF(int(e.slot), hd, c.S); ok {
 				c.cur, c.have = kv, true
 				return
 			}

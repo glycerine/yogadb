@@ -54,10 +54,33 @@ type memShard struct {
 // memOrdEnt names one key in the ordered index. pfx is the key's first 8
 // bytes (keyStablePrefix), so most comparisons do not touch the key.
 type memOrdEnt struct {
+	memOrdKey
+	memOrdHint
+}
+
+// memOrdKey is the part of an entry that ensureOrdered sorts: 32 bytes,
+// where the whole entry would be 40 and make the sort slower.
+type memOrdKey struct {
 	pfx  uint64
 	sh   uint32
 	slot uint32
 	key  string
+}
+
+// memOrdHint: hd is the slot's head when the entry was made, and hovw its
+// sub-table's ovw then, read before hd: while ovw is still hovw, hd is
+// the head. hovw keeps ovw's low 32 bits, and is compared with all 64,
+// so a sub-table past 2^32 changes uses no hints, rather than wrapping.
+// hd 0 is no hint.
+type memOrdHint struct {
+	hd   int32
+	hovw uint32
+}
+
+// ordHint reads slot's hint in ks: ovw first, then the head.
+func ordHint(ks *keyStable, slot int) memOrdHint {
+	o := uint32(ks.ovw.Load())
+	return memOrdHint{hovw: o, hd: ks.headOf(slot)}
 }
 
 func memShardOf(h uint64) int {
@@ -123,7 +146,7 @@ func (m *memtable) shardsPut(kv KV, x bool) (old KV, replaced bool, freed int) {
 	// nothing to put in order. No ordered reader runs meanwhile.
 	slot := sh.ks.nslots - 1
 	if x && sh.merged == slot && (len(m.ord) == 0 || m.ord[len(m.ord)-1].key < kv.Key) {
-		m.ord = append(m.ord, memOrdEnt{pfx: keyStablePrefix(kv.Key), sh: uint32(i), slot: uint32(slot), key: kv.Key})
+		m.ord = append(m.ord, memOrdEnt{memOrdKey{pfx: keyStablePrefix(kv.Key), sh: uint32(i), slot: uint32(slot), key: kv.Key}, ordHint(&sh.ks, slot)})
 		sh.merged = slot + 1
 		return old, replaced, freed
 	}
@@ -268,7 +291,7 @@ func (m *memtable) putBatchX(puts []KV, x bool) []memPutResult {
 		sh := m.shards[shi]
 		key := puts[i].Key
 		if sh.merged == int(slots[i]) && (len(m.ord) == 0 || m.ord[len(m.ord)-1].key < key) {
-			m.ord = append(m.ord, memOrdEnt{pfx: keyStablePrefix(key), sh: uint32(shi), slot: slots[i], key: key})
+			m.ord = append(m.ord, memOrdEnt{memOrdKey{pfx: keyStablePrefix(key), sh: uint32(shi), slot: slots[i], key: key}, ordHint(&sh.ks, int(slots[i]))})
 			sh.merged = int(slots[i]) + 1
 			continue
 		}
@@ -301,7 +324,7 @@ func (m *memtable) ordKV(e memOrdEnt, S HLC, x bool) (KV, bool) {
 	return m.shards[e.sh].ks.slotAt(int(e.slot), S, x || m.immutable.Load())
 }
 
-func ordLess(a, b memOrdEnt) bool {
+func ordLess(a, b memOrdKey) bool {
 	if a.pfx != b.pfx {
 		return a.pfx < b.pfx
 	}
@@ -339,6 +362,7 @@ func (m *memtable) ensureOrdered(x bool) []memOrdEnt {
 	const n = memShardCount
 	const none = HLC(math.MaxInt64)
 	var lo, hi, ends [n]int // sub-table i's new entries are ents[lo[i]:hi[i]]
+	var base [n]int         // ... for its slots base[i] on; hints is ents' twin
 	locked := !x && !m.immutable.Load()
 	total := 0
 	for i, sh := range m.shards {
@@ -355,7 +379,11 @@ func (m *memtable) ensureOrdered(x bool) []memOrdEnt {
 	// A slot added since is left for the next build: ordDirty is set.
 	ents := m.ordTail[:0]
 	if cap(ents) < total {
-		ents = make([]memOrdEnt, 0, total)
+		ents = make([]memOrdKey, 0, total)
+	}
+	hints := m.ordHints[:0]
+	if cap(hints) < total {
+		hints = make([]memOrdHint, 0, total)
 	}
 	hlcs := m.ordHLCs[:0]
 	if cap(hlcs) < total {
@@ -363,10 +391,11 @@ func (m *memtable) ensureOrdered(x bool) []memOrdEnt {
 	}
 	tail := m.ordScratch[:0]
 	if cap(tail) < total {
-		tail = make([]memOrdEnt, 0, total)
+		tail = make([]memOrdKey, 0, total)
 	}
 	for i, sh := range m.shards {
 		lo[i] = len(ents)
+		base[i] = sh.merged
 		ks := &sh.ks
 		if locked {
 			ks.mu.Lock()
@@ -374,7 +403,8 @@ func (m *memtable) ensureOrdered(x bool) []memOrdEnt {
 		end := ends[i]
 		for slot := sh.merged; slot < end; slot++ {
 			key := ks.at(slot)
-			ents = append(ents, memOrdEnt{pfx: keyStablePrefix(key), sh: uint32(i), slot: uint32(slot), key: key})
+			ents = append(ents, memOrdKey{pfx: keyStablePrefix(key), sh: uint32(i), slot: uint32(slot), key: key})
+			hints = append(hints, ordHint(ks, slot))
 			hlcs = append(hlcs, ks.newestHLC(slot))
 		}
 		if locked {
@@ -435,7 +465,7 @@ func (m *memtable) ensureOrdered(x bool) []memOrdEnt {
 			tail = append(tail, ents[pos[i]:hi[i]]...)
 		}
 		m.ordSorted += len(tail)
-		slices.SortFunc(tail, func(a, b memOrdEnt) int {
+		slices.SortFunc(tail, func(a, b memOrdKey) int {
 			if a.pfx != b.pfx {
 				if a.pfx < b.pfx {
 					return -1
@@ -445,39 +475,51 @@ func (m *memtable) ensureOrdered(x bool) []memOrdEnt {
 			return strings.Compare(a.key, b.key)
 		})
 	}
+	// A new key's hint, from the twin of its place in ents.
+	withHint := func(k memOrdKey) memOrdEnt {
+		return memOrdEnt{k, hints[lo[k.sh]+int(k.slot)-base[k.sh]]}
+	}
 	head := m.ord
 	switch {
 	case len(tail) == 0:
 	case len(head) == 0:
-		m.ord = slices.Clone(tail)
-	case ordLess(head[len(head)-1], tail[0]):
+		m.ord = make([]memOrdEnt, 0, len(tail))
+		for _, k := range tail {
+			m.ord = append(m.ord, withHint(k))
+		}
+	case ordLess(head[len(head)-1].memOrdKey, tail[0]):
 		// Past the end of every reader's slice.
-		m.ord = append(head, tail...)
+		for _, k := range tail {
+			head = append(head, withHint(k))
+		}
+		m.ord = head
 	default:
 		// Merge the sorted new keys into the sorted old ones, in a new
 		// array: readers may have the old one. Keys are distinct.
 		out := make([]memOrdEnt, 0, len(head)+len(tail))
 		i, j := 0, 0
 		for i < len(head) && j < len(tail) {
-			if ordLess(head[i], tail[j]) {
+			if ordLess(head[i].memOrdKey, tail[j]) {
 				out = append(out, head[i])
 				i++
 			} else {
-				out = append(out, tail[j])
+				out = append(out, withHint(tail[j]))
 				j++
 			}
 		}
 		out = append(out, head[i:]...)
-		out = append(out, tail[j:]...)
+		for _, k := range tail[j:] {
+			out = append(out, withHint(k))
+		}
 		m.ord = out
 	}
 	// Keep the scratch, cleared of the keys it holds, unless it is large.
 	clear(ents)
 	clear(tail)
 	if cap(ents) > memOrdKeepScratch {
-		ents, hlcs, tail = nil, nil, nil
+		ents, hlcs, tail, hints = nil, nil, nil, nil
 	}
-	m.ordTail, m.ordHLCs, m.ordScratch = ents[:0], hlcs[:0], tail[:0]
+	m.ordTail, m.ordHLCs, m.ordScratch, m.ordHints = ents[:0], hlcs[:0], tail[:0], hints[:0]
 	return m.ord
 }
 
