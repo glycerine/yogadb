@@ -1570,6 +1570,10 @@ type FlexDB struct {
 	// publish their pages' locations (anchorLoc).
 	locMu sync.Mutex
 	locQ  []*dbAnchor
+	// locGCGen is ff.gcGen as of the last publishLower, which locates
+	// again every located anchor when a GC has made their locations
+	// stale. Writer only.
+	locGCGen uint64
 
 	// testHookPublishLower runs in publishLower before (0) the reader
 	// index is stored and after (1) the held views are published;

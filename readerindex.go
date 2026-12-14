@@ -47,6 +47,19 @@ func (db *FlexDB) publishLower() {
 	if t == nil {
 		return
 	}
+	if db.ff != nil && db.ff.gcGen.Load() != db.locGCGen {
+		// A GC moved pages: every published location is stale, and a
+		// reader that finds one falls back to a stripe. Locate them
+		// again; nothing else would until each is evicted once more.
+		db.locGCGen = db.ff.gcGen.Load()
+		for n := t.leafHead; n != nil; n = n.next {
+			for _, a := range n.anchors[:n.count] {
+				if a.loc.Load() != nil && a.loadFce() == nil {
+					db.queueLoc(a)
+				}
+			}
+		}
+	}
 	db.publishLocs()
 	if p := db.ridxPub.Load(); p != nil && p.t == t && !t.ridxDirty {
 		return
