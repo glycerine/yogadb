@@ -428,7 +428,10 @@ func ksIndexAdd(ix *ksIndex, sl *ksSlot, slot int, head int32) {
 // cache miss.
 func (s *keyStable) rebuildIndex(n, nslot int, nhead int32) {
 	old := s.ix.Load()
-	c := keyStableBucketCount(max(n, 16)) // at least 4n entries
+	// At least 2n+2 entries: a quarter to a half full, as it is rebuilt
+	// when over half full (publishSlot). 4n left it an eighth to a
+	// quarter full, twice the memory for probes barely shorter.
+	c := keyStableBucketCount(max(n, 16)/2 + 1)
 	ix := &ksIndex{ents: make([]ksEnt, c)}
 	for slot := 0; slot < n; slot++ {
 		sl := s.slot(slot)
