@@ -5037,7 +5037,10 @@ func (s *KVcloser) Fetch() error {
 // findBuildKVZeroCopy returns a KVcloser whose Value aliases
 // interval cache memory (zero-copy). The cache entry is pinned
 // via refcnt; the caller must call Close() to release.
-// Caller must hold topMutRW.RLock() or topMutRW.Lock().
+// It reads the writer's sparse index and the writer's working copy of the
+// interval's rows: the caller holds a read stripe, or keeps the flusher
+// out some other way (a WriteTx; every lock). A View that reads with no
+// lock calls it through findZeroCopy.
 //
 // Returns nil if the key is not found in FlexSpace (e.g., it
 // was in a memtable, or was a tombstone). Caller should fall

@@ -100,8 +100,32 @@ func (tx *txBase) closeAll() {
 	tx.iters = tx.iters[:0]
 }
 
-// txFind implements Find for both WriteTx and ReadOnlyTx.
-// Caller must hold topMutRW (read or write lock).
+// findZeroCopy is findBuildKVZeroCopy for a transaction's Find with
+// LAZY_SMALL. That lookup reads the writer's sparse index and the writer's
+// working copy of an interval's rows, which the flusher changes under the
+// read sweep. A WriteTx keeps the flusher out. A View that reads with no
+// lock (as its iterators do: newIter's lease) does not, so it takes a read
+// stripe for the lookup, as its iterator does to load an interval
+// (lfRows). With none, an install that put a key into the interval between
+// the search and the read of the row gave Find a neighbour's value and HLC
+// under its own key (TestViewFindLazySmallDuringInstall). The row it finds
+// is the one the iterator found: nothing is installed over a key that an
+// open View can still read (G2).
+func (tx *txBase) findZeroCopy(key string) (*KVcloser, error) {
+	db := tx.db
+	L := &db.topMutRW
+	if tx.mem == nil || L.viewStopsWriters {
+		return db.findBuildKVZeroCopy(key)
+	}
+	db.stripeReads.Add(1)
+	s := L.lockRead()
+	defer L.unlockRead(s)
+	return db.findBuildKVZeroCopy(key)
+}
+
+// txFind implements Find for both WriteTx and ReadOnlyTx. The caller is a
+// WriteTx, or a View: one that stops the writers and the flusher, or one
+// that reads at a snapshot with no lock (tx.mem set).
 func txFind(tx *txBase, smod SearchModifier, key string, x bool) (kvc *KVcloser, exact bool, err error) {
 	it := tx.newIter(x)
 	lazyLarge := (smod&LAZY_LARGE != 0)
@@ -134,7 +158,7 @@ func txFind(tx *txBase, smod SearchModifier, key string, x bool) (kvc *KVcloser,
 
 		// LAZY_SMALL path: try zero-copy via cache pinning.
 		if lazySmall && valueFromCache && !zc.HasVPtr() && len(zc.Value) > 0 {
-			kvc, err = tx.db.findBuildKVZeroCopy(resultKey)
+			kvc, err = tx.findZeroCopy(resultKey)
 			if err != nil {
 				return
 			}
@@ -174,7 +198,7 @@ func txFind(tx *txBase, smod SearchModifier, key string, x bool) (kvc *KVcloser,
 // txFindIt implements FindIt for both WriteTx and ReadOnlyTx.
 // Returns a *KVcloser for the initial result (independent of the iterator)
 // and an iterator positioned at the result for continued scanning.
-// Caller must hold topMutRW (read or write lock).
+// Callers as for txFind.
 func txFindIt(tx *txBase, smod SearchModifier, key string, x bool) (kvc *KVcloser, exact bool, err error, it *Iter) {
 	it = tx.newIter(x)
 	lazyLarge := (smod&LAZY_LARGE != 0)
@@ -207,7 +231,7 @@ func txFindIt(tx *txBase, smod SearchModifier, key string, x bool) (kvc *KVclose
 
 	// LAZY_SMALL path: try zero-copy via cache pinning.
 	if lazySmall && valueFromCache && !zc.HasVPtr() && len(zc.Value) > 0 {
-		kvc, err = tx.db.findBuildKVZeroCopy(resultKey)
+		kvc, err = tx.findZeroCopy(resultKey)
 		if err != nil {
 			return
 		}
