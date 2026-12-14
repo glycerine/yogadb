@@ -4478,7 +4478,12 @@ func findBuildKV(it *Iter) *KV {
 func (db *FlexDB) Find(smod SearchModifier, key string) (kvc *KVcloser, exact bool, err error) {
 	db.requireReadsAllowed()
 	if smod&^(LAZY|SKIP_VALUES) == Exact {
-		// A point read: one read stripe, like Get.
+		// A point read, like Get: with no lock if it can.
+		if smod&LAZY_SMALL == 0 {
+			if kvc, err, done := db.findExactFast(smod, key); done {
+				return kvc, kvc != nil, err
+			}
+		}
 		stripe := db.topMutRW.lockRead()
 		defer db.topMutRW.unlockRead(stripe)
 		defer recoverIterIOErr(&err)
@@ -4925,6 +4930,65 @@ func (db *FlexDB) getFast(key string) (value []byte, found bool, vtyp uint64, hl
 	db.mvcc.unregister(i, e)
 	rs.fg.Add(-1)
 	return
+}
+
+// findExactFast is Find(Exact) with no read stripe, as getFast: the
+// memtables it loads, then the key's interval if it is cached or located.
+// Not LAZY_SMALL, whose result pins a cached interval. done is false if
+// it could not answer.
+func (db *FlexDB) findExactFast(smod SearchModifier, key string) (kvc *KVcloser, err error, done bool) {
+	L := &db.topMutRW
+	i := procHint() & L.stripeMask
+	rs := &L.stripes[i]
+	rs.fg.Add(1)
+	if L.fastGate.Load() {
+		rs.fg.Add(-1)
+		return
+	}
+	e := db.mvcc.register(i)
+	kvc, err, done = db.findExactFastIn(smod, key, i)
+	db.mvcc.unregister(i, e)
+	rs.fg.Add(-1)
+	return
+}
+
+func (db *FlexDB) findExactFastIn(smod SearchModifier, key string, i uint32) (kvc *KVcloser, err error, done bool) {
+	if db.snapshotFault != nil {
+		return nil, db.snapshotFault, true
+	}
+	ms := db.mset.Load()
+	if ms == nil {
+		return
+	}
+	kv, ok := db.memGetIn(key, i, ms.mt, ms.frozen)
+	if !ok {
+		var handled bool
+		if kv, ok, handled = db.lowerHit(key); !handled {
+			if kv, ok, handled = db.lowerMiss(key); !handled {
+				return
+			}
+		}
+	}
+	if !ok || kv.isTombstone() {
+		return nil, nil, true
+	}
+	owned := KV{Key: strings.Clone(key), Vptr: kv.Vptr, Hlc: kv.Hlc}
+	vtyp := kv.Vtyp()
+	if smod&SKIP_VALUES != 0 {
+		return &KVcloser{KV: KV{Key: owned.Key, Hlc: kv.Hlc}, db: db, Vtyp: vtyp}, nil, true
+	}
+	if !kv.HasVPtr() && kv.Value != nil {
+		owned.Value = append([]byte{}, kv.Value...)
+	}
+	kvc = &KVcloser{KV: owned, db: db, Vtyp: vtyp}
+	if smod&LAZY_LARGE == 0 && kvc.HasVPtr() {
+		val, _, _, err := db.resolveVPtr(kvc.KV, false)
+		if err != nil {
+			return nil, err, true
+		}
+		kvc.Value = val
+	}
+	return kvc, nil, true
 }
 
 // getFastIn is getFast's reads, for a caller counted and registered on

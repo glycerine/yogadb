@@ -266,3 +266,68 @@ func TestOrderedFindNotBlockedByFlusher(t *testing.T) {
 		}
 	}
 }
+
+// TestExactFindNotBlockedByFlusher: Find(Exact) and GetKV, of a key in
+// the memtable, in the lower layer, missing, or with its value in the
+// VLOG, return while the flusher holds every read stripe.
+func TestExactFindNotBlockedByFlusher(t *testing.T) {
+	db, err := OpenFlexDB(t.TempDir(), &Config{OmitMemWalFsync: true, DisableBackgroundFlush: true})
+	panicOn(err)
+	defer db.Close()
+	db.AllowReads()
+	for i := 0; i < 2000; i++ {
+		_, err := db.Put(fmt.Sprintf("k%05d", i), []byte("v"), 0)
+		panicOn(err)
+	}
+	big := make([]byte, 1000)
+	for i := range big {
+		big[i] = byte('a' + i%26)
+	}
+	_, err = db.Put("big", big, 0)
+	panicOn(err)
+	panicOn(db.Sync())
+	_, err = db.Put("k00100x", []byte("mem"), 0)
+	panicOn(err)
+	// Warm: the lower-layer reads are cache hits.
+	for _, k := range []string{"k00101", "big", "k00100y"} {
+		kvc, _, err := db.Find(Exact, k)
+		panicOn(err)
+		kvc.Close()
+	}
+	L := &db.topMutRW
+	L.lockFlush()
+	L.sweepR()
+	keys := []string{"k00100x", "k00101", "k00100y", "big"}
+	done := make(chan string, len(keys))
+	go func() {
+		for _, k := range keys {
+			kvc, err := db.GetKV(k)
+			panicOn(err)
+			if kvc == nil {
+				done <- "missing"
+				continue
+			}
+			done <- string(kvc.Value)
+			kvc.Close()
+		}
+	}()
+	var got []string
+	for len(got) < len(keys) {
+		select {
+		case v := <-done:
+			got = append(got, v)
+		case <-time.After(3 * time.Second):
+			L.unsweepR()
+			L.unlockFlush()
+			t.Fatalf("an exact Find waited for the flusher: got %d so far", len(got))
+		}
+	}
+	L.unsweepR()
+	L.unlockFlush()
+	want := []string{"mem", "v", "missing", string(big)}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("Find(Exact, %q): got %d bytes %.10q, want %.10q", keys[i], len(got[i]), got[i], want[i])
+		}
+	}
+}
