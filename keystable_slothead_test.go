@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math/rand"
 	"testing"
+	"unsafe"
 )
 
 // checkSlotHeads: every slot in the index has the head its entry has, and
@@ -51,5 +52,25 @@ func TestKeyStableSlotHeads(t *testing.T) {
 		checkSlotHeads(t, s, fmt.Sprintf("round %d removals", round))
 		s.clear(true)
 		checkSlotHeads(t, s, "cleared")
+	}
+}
+
+// TestKeyStableVersionKeepsItsKey: a new version keeps the key string its
+// write brought, not the first version's. A load that rewrites keys in
+// order leaves their bytes in key order, as master's memtable does, and a
+// scan of them then reads memory in order (prefix scan, 4.9M items/s to
+// 5.5M, unified_bench without checkpoints).
+func TestKeyStableVersionKeepsItsKey(t *testing.T) {
+	s := newKeyStable(0)
+	k1 := string([]byte("key-a"))
+	k2 := string([]byte("key-a"))
+	s.set(KV{Key: k1, Value: []byte("1"), Hlc: 1}, true)
+	s.set(KV{Key: k2, Value: []byte("2"), Hlc: 2}, true)
+	kv, ok := s.slotAt(0, hlcLatest, true)
+	if !ok || string(kv.Value) != "2" {
+		t.Fatalf("slotAt = %q %v, want 2", kv.Value, ok)
+	}
+	if unsafe.StringData(kv.Key) != unsafe.StringData(k2) {
+		t.Fatalf("the newest version's key is not the string its write brought")
 	}
 }

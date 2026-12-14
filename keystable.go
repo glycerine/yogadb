@@ -930,10 +930,6 @@ func (s *keyStable) setHVLocked(kv *KV, h uint64, x bool, floor HLC) (old KV, re
 		}
 		trimF = floor
 	}
-	// Every version shares the key of the first: read-only, the key's
-	// bytes stay in every reader's cache, where a fresh copy per write
-	// would be a miss for each reader that compares it.
-	nkv.Key = old.Key
 	nv.prev.Store(hd)
 	nv.trimF = trimF
 	nv.pinfo = ksPinfo(&old, ov.prev.Load())
