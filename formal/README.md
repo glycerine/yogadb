@@ -454,7 +454,10 @@ waited 42ms at most and a Sync 28ms; against one, 22ms and 9ms.
   state changes between them.
 - `VacuumCrash.tla` has the crash and no other error, no passive open
   (`TestRecovery_PassiveOpenAfterCrashInsideVacuumKV`), and neither
-  VacuumVLOG nor a merge's install of its tree. The merge truncates the
-  data file before its checkpoint and has not been examined.
+  VacuumVLOG nor a merge's install of its tree. The merge was read
+  through instead: it appends to the data file and cuts it only past its
+  own end, and writes its tree into free slots and after the old tree's
+  last page (`TestRecovery_CrashInsideMergeCheckpoint`). The reading found
+  that it left the old tree's pages unused (fixed).
 - `KsLookup.tla` has one key and no replacement of the index.
 - No clock, as before: who gets in, not how soon.
