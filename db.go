@@ -4944,24 +4944,35 @@ func (db *FlexDB) getFastIn(key string, i uint32) (value []byte, found bool, vty
 // layer as it is now (lookup_newest).
 func (db *FlexDB) getAtSnapshot(v memView, key string, S HLC) (val []byte, found bool, vtyp uint64, hlc HLC, err error) {
 	const x = false
-	// A read stripe, as for any point read: a rotation, install or drop
-	// does not run under it (MVCC.md, step 3c).
-	stripe := db.topMutRW.lockRead()
-	defer db.topMutRW.unlockRead(stripe)
-	if kv, ok := v.getAt(key, S, x); ok {
-		if kv.isTombstone() {
+	// No read stripe, as getFast: the View is registered, so its
+	// memtables are not reused under it and the flusher installs no
+	// version above S while it is open (G2). Only an interval neither
+	// cached nor located is read under a stripe.
+	kv, ok := v.getAt(key, S, x)
+	if !ok {
+		var handled bool
+		if kv, ok, handled = db.lowerHit(key); !handled {
+			if kv, ok, handled = db.lowerMiss(key); !handled {
+				stripe := db.topMutRW.lockRead()
+				defer db.topMutRW.unlockRead(stripe)
+				return db.getPassthrough(key, x)
+			}
+		}
+		if !ok {
 			return nil, false, 0, 0, nil
 		}
-		val, vtyp, _, err = db.resolveVPtr(kv, x)
-		if err != nil {
-			return
-		}
-		if len(val) == 0 {
-			return nil, true, vtyp, kv.Hlc, nil
-		}
-		return ownValue(kv, val), true, vtyp, kv.Hlc, nil
 	}
-	return db.getPassthrough(key, x)
+	if kv.isTombstone() {
+		return nil, false, 0, 0, nil
+	}
+	val, vtyp, _, err = db.resolveVPtr(kv, x)
+	if err != nil {
+		return
+	}
+	if len(val) == 0 {
+		return nil, true, vtyp, kv.Hlc, nil
+	}
+	return ownValue(kv, val), true, vtyp, kv.Hlc, nil
 }
 
 // someLockHeldGet retrieves the value for key without acquiring topMutRW.

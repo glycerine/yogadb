@@ -971,10 +971,25 @@ func (s *keyStable) getAt(key string, S HLC, x bool) (kv KV, found bool) {
 	return s.getAtH(key, xxhash.Sum64String(key), S, x)
 }
 
+// Without x, the caller is a registered reader (a View, or a Get at its
+// snapshot) and takes no lock, as getVisH: the floor is at or below S, so
+// the newest version at or below S is never trimmed from the chain while
+// it reads (floor_ok, vDrop in formal/lean/NewLocking/MVCC.lean), and a
+// record is reused only after a grace period.
 func (s *keyStable) getAtH(key string, h uint64, S HLC, x bool) (kv KV, found bool) {
 	if !x {
-		spinLock(&s.mu)
-		defer s.mu.Unlock()
+		e := s.lookup(key, h)
+		if e == 0 {
+			return KV{}, false // versP is nil in a memtable with none
+		}
+		d := *s.versP.Load()
+		for e > 0 {
+			if v := ksKVIn(d, e); v.Hlc <= S {
+				return *v, true
+			}
+			e = ksVerIn(d, e).prev.Load()
+		}
+		return KV{}, false
 	}
 	slotIdx, found := s.findSlotByString(key, h)
 	if !found {

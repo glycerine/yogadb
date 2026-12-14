@@ -8,6 +8,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/cespare/xxhash/v2"
 )
 
 // TestGetFastReadAfterReturn: Gets, most of them with no read stripe
@@ -108,4 +110,58 @@ func pad(v []byte) []byte {
 		i--
 	}
 	return v[i:]
+}
+
+// TestViewGetNotBlockedByWriters: a View's Get of a key in a memtable, and
+// of one in a cached interval, returns while a writer holds the key's
+// memtable shard and the flusher holds every read stripe.
+func TestViewGetNotBlockedByWriters(t *testing.T) {
+	db, err := OpenFlexDB(t.TempDir(), &Config{OmitMemWalFsync: true, DisableBackgroundFlush: true})
+	panicOn(err)
+	defer db.Close()
+	db.AllowReads()
+	for i := 0; i < 2000; i++ {
+		_, err := db.Put(fmt.Sprintf("k%05d", i), []byte("v"), 0)
+		panicOn(err)
+	}
+	panicOn(db.Sync())
+	_, err = db.Put("m", []byte("mem"), 0)
+	panicOn(err)
+	L := &db.topMutRW
+	panicOn(db.View(func(ro *ReadOnlyTx) error {
+		L.lockFlush()
+		L.sweepR()
+		ks := &db.mt.shards[memShardOf(xxhash.Sum64String("m"))].ks
+		spinLock(&ks.mu)
+		done := make(chan string, 2)
+		go func() {
+			for _, k := range []string{"m", "k00100"} {
+				v, ok, _, _, err := ro.Get(k)
+				panicOn(err)
+				if !ok {
+					v = []byte("missing")
+				}
+				done <- string(v)
+			}
+		}()
+		var got []string
+		for len(got) < 2 {
+			select {
+			case v := <-done:
+				got = append(got, v)
+			case <-time.After(3 * time.Second):
+				ks.mu.Unlock()
+				L.unsweepR()
+				L.unlockFlush()
+				t.Fatalf("a View's Get waited for a writer: got %q so far", got)
+			}
+		}
+		ks.mu.Unlock()
+		L.unsweepR()
+		L.unlockFlush()
+		if got[0] != "mem" || got[1] != "v" {
+			t.Fatalf("got %q", got)
+		}
+		return nil
+	}))
 }
