@@ -334,3 +334,71 @@ func TestAutoVacuumWritesDoNotStopReaders(t *testing.T) {
 	ro.Close()
 	mustGet(t, db, "b", "2")
 }
+
+// The goroutine that checks the auto-vacuum trigger looks at db.closed
+// with the writers stopped, lets them go, and then takes the exclusive
+// lock. A Close that got the lock in between left it starting a vacuum on
+// a closed database: "panic: stat .../FLEXSPACE.KV.SLOT_BLOCKS: file
+// already closed" (seen once in a race run of
+// TestAutoVacuumRunsAfterMergeDeleteThreshold, whose cleanup is the Close).
+func TestAutoVacuumKickLosesToClose(t *testing.T) {
+	reached := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	testHookAutoVacuumKicked = func() {
+		first := false
+		once.Do(func() { first = true })
+		if first {
+			close(reached)
+			<-release
+		}
+	}
+	defer func() { testHookAutoVacuumKicked = nil }()
+
+	db, _ := openTestDB(t, &Config{
+		AutoVacuumPct:            0.05,
+		AutoVacuumDeletedAboveKB: 1,
+		DisableBackgroundFlush:   true,
+	})
+	const n = 400
+	for i := 0; i < n; i++ {
+		mustPut(t, db, fmt.Sprintf("auto-kick-close-%04d", i), "small-inline-value")
+	}
+	if err := db.Sync(); err != nil {
+		t.Fatalf("initial Sync: %v", err)
+	}
+	hit := false
+	for i := 0; i < n && !hit; i++ {
+		key := fmt.Sprintf("auto-kick-close-%04d", i)
+		err := db.Merge(key, func(old []byte, exists bool, oldVtyp uint64) ([]byte, bool, bool, uint64) {
+			return nil, false, true, 0
+		})
+		if err != nil {
+			t.Fatalf("Merge delete %q: %v", key, err)
+		}
+		select {
+		case <-reached:
+			hit = true
+		default:
+		}
+	}
+	if !hit {
+		select {
+		case <-reached:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("the trigger's check never found a vacuum due")
+		}
+	}
+	if db.SessionMetrics().AutoVacuumRuns != 0 {
+		t.Fatalf("a vacuum ran already: the test does not have its Close ahead of one")
+	}
+	db.Close()
+	close(release)
+	deadline := time.Now().Add(5 * time.Second)
+	for db.autoVacuumKick.Load() {
+		if time.Now().After(deadline) {
+			t.Fatalf("the trigger's goroutine did not finish")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}

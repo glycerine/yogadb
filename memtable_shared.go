@@ -737,12 +737,21 @@ func (db *FlexDB) autoVacuumKicked(d, n int64) {
 		db.autoVacuumNextDeferred.Store(max(2*n, n+autoVacuumDeferredStep))
 		return
 	}
+	if testHookAutoVacuumKicked != nil {
+		testHookAutoVacuumKicked()
+	}
 	db.lockMaint()
-	if db.maybeStartAutoVacuumXLocked() {
+	// A Close may have had the lock since the look above.
+	if !db.closed && db.maybeStartAutoVacuumXLocked() {
 		return // the vacuum lets the lock go
 	}
 	db.topMutRW.Unlock()
 }
+
+// testHookAutoVacuumKicked, when set, is called by autoVacuumKicked after
+// its check with the writers stopped and before it takes the exclusive
+// lock.
+var testHookAutoVacuumKicked func()
 
 // autoVacuumDeferredStep is the fewest deferred writes between two checks
 // of the auto-vacuum trigger that they prompt.
