@@ -692,7 +692,16 @@ filled, each breaks the proof.
   full and the flusher is waiting for that View: a deadlock. To make it
   impossible, let the active memtable grow past its target (to a hard cap)
   when the frozen list is full, and fail the Put with `ErrMemoryFull`
-  rather than wait at the hard cap.
+  rather than wait at the hard cap. Built in fefd7d5: with a View open (`viewsOpen`: `viewGate` is held), a
+  Put or Batch commit that finds the memtable full writes past the target
+  and wakes the flusher (`kickFlush`), up to `memtableHardCap`, twice the
+  target, where it fails with `ErrMemoryFull`; with no View open, room is
+  made as before. Before, room was made under the maintenance lock, which
+  waits for every View, so a write inside a View never returned
+  (`TestPutInsideViewFullMemtable`). This brings the code to the model,
+  whose writers never wait for room. `Update` inside a View still waits:
+  a WriteTx first flushes the memtable, which waits for the Views open
+  before it (as on master, where it waits on the View's read lock).
 - **The flush** waits for `flushMu` (maintenance only) and for its grace
   period. It never waits for a reader that started after the flip.
 
