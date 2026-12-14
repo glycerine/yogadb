@@ -139,6 +139,11 @@ type Iter struct {
 	lazyLarge  bool
 	skipValues bool
 
+	// Hot in Seek and Next: ahead of the big fields, as a fresh Iter
+	// misses on each line it first touches.
+	pfSpanCount int // number of recorded spans
+	pfSpanIdx   int // current span being served
+
 	// Stateful FlexSpace cursor for O(1) amortized forward iteration.
 	fc flexCursor
 
@@ -221,9 +226,7 @@ type Iter struct {
 	// Each span references a contiguous range within a cache interval's kvs[].
 	// Fill is O(intervals), not O(keys) - just records slice boundaries.
 	// Per-KV access (tombstone check, pointer deref) deferred to servePrefetch.
-	pfSpans     [maxPrefetchSpans]prefetchSpan
-	pfSpanCount int // number of recorded spans
-	pfSpanIdx   int // current span being served
+	pfSpans [maxPrefetchSpans]prefetchSpan
 
 	// Sequential VLOG readahead for value scans (see vlogReadahead).
 	ra vlogReadahead
