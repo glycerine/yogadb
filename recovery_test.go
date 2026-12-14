@@ -394,7 +394,7 @@ func TestRecovery_LogRedoReplays20ByteGreenMEMWALBatchCommit(t *testing.T) {
 		t.Fatalf("wal-empty after recovery: found=%v got=%#v, want canonical nil zero-length value", found, got)
 	}
 
-	if n := db2.Len(); n != 4 {
+	if n := db2.LenExact(); n != 4 {
 		t.Fatalf("Len after WAL recovery = %d, want 4", n)
 	}
 }
@@ -1132,10 +1132,10 @@ func TestRecovery_RedoRecoveredCommittedWriteTxRecomputesCounts(t *testing.T) {
 	db2.AllowReads()
 
 	mustGet(t, db2, "a", "small")
-	if got := db2.Len(); got != 2 {
+	if got := db2.LenExact(); got != 2 {
 		t.Fatalf("Len after redo recovery = %d, want 2", got)
 	}
-	big, small := db2.LenBigSmall()
+	big, small := db2.LenBigSmallExact()
 	if big != 1 || small != 1 {
 		t.Fatalf("LenBigSmall after redo recovery = (%d,%d), want (1,1)", big, small)
 	}
@@ -1319,7 +1319,7 @@ func TestRecovery_KeyCountConsistency(t *testing.T) {
 	defer db2.Close()
 	db2.AllowReads()
 
-	reportedLen := db2.Len()
+	reportedLen := db2.LenExact()
 
 	// Count by probing all keys.
 	var actualCount int64
@@ -2374,7 +2374,7 @@ func TestRecoveryStress_LargeDataset(t *testing.T) {
 	tracker.validate(t, db2)
 
 	// Also verify Len.
-	if got := db2.Len(); got != numKeys {
+	if got := db2.LenExact(); got != numKeys {
 		t.Errorf("Len() = %d, expected %d", got, numKeys)
 	}
 }

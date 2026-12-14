@@ -396,8 +396,10 @@ the next interval by key in the current index (under `lowerMu` in Tier 1),
 never by a remembered anchor pointer. Section 4.6 is why reading the lower
 layer as it is now gives the right answer.
 
-`Len` and the other counters stop the writers (as now, writers only) and
-register as a reader; they no longer hold a read stripe.
+`LenApprox` and `LenApproxBigSmall` read the live-key counters with no
+lock and without the pending corrections (C4): an estimate, never below
+the true count, exact after a flush. `LenExact` and `LenBigSmallExact`
+give the exact count as `Len` did: they stop the writers for it.
 
 ### 4.6 Rotation
 
@@ -934,8 +936,11 @@ installed and dropped, and maintenance finishes (section 12).
   holds takes the exclusive lock for the vacuum. A WriteTx keeps the
   exclusive path with auto-vacuum on, so that its Commit can hand the
   lock straight to the vacuum.
-- `Len` inside a View stops the writers for its count, so it waits for a
-  WriteTx in progress.
+- `Len` and `LenBigSmall` are now `LenApprox` and `LenApproxBigSmall`,
+  estimates read with no lock (never below the true count, exact after
+  a flush), so they never wait for a writer. The exact count is
+  `LenExact` and `LenBigSmallExact`, which stop the writers as `Len`
+  did: inside a View, `LenExact` waits for a WriteTx in progress.
 - `Close` waits for registered readers; a leaked iterator makes it wait
   for ever (as `sync.WaitGroup` would). Use `CloseWithTimeout` if needed.
 - The wormhole memtable (optional) is not multi-version. Under MVCC it
@@ -1566,7 +1571,10 @@ Reverting is per step: each is a commit, or a few, on `mvcc`.
 - The cost of the watermark under many writers: if `visible` becomes a
   hot line, compute it every N microseconds in one goroutine, and make the
   commit wait a park on that goroutine's broadcast.
-- Whether to let `Len` and ordered Find use a snapshot count instead of
-  stopping the writers. This needs C1 to C4 redone with versions.
+- An exact count at a View's snapshot, with no wait. `LenApprox`
+  estimates with no lock; `LenExact` still stops the writers. A
+  snapshot count needs C1 to C4 redone with versions. (Ordered Find
+  already reads at a View's snapshot with the default memtable; only the
+  wormhole memtable stops the writers for it.)
 - Range tombstones would turn `DeleteRange` and `Clear` into writes and
   take them out of the maintenance class.

@@ -2847,10 +2847,10 @@ func TestLen(t *testing.T) {
 	t.Run("empty", func(t *testing.T) {
 		db, _ := openTestDB(t, nil)
 		db.AllowReads()
-		if n := db.Len(); n != 0 {
+		if n := db.LenExact(); n != 0 {
 			t.Fatalf("empty DB Len() = %d, want 0", n)
 		}
-		big, small := db.LenBigSmall()
+		big, small := db.LenBigSmallExact()
 		if big != 0 || small != 0 {
 			t.Fatalf("empty DB LenBigSmall() = (%d,%d), want (0,0)", big, small)
 		}
@@ -2863,10 +2863,10 @@ func TestLen(t *testing.T) {
 			db.Put(fmt.Sprintf("key%04d", i), []byte("val"), 0)
 		}
 		db.AllowReads()
-		if n := db.Len(); n != int64(N) {
+		if n := db.LenExact(); n != int64(N) {
 			t.Fatalf("Len() = %d, want %d", n, N)
 		}
-		big, small := db.LenBigSmall()
+		big, small := db.LenBigSmallExact()
 		if big != 0 || small != int64(N) {
 			t.Fatalf("LenBigSmall() = (%d,%d), want (0,%d)", big, small, N)
 		}
@@ -2883,10 +2883,10 @@ func TestLen(t *testing.T) {
 			db.Put(fmt.Sprintf("big%04d", i), largeVal, 0)
 		}
 		db.AllowReads()
-		if n := db.Len(); n != int64(N) {
+		if n := db.LenExact(); n != int64(N) {
 			t.Fatalf("Len() = %d, want %d", n, N)
 		}
-		big, small := db.LenBigSmall()
+		big, small := db.LenBigSmallExact()
 		if big != int64(N) || small != 0 {
 			t.Fatalf("LenBigSmall() = (%d,%d), want (%d,0)", big, small, N)
 		}
@@ -2897,15 +2897,15 @@ func TestLen(t *testing.T) {
 		key := "mykey"
 		db.Put(key, []byte("small"), 0)
 		db.AllowReads()
-		if big, small := db.LenBigSmall(); big != 0 || small != 1 {
+		if big, small := db.LenBigSmallExact(); big != 0 || small != 1 {
 			t.Fatalf("after small put: (%d,%d), want (0,1)", big, small)
 		}
 		largeVal := make([]byte, bigLen(128))
 		db.Put(key, largeVal, 0)
-		if n := db.Len(); n != 1 {
+		if n := db.LenExact(); n != 1 {
 			t.Fatalf("Len() = %d, want 1", n)
 		}
-		big, small := db.LenBigSmall()
+		big, small := db.LenBigSmallExact()
 		if big != 1 || small != 0 {
 			t.Fatalf("after big overwrite: (%d,%d), want (1,0)", big, small)
 		}
@@ -2917,14 +2917,14 @@ func TestLen(t *testing.T) {
 		largeVal := make([]byte, bigLen(128))
 		db.Put(key, largeVal, 0)
 		db.AllowReads()
-		if big, small := db.LenBigSmall(); big != 1 || small != 0 {
+		if big, small := db.LenBigSmallExact(); big != 1 || small != 0 {
 			t.Fatalf("after big put: (%d,%d), want (1,0)", big, small)
 		}
 		db.Put(key, []byte("small"), 0)
-		if n := db.Len(); n != 1 {
+		if n := db.LenExact(); n != 1 {
 			t.Fatalf("Len() = %d, want 1", n)
 		}
-		big, small := db.LenBigSmall()
+		big, small := db.LenBigSmallExact()
 		if big != 0 || small != 1 {
 			t.Fatalf("after small overwrite: (%d,%d), want (0,1)", big, small)
 		}
@@ -2936,11 +2936,11 @@ func TestLen(t *testing.T) {
 		db.Put("b", []byte("2"), 0)
 		db.Put("c", []byte("3"), 0)
 		db.AllowReads()
-		if n := db.Len(); n != 3 {
+		if n := db.LenExact(); n != 3 {
 			t.Fatalf("Len() = %d, want 3", n)
 		}
 		db.Delete("b")
-		if n := db.Len(); n != 2 {
+		if n := db.LenExact(); n != 2 {
 			t.Fatalf("after Del: Len() = %d, want 2", n)
 		}
 	})
@@ -2950,7 +2950,7 @@ func TestLen(t *testing.T) {
 		db.Put("a", []byte("1"), 0)
 		db.Delete("nonexistent")
 		db.AllowReads()
-		if n := db.Len(); n != 1 {
+		if n := db.LenExact(); n != 1 {
 			t.Fatalf("Len() = %d, want 1", n)
 		}
 	})
@@ -2960,11 +2960,11 @@ func TestLen(t *testing.T) {
 		db.Put("a", []byte("1"), 0)
 		db.Delete("a")
 		db.AllowReads()
-		if n := db.Len(); n != 0 {
+		if n := db.LenExact(); n != 0 {
 			t.Fatalf("after first Del: Len() = %d, want 0", n)
 		}
 		db.Delete("a") // delete again
-		if n := db.Len(); n != 0 {
+		if n := db.LenExact(); n != 0 {
 			t.Fatalf("after second Del: Len() = %d, want 0", n)
 		}
 	})
@@ -2974,11 +2974,11 @@ func TestLen(t *testing.T) {
 		db.Put("a", []byte("1"), 0)
 		db.Delete("a")
 		db.AllowReads()
-		if n := db.Len(); n != 0 {
+		if n := db.LenExact(); n != 0 {
 			t.Fatalf("after Del: Len() = %d, want 0", n)
 		}
 		db.Put("a", []byte("2"), 0)
-		if n := db.Len(); n != 1 {
+		if n := db.LenExact(); n != 1 {
 			t.Fatalf("after re-Put: Len() = %d, want 1", n)
 		}
 	})
@@ -2989,14 +2989,14 @@ func TestLen(t *testing.T) {
 			db.Put(fmt.Sprintf("k%02d", i), []byte("v"), 0)
 		}
 		db.AllowReads()
-		if n := db.Len(); n != 20 {
+		if n := db.LenExact(); n != 20 {
 			t.Fatalf("Len() = %d, want 20", n)
 		}
 		db.Clear(false)
-		if n := db.Len(); n != 0 {
+		if n := db.LenExact(); n != 0 {
 			t.Fatalf("after Clear: Len() = %d, want 0", n)
 		}
-		big, small := db.LenBigSmall()
+		big, small := db.LenBigSmallExact()
 		if big != 0 || small != 0 {
 			t.Fatalf("after Clear: LenBigSmall() = (%d,%d), want (0,0)", big, small)
 		}
@@ -3023,8 +3023,8 @@ func TestLen(t *testing.T) {
 		db.Delete("key0003")
 		db.Delete("key0006")
 
-		wantLen := db.Len()
-		wantBig, wantSmall := db.LenBigSmall()
+		wantLen := db.LenExact()
+		wantBig, wantSmall := db.LenBigSmallExact()
 		db.Close()
 
 		db2, err := OpenFlexDB(dir, cfg)
@@ -3033,10 +3033,10 @@ func TestLen(t *testing.T) {
 		}
 		defer db2.Close()
 		db2.AllowReads()
-		if n := db2.Len(); n != wantLen {
+		if n := db2.LenExact(); n != wantLen {
 			t.Fatalf("after reopen: Len() = %d, want %d", n, wantLen)
 		}
-		big, small := db2.LenBigSmall()
+		big, small := db2.LenBigSmallExact()
 		if big != wantBig || small != wantSmall {
 			t.Fatalf("after reopen: LenBigSmall() = (%d,%d), want (%d,%d)", big, small, wantBig, wantSmall)
 		}
@@ -3050,14 +3050,14 @@ func TestLen(t *testing.T) {
 		}
 		db.Sync()
 		db.AllowReads()
-		if n := db.Len(); n != int64(N) {
+		if n := db.LenExact(); n != int64(N) {
 			t.Fatalf("after Sync: Len() = %d, want %d", n, N)
 		}
 		// Add more after flush
 		for i := N; i < N+20; i++ {
 			db.Put(fmt.Sprintf("key%04d", i), []byte("val"), 0)
 		}
-		if n := db.Len(); n != int64(N+20) {
+		if n := db.LenExact(); n != int64(N+20) {
 			t.Fatalf("after more puts: Len() = %d, want %d", n, N+20)
 		}
 	})
@@ -3083,7 +3083,7 @@ func TestLen(t *testing.T) {
 		}
 		// Expected: 50 original - 5 deleted + 10 new = 55
 		db.AllowReads()
-		if n := db.Len(); n != 55 {
+		if n := db.LenExact(); n != 55 {
 			t.Fatalf("mixed: Len() = %d, want 55", n)
 		}
 	})
@@ -3096,7 +3096,7 @@ func TestLen(t *testing.T) {
 		}
 		b.Commit(false)
 		db.AllowReads()
-		if n := db.Len(); n != 25 {
+		if n := db.LenExact(); n != 25 {
 			t.Fatalf("after batch: Len() = %d, want 25", n)
 		}
 
@@ -3106,7 +3106,7 @@ func TestLen(t *testing.T) {
 			b.Set(fmt.Sprintf("bk%04d", i), []byte("updated"), 0)
 		}
 		b2.Commit(false)
-		if n := db.Len(); n != 25 {
+		if n := db.LenExact(); n != 25 {
 			t.Fatalf("after overwrite batch: Len() = %d, want 25", n)
 		}
 	})
@@ -3117,13 +3117,13 @@ func TestLen(t *testing.T) {
 			db.Put(fmt.Sprintf("key%04d", i), []byte("val"), 0)
 		}
 		db.AllowReads()
-		if n := db.Len(); n != 20 {
+		if n := db.LenExact(); n != 20 {
 			t.Fatalf("Len() = %d, want 20", n)
 		}
 		// Delete range [key0005, key0014] - should delete 10 keys (0005..0014)
 		db.DeleteRange(false, "key0005", "key0014", true, true)
 		want := int64(10) // 20 - 10 = 10
-		if n := db.Len(); n != want {
+		if n := db.LenExact(); n != want {
 			t.Fatalf("after DeleteRange: Len() = %d, want %d", n, want)
 		}
 	})
@@ -3150,8 +3150,8 @@ func TestFlexDB_ZeroLengthValueEquivalence(t *testing.T) {
 		t.Fatalf("expected canonical nil slice for zero-length value, got %#v", val)
 	}
 
-	if db.Len() != 1 {
-		t.Fatalf("expected Len=1, got %d", db.Len())
+	if db.LenExact() != 1 {
+		t.Fatalf("expected Len=1, got %d", db.LenExact())
 	}
 
 	// Now actually delete it
@@ -3165,8 +3165,8 @@ func TestFlexDB_ZeroLengthValueEquivalence(t *testing.T) {
 	if found {
 		t.Fatal("deleted key should not be found")
 	}
-	if db.Len() != 0 {
-		t.Fatalf("expected Len=0, got %d", db.Len())
+	if db.LenExact() != 0 {
+		t.Fatalf("expected Len=0, got %d", db.LenExact())
 	}
 
 	_, err = db.Put("setkey2", nil, 0)
@@ -3208,8 +3208,8 @@ func TestFlexDB_ZeroLengthValueEquivalence(t *testing.T) {
 	if val != nil {
 		t.Fatalf("expected []byte{} to read back as canonical nil, got %#v", val)
 	}
-	if db.Len() != 2 {
-		t.Fatalf("expected Len=2, got %d", db.Len())
+	if db.LenExact() != 2 {
+		t.Fatalf("expected Len=2, got %d", db.LenExact())
 	}
 	if vtyp1 != vtyp0 {
 		t.Fatalf("expected vtyp1(%v) to equal vtyp0(%v)", vtyp1, vtyp0)

@@ -1799,10 +1799,11 @@ type FlexDB struct {
 
 	// (iterator support - pfSpans are embedded in Iter, no free list needed)
 
-	// Live key counters (maintained incrementally, accessed under topMutRW).
-	liveKeys      int64 // total live (non-tombstone) keys = liveBigKeys + liveSmallKeys
-	liveBigKeys   int64 // keys whose values are in VLOG (HasVPtr=true)
-	liveSmallKeys int64 // keys with inline values
+	// Live key counters, kept by the writers and the flusher (C1 to C4,
+	// NEW_LOCKING.md section 8). Atomics: Len reads them with no lock.
+	liveKeys      atomic.Int64 // total live (non-tombstone) keys = liveBigKeys + liveSmallKeys
+	liveBigKeys   atomic.Int64 // keys whose values are in VLOG (HasVPtr=true)
+	liveSmallKeys atomic.Int64 // keys with inline values
 
 }
 
@@ -1835,19 +1836,19 @@ func (db *FlexDB) adjustKeyCounters(oldState, newState keyState) {
 	// Atomic: concurrent writers and the flush's installs both count.
 	switch oldState {
 	case ksLiveSmall:
-		atomic.AddInt64(&db.liveSmallKeys, -1)
-		atomic.AddInt64(&db.liveKeys, -1)
+		db.liveSmallKeys.Add(-1)
+		db.liveKeys.Add(-1)
 	case ksLiveBig:
-		atomic.AddInt64(&db.liveBigKeys, -1)
-		atomic.AddInt64(&db.liveKeys, -1)
+		db.liveBigKeys.Add(-1)
+		db.liveKeys.Add(-1)
 	}
 	switch newState {
 	case ksLiveSmall:
-		atomic.AddInt64(&db.liveSmallKeys, 1)
-		atomic.AddInt64(&db.liveKeys, 1)
+		db.liveSmallKeys.Add(1)
+		db.liveKeys.Add(1)
 	case ksLiveBig:
-		atomic.AddInt64(&db.liveBigKeys, 1)
-		atomic.AddInt64(&db.liveKeys, 1)
+		db.liveBigKeys.Add(1)
+		db.liveKeys.Add(1)
 	}
 }
 
@@ -1944,26 +1945,61 @@ func (db *FlexDB) lookupOldBelowActive(key string, nh *memSparseIndexTreeHandler
 	return kv, ok
 }
 
-// Len returns the total number of live (non-tombstone) keys in the database.
-// O(1) - reads a pre-maintained counter.
-// Goroutine safe.
-func (db *FlexDB) Len() int64 {
+// LenApprox returns an estimate of the number of live (non-tombstone)
+// keys in the database: never below the true count, and over it by at
+// most the keys overwritten or deleted since the last flush whose older
+// version is below the active memtable (a write does not look below it;
+// the flush settles the count). Exact after a flush with no writes since.
+// O(1): it reads the counters with no lock, so it never waits for a
+// writer. LenExact gives the exact count. Goroutine safe.
+func (db *FlexDB) LenApprox() int64 {
 	db.requireReadsAllowed()
-	w := db.topMutRW.lockStopWriters()
-	v, _, _ := db.liveCounts()
-	db.topMutRW.unlockStopWriters(w)
-	return v
+	live, _, _ := db.liveEstimate()
+	return live
 }
 
-// LenBigSmall returns the live key count partitioned by storage location.
+// LenApproxBigSmall returns LenApprox's estimate partitioned by storage
+// location.
 // big: keys whose values are stored in the VLOG (> 64 bytes).
 // small: keys whose values are stored inline.
-// O(1) - reads pre-maintained counters.
+// O(1), with no lock. Goroutine safe.
+func (db *FlexDB) LenApproxBigSmall() (big int64, small int64) {
+	db.requireReadsAllowed()
+	_, big, small = db.liveEstimate()
+	return
+}
+
+// liveEstimate is the live counts as LenApprox estimates them: the
+// stored counters, without the pending corrections (liveCounts), read
+// with no lock. The three are not read at one instant: under concurrent
+// writes live may differ from big+small by the writes in flight.
+func (db *FlexDB) liveEstimate() (live, big, small int64) {
+	return db.liveKeys.Load(), db.liveBigKeys.Load(), db.liveSmallKeys.Load()
+}
+
+// LenExact returns the exact number of live (non-tombstone) keys in the
+// database. It stops the writers to read the counters and their pending
+// corrections together, so it waits for writes in flight (a large Batch,
+// an open WriteTx), and writers wait for it; the corrections may need
+// lookups in the lower layer. LenApprox estimates with no wait.
 // Goroutine safe.
-func (db *FlexDB) LenBigSmall() (big int64, small int64) {
+func (db *FlexDB) LenExact() int64 {
+	live, _, _ := db.liveCountsStopped()
+	return live
+}
+
+// LenBigSmallExact returns LenExact's count partitioned by storage
+// location (see LenApproxBigSmall). Goroutine safe.
+func (db *FlexDB) LenBigSmallExact() (big int64, small int64) {
+	_, big, small = db.liveCountsStopped()
+	return
+}
+
+// liveCountsStopped is liveCounts with the writers stopped.
+func (db *FlexDB) liveCountsStopped() (live, big, small int64) {
 	db.requireReadsAllowed()
 	w := db.topMutRW.lockStopWriters()
-	_, big, small = db.liveCounts()
+	live, big, small = db.liveCounts()
 	db.topMutRW.unlockStopWriters(w)
 	return
 }
@@ -1972,9 +2008,9 @@ func (db *FlexDB) LenBigSmall() (big int64, small int64) {
 // append-only bulk memtable. Caller holds topMutRW.Lock().
 func (db *FlexDB) reconcileBulkInitialCountsLocked(m *memtable) {
 	if m.bulk.count == 0 {
-		db.liveKeys = 0
-		db.liveSmallKeys = 0
-		db.liveBigKeys = 0
+		db.liveKeys.Store(0)
+		db.liveSmallKeys.Store(0)
+		db.liveBigKeys.Store(0)
 		m.bulk.dirty = false
 		return
 	}
@@ -1991,9 +2027,9 @@ func (db *FlexDB) reconcileBulkInitialCountsLocked(m *memtable) {
 			small++
 		}
 	}
-	db.liveBigKeys = big
-	db.liveSmallKeys = small
-	db.liveKeys = big + small
+	db.liveBigKeys.Store(big)
+	db.liveSmallKeys.Store(small)
+	db.liveKeys.Store(big + small)
 	m.bulk.dirty = false
 }
 
@@ -2068,9 +2104,9 @@ func (db *FlexDB) recomputeKeyCountsLocked() {
 		leaf = leaf.next
 	}
 
-	db.liveKeys = big + small
-	db.liveBigKeys = big
-	db.liveSmallKeys = small
+	db.liveKeys.Store(big + small)
+	db.liveBigKeys.Store(big)
+	db.liveSmallKeys.Store(small)
 }
 
 // OpenFlexDB opens or creates a FlexDB at the given directory path.
@@ -2286,9 +2322,9 @@ func openFlexEngine(path string, cfg Config, fs vfs.FS, passive bool) (*FlexDB, 
 
 	// Restore live key counters before replay. If recovery applies WAL records,
 	// it recomputes these counters from the recovered FlexSpace.
-	db.liveKeys = ff.tree.liveKeys
-	db.liveBigKeys = ff.tree.liveBigKeys
-	db.liveSmallKeys = ff.tree.liveSmallKeys
+	db.liveKeys.Store(ff.tree.liveKeys)
+	db.liveBigKeys.Store(ff.tree.liveBigKeys)
+	db.liveSmallKeys.Store(ff.tree.liveSmallKeys)
 
 	// Recovery or fresh DB.
 	ffSize := ff.Size()
@@ -2693,9 +2729,9 @@ func (db *FlexDB) persistCounters() {
 	// Atomic loads: the flusher calls this beside running writers. What it
 	// stores is exact only when the caller has everyone held out (Close,
 	// Sync); a recovery recounts.
-	db.ff.tree.liveKeys = atomic.LoadInt64(&db.liveKeys)
-	db.ff.tree.liveBigKeys = atomic.LoadInt64(&db.liveBigKeys)
-	db.ff.tree.liveSmallKeys = atomic.LoadInt64(&db.liveSmallKeys)
+	db.ff.tree.liveKeys = db.liveKeys.Load()
+	db.ff.tree.liveBigKeys = db.liveBigKeys.Load()
+	db.ff.tree.liveSmallKeys = db.liveSmallKeys.Load()
 }
 
 // finalMetrics builds a Metrics snapshot after the final sync in Close().
@@ -5588,9 +5624,9 @@ func (db *FlexDB) writeLockHeldDeleteAll() error {
 	db.autoVacuumNextCheck.Store(0)
 	db.autoVacuumNextDeferred.Store(db.autoVacuumDeferred.Load() + autoVacuumDeferredStep)
 	db.mt.resetPendingKeyStatesLocked()
-	db.liveKeys = 0
-	db.liveBigKeys = 0
-	db.liveSmallKeys = 0
+	db.liveKeys.Store(0)
+	db.liveBigKeys.Store(0)
+	db.liveSmallKeys.Store(0)
 	db.persistCounters()
 	db.ff.SyncCheckpoint()
 

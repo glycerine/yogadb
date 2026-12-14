@@ -113,7 +113,7 @@ func TestMergeFromDatabaseHigherHLCAndTombstoneWins(t *testing.T) {
 	mustGet(t, dst, "b", "src-b")
 	mustNotGet(t, dst, "c")
 	mustGet(t, dst, "d", "src-d")
-	if got := dst.Len(); got != 3 {
+	if got := dst.LenExact(); got != 3 {
 		t.Fatalf("Len() = %d, want 3", got)
 	}
 	mustCheckIntegrity(t, dst)

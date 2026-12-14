@@ -27,8 +27,10 @@ type ReadOnlyDB interface {
 	Descend(pivot string, callback func(key string, value []byte, vtyp uint64, hlc HLC) bool)
 	AscendRange(greaterOrEqual, lessThan string, callback func(key string, value []byte, vtyp uint64, hlc HLC) bool)
 	DescendRange(lessOrEqual, greaterThan string, callback func(key string, value []byte, vtyp uint64, hlc HLC) bool)
-	Len() int64
-	LenBigSmall() (big, small int64)
+	LenApprox() int64
+	LenApproxBigSmall() (big, small int64)
+	LenExact() int64
+	LenBigSmallExact() (big, small int64)
 }
 
 // WritableDB extends ReadOnlyDB with mutation methods. Passed to
@@ -358,9 +360,9 @@ func (tx *WriteTx) rollbackOpen() error {
 		return nil
 	}
 	db.mt.clearData(x)
-	db.liveKeys = tx.beginLiveKeys
-	db.liveBigKeys = tx.beginBigKeys
-	db.liveSmallKeys = tx.beginSmallKeys
+	db.liveKeys.Store(tx.beginLiveKeys)
+	db.liveBigKeys.Store(tx.beginBigKeys)
+	db.liveSmallKeys.Store(tx.beginSmallKeys)
 	atomic.StoreInt64(&db.autoVacuumDeletedBytes, tx.beginAutoDel)
 	atomic.StoreInt64(&db.autoVacuumVLOGDeletedBytes, tx.beginAutoVLOG)
 	tx.walTxnBegun = false
@@ -377,9 +379,9 @@ func (tx *WriteTx) resetRollbackBaseline() {
 	if tx.db.snap != nil {
 		tx.snapshotBaseline = tx.db.snapshotSavepoint()
 	}
-	tx.beginLiveKeys = tx.db.liveKeys
-	tx.beginBigKeys = tx.db.liveBigKeys
-	tx.beginSmallKeys = tx.db.liveSmallKeys
+	tx.beginLiveKeys = tx.db.liveKeys.Load()
+	tx.beginBigKeys = tx.db.liveBigKeys.Load()
+	tx.beginSmallKeys = tx.db.liveSmallKeys.Load()
 	tx.beginAutoDel = atomic.LoadInt64(&tx.db.autoVacuumDeletedBytes)
 	tx.beginAutoVLOG = atomic.LoadInt64(&tx.db.autoVacuumVLOGDeletedBytes)
 }
@@ -531,8 +533,21 @@ func (tx *WriteTx) NewIter() *Iter {
 	return tx.newIter(x)
 }
 
-// Len returns the total number of live keys in the database.
-func (tx *WriteTx) Len() int64 {
+// LenApprox returns an estimate of the number of live keys in the
+// database, the transaction's writes included, as FlexDB.LenApprox does:
+// never below the true count.
+func (tx *WriteTx) LenApprox() int64 {
+	if err := tx.checkOpen(); err != nil {
+		panic(err)
+	}
+	tx.db.requireReadsAllowed()
+	live, _, _ := tx.db.liveEstimate()
+	return live
+}
+
+// LenExact returns the exact number of live keys, the transaction's
+// writes included.
+func (tx *WriteTx) LenExact() int64 {
 	if err := tx.checkOpen(); err != nil {
 		panic(err)
 	}
@@ -541,8 +556,19 @@ func (tx *WriteTx) Len() int64 {
 	return live
 }
 
-// LenBigSmall returns live key counts partitioned by storage (VLOG vs inline).
-func (tx *WriteTx) LenBigSmall() (big, small int64) {
+// LenApproxBigSmall returns LenApprox's estimate partitioned by storage
+// (VLOG vs inline).
+func (tx *WriteTx) LenApproxBigSmall() (big, small int64) {
+	if err := tx.checkOpen(); err != nil {
+		panic(err)
+	}
+	tx.db.requireReadsAllowed()
+	_, big, small = tx.db.liveEstimate()
+	return
+}
+
+// LenBigSmallExact returns LenExact's count partitioned by storage.
+func (tx *WriteTx) LenBigSmallExact() (big, small int64) {
 	if err := tx.checkOpen(); err != nil {
 		panic(err)
 	}
@@ -820,12 +846,28 @@ func (roTx *ReadOnlyTx) NewIter() *Iter {
 	return roTx.newIter(x)
 }
 
-// Len returns the total number of live keys in the database.
-// See also LenBigSmall to get the count partitioned by
+// LenApprox returns an estimate of the number of live keys in the
+// database, as FlexDB.LenApprox does: now, not at the View's snapshot,
+// never below the true count, and with no lock, so it never waits for a
+// writer. See also LenApproxBigSmall to get the count partitioned by
 // the size class (small inline, large in the VLOG).
-func (roTx *ReadOnlyTx) Len() int64 {
+func (roTx *ReadOnlyTx) LenApprox() int64 {
+	live, _, _ := roTx.db.liveEstimate()
+	return live
+}
+
+// LenExact returns the exact number of live keys now (not at the View's
+// snapshot). It stops the writers for the count, so it waits for writes
+// in flight, an open WriteTx included.
+func (roTx *ReadOnlyTx) LenExact() int64 {
 	live, _, _ := roTx.liveCounts()
 	return live
+}
+
+// LenBigSmallExact returns LenExact's count partitioned by size class.
+func (roTx *ReadOnlyTx) LenBigSmallExact() (big, small int64) {
+	_, big, small = roTx.liveCounts()
+	return
 }
 
 // liveCounts counts as it is now, not at the View's snapshot: the
@@ -848,8 +890,8 @@ func (roTx *ReadOnlyTx) liveCounts() (live, big, small int64) {
 // class. The returned count big counts the keys in VLOG,
 // while small gives the number of keys with inline values.
 // See also Len to get the total directly.
-func (roTx *ReadOnlyTx) LenBigSmall() (big, small int64) {
-	_, big, small = roTx.liveCounts()
+func (roTx *ReadOnlyTx) LenApproxBigSmall() (big, small int64) {
+	_, big, small = roTx.db.liveEstimate()
 	return
 }
 
@@ -1042,9 +1084,9 @@ func (db *FlexDB) beginWriteTxLocked(managedByUpdate bool) (*WriteTx, error) {
 		txBase:          txBase{db: db, S: hlcLatest},
 		x:               true,
 		managedByUpdate: managedByUpdate,
-		beginLiveKeys:   db.liveKeys,
-		beginBigKeys:    db.liveBigKeys,
-		beginSmallKeys:  db.liveSmallKeys,
+		beginLiveKeys:   db.liveKeys.Load(),
+		beginBigKeys:    db.liveBigKeys.Load(),
+		beginSmallKeys:  db.liveSmallKeys.Load(),
 		beginAutoDel:    atomic.LoadInt64(&db.autoVacuumDeletedBytes),
 		beginAutoVLOG:   atomic.LoadInt64(&db.autoVacuumVLOGDeletedBytes),
 	}

@@ -22,8 +22,8 @@ func FirstDiff(dbA, dbB *FlexDB) string {
 		return ""
 	}
 
-	nA := dbA.Len()
-	nB := dbB.Len()
+	nA := dbA.LenExact()
+	nB := dbB.LenExact()
 	smaller := min(nA, nB)
 
 	if nA == 0 && nB == 0 {

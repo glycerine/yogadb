@@ -231,7 +231,7 @@ func (db *FlexDB) pendingCorrection(m *memtable) (d keyCountDelta) {
 func (db *FlexDB) liveCounts() (live, big, small int64) {
 	a := db.pendingCorrection(db.mt)
 	f := db.pendingCorrection(db.frozen)
-	return db.liveKeys + a.live + f.live, db.liveBigKeys + a.big + f.big, db.liveSmallKeys + a.small + f.small
+	return db.liveKeys.Load() + a.live + f.live, db.liveBigKeys.Load() + a.big + f.big, db.liveSmallKeys.Load() + a.small + f.small
 }
 
 func (db *FlexDB) liveCountsTotal() int64 {

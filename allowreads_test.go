@@ -183,7 +183,7 @@ func TestAllowReadsMaterializesBulkInitialData(t *testing.T) {
 
 	db.AllowReads()
 
-	if got := db.Len(); got != 100 {
+	if got := db.LenExact(); got != 100 {
 		t.Fatalf("Len() = %d, want 100", got)
 	}
 	for _, k := range []string{"key000", "key050", "key099"} {

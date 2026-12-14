@@ -177,8 +177,8 @@ func newMergeOutputBuilder(db *FlexDB, tree *FlexTree, appendOffset uint64, stat
 		stats:        stats,
 		appendOffset: appendOffset,
 		page:         make([]KV, 0, 128),
-		liveBig:      db.liveBigKeys,
-		liveSmall:    db.liveSmallKeys,
+		liveBig:      db.liveBigKeys.Load(),
+		liveSmall:    db.liveSmallKeys.Load(),
 	}
 }
 
@@ -457,9 +457,9 @@ func (db *FlexDB) resetBlockManagerFromTreeLocked() {
 
 func (db *FlexDB) installMergedTreeLocked(newTree *FlexTree, appendEnd uint64, stats *MergeStats) error {
 	db.ff.tree = newTree
-	db.liveBigKeys = stats.ResultLiveBigKeys
-	db.liveSmallKeys = stats.ResultLiveSmallKeys
-	db.liveKeys = stats.ResultLiveKeys
+	db.liveBigKeys.Store(stats.ResultLiveBigKeys)
+	db.liveSmallKeys.Store(stats.ResultLiveSmallKeys)
+	db.liveKeys.Store(stats.ResultLiveKeys)
 	db.cache.destroyAll()
 
 	if err := db.ff.fdKV128blocks.Truncate(int64(appendEnd)); err != nil {

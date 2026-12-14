@@ -92,7 +92,7 @@ func TestSharedWAL_ReplayMatchesMemtable(t *testing.T) {
 				panicOn(err)
 				want[i] = state{string(v), found}
 			}
-			wantLen := db.Len()
+			wantLen := db.LenExact()
 			panicOn(db.flushMemWal())
 
 			crashed := fs.CrashClone(vfs.CrashCloneCfg{UnsyncedDataPercent: 100, RNG: rand.New(rand.NewPCG(1, 2))})
@@ -108,7 +108,7 @@ func TestSharedWAL_ReplayMatchesMemtable(t *testing.T) {
 					t.Fatalf("key %s: replay gave (%q, %v), the memtable had (%q, %v)", k, v, found, want[i].val, want[i].found)
 				}
 			}
-			if got := db2.Len(); got != wantLen {
+			if got := db2.LenExact(); got != wantLen {
 				t.Fatalf("Len after replay = %d, want %d", got, wantLen)
 			}
 			db2.Close()

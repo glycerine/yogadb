@@ -548,7 +548,7 @@ func verifyBulkLoadFuzzOracle(t *testing.T, db *FlexDB, want map[string]bulkLoad
 			t.Fatalf("Get(%q) value len=%d, want len=%d", key, len(got), len(rec.value))
 		}
 	}
-	if got := db.Len(); got != int64(live) {
+	if got := db.LenExact(); got != int64(live) {
 		t.Fatalf("Len()=%d, want %d", got, live)
 	}
 	if errs := db.CheckIntegrity(); len(errs) > 0 {

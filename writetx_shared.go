@@ -119,9 +119,9 @@ func (db *FlexDB) beginSharedTx(managedByUpdate bool) (*WriteTx, error) {
 		x:               false,
 		shared:          true,
 		managedByUpdate: managedByUpdate,
-		beginLiveKeys:   db.liveKeys,
-		beginBigKeys:    db.liveBigKeys,
-		beginSmallKeys:  db.liveSmallKeys,
+		beginLiveKeys:   db.liveKeys.Load(),
+		beginBigKeys:    db.liveBigKeys.Load(),
+		beginSmallKeys:  db.liveSmallKeys.Load(),
 		beginAutoDel:    atomic.LoadInt64(&db.autoVacuumDeletedBytes),
 		beginAutoVLOG:   atomic.LoadInt64(&db.autoVacuumVLOGDeletedBytes),
 	}
@@ -225,9 +225,9 @@ func (tx *WriteTx) rollbackShared() error {
 	old.immutable.Store(true)
 	db.spare, db.spareDropE = old, db.mvcc.epoch.Load()
 
-	db.liveKeys = tx.beginLiveKeys
-	db.liveBigKeys = tx.beginBigKeys
-	db.liveSmallKeys = tx.beginSmallKeys
+	db.liveKeys.Store(tx.beginLiveKeys)
+	db.liveBigKeys.Store(tx.beginBigKeys)
+	db.liveSmallKeys.Store(tx.beginSmallKeys)
 	atomic.StoreInt64(&db.autoVacuumDeletedBytes, tx.beginAutoDel)
 	atomic.StoreInt64(&db.autoVacuumVLOGDeletedBytes, tx.beginAutoVLOG)
 	tx.walTxnBegun = false

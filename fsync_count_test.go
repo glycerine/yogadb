@@ -83,7 +83,7 @@ func TestAllowReadsFsyncCountAfter100MBBulkLoad(t *testing.T) {
 	if m.TotalFsyncs != 5+m.FlexTreePagesGrowths {
 		t.Fatalf("TotalFsyncs = %d, want %d; metrics: %s", m.TotalFsyncs, 5+m.FlexTreePagesGrowths, m)
 	}
-	if got := uint64(db.Len()); got != count {
+	if got := uint64(db.LenExact()); got != count {
 		t.Fatalf("Len() = %d, want %d", got, count)
 	}
 }

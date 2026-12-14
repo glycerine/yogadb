@@ -143,7 +143,7 @@ Three counters, all atomic, none on a fast path:
 | Put, Delete | for a large value, first one read stripe for the VLOG append and its fsync, released; then one write stripe; then `shardMu[h(key)]` | the write stripe for the MEMWAL append and the insert; the shard for the same |
 | Merge | one write stripe, one read stripe, `shardMu[h(key)]` | the shard for the read, the callback, the append and the insert |
 | Get, exact Find | one read stripe, then `shardMu[h(key)]` if that sub-table is non-empty | the Get; the shard only for the table lookup |
-| Ordered Find, `Len`, `LenBigSmall`, metrics | `viewTurn`, `writeMu`, write-stripe sweep, one read stripe | the operation |
+| Ordered Find, `LenExact`, `LenBigSmallExact`, metrics (`LenApprox` takes no lock) | `viewTurn`, `writeMu`, write-stripe sweep, one read stripe | the operation |
 | Writing out a full MEMWAL buffer | `viewTurn`, `writeMu`, write-stripe sweep | the write |
 | View, `BeginView`…`Close` | `viewTurn` (pass through), `viewMu`; the first View in also takes `flushMu`, `writeMu` and a write-stripe sweep on behalf of the group | the group's locks until the last View leaves |
 | Rotate (flusher only) | `flushMu`, `writeMu`, write-stripe sweep, read-stripe sweep | the swap; the outgoing MEMWAL is fsynced after the write-stripe sweep |

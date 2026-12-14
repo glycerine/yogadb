@@ -190,7 +190,7 @@ func TestSharedTxClearTombstones(t *testing.T) {
 		for _, k := range []string{"a", "b", "c", "d"} {
 			mustTxMiss(t, rw, k)
 		}
-		if n := rw.Len(); n != 0 {
+		if n := rw.LenExact(); n != 0 {
 			return fmt.Errorf("after Clear(true) the transaction counts %d keys", n)
 		}
 		return stop
@@ -201,7 +201,7 @@ func TestSharedTxClearTombstones(t *testing.T) {
 	for _, k := range []string{"a", "b", "c", "d"} {
 		mustGet(t, db, k, "v")
 	}
-	if n := db.Len(); n != 4 {
+	if n := db.LenExact(); n != 4 {
 		t.Fatalf("after the rollback, Len = %d, want 4", n)
 	}
 	panicOn(db.Update(func(rw *WriteTx) error {

@@ -533,7 +533,9 @@ func (db *FlexDB) reloadInstalled(st snapshotState, next *FlexDB) error {
 	db.mt.memWalWriteOffset = memWalHeaderSize
 	db.mt.memWalBuf = db.mt.memWalBuf[:0]
 	db.keyBloom, db.keyBloomComplete = next.keyBloom, next.keyBloomComplete
-	db.liveKeys, db.liveBigKeys, db.liveSmallKeys = next.liveKeys, next.liveBigKeys, next.liveSmallKeys
+	db.liveKeys.Store(next.liveKeys.Load())
+	db.liveBigKeys.Store(next.liveBigKeys.Load())
+	db.liveSmallKeys.Store(next.liveSmallKeys.Load())
 	if st.Phase == "applied" {
 		atomic.AddInt64(&db.LogicalBytesWritten, max(0, next.ff.tree.totalLogicalBytesWrit-db.totalLogicalBytesWrit()))
 	}

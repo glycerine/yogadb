@@ -261,7 +261,9 @@ func (db *FlexDB) snapshotClearAll() error {
 	db.tree = memSparseIndexTreeCreate()
 	db.mt.empty.Store(true)
 	db.mt.resetPendingKeyStatesLocked()
-	db.liveBigKeys, db.liveSmallKeys, db.liveKeys = 0, 0, 0
+	db.liveBigKeys.Store(0)
+	db.liveSmallKeys.Store(0)
+	db.liveKeys.Store(0)
 	atomic.StoreInt64(&db.autoVacuumDeletedBytes, 0)
 	atomic.StoreInt64(&db.autoVacuumVLOGDeletedBytes, 0)
 	db.hlc.CreateSendOrLocalEvent()
@@ -409,9 +411,9 @@ func (db *FlexDB) snapshotMerge(src *FlexDB, c mergeCursor, opts MergeOptions) (
 		db.restoreSnapshotRoot(saved)
 		return nil, fmt.Errorf("snapshot merge: %w", err)
 	}
-	stats.ResultLiveBigKeys = db.liveBigKeys
-	stats.ResultLiveSmallKeys = db.liveSmallKeys
-	stats.ResultLiveKeys = db.liveKeys
+	stats.ResultLiveBigKeys = db.liveBigKeys.Load()
+	stats.ResultLiveSmallKeys = db.liveSmallKeys.Load()
+	stats.ResultLiveKeys = db.liveKeys.Load()
 	stats.MaxMergedResultHLC = db.hlc.Aload()
 	return stats, nil
 }
@@ -456,7 +458,7 @@ func (db *FlexDB) checkSnapshotOverlay() error {
 			small++
 		}
 	}
-	if big != db.liveBigKeys || small != db.liveSmallKeys {
+	if big != db.liveBigKeys.Load() || small != db.liveSmallKeys.Load() {
 		return errors.New("snapshot key counts do not match the merged view")
 	}
 	return nil

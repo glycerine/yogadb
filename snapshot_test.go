@@ -249,8 +249,8 @@ func TestSnapshotResetRangeAndMerge(t *testing.T) {
 	snapRequire(t, recv.InjestSnapshotWAL(p))
 	snapAssert(t, recv, "z", large, 12, final)
 	snapAssert(t, recv, "a", nil, 0, 0)
-	if recv.Len() != 1 {
-		t.Fatal(recv.Len())
+	if recv.LenExact() != 1 {
+		t.Fatal(recv.LenExact())
 	}
 }
 

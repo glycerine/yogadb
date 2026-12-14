@@ -468,8 +468,8 @@ func (h *apiFuzzHarness) expectBeforeAllowReadsPanics() {
 		func() { _, _, _, _, _ = h.db.Get(apiFuzzKey(h.rng.Intn(apiFuzzKeyCount))) },
 		func() { _, _ = h.db.GetKV(apiFuzzKey(h.rng.Intn(apiFuzzKeyCount))) },
 		func() { _, _, _ = h.db.Find(Exact, apiFuzzKey(h.rng.Intn(apiFuzzKeyCount))) },
-		func() { _ = h.db.Len() },
-		func() { _, _ = h.db.LenBigSmall() },
+		func() { _ = h.db.LenApprox() },
+		func() { _, _ = h.db.LenApproxBigSmall() },
 		func() { _, _ = h.db.Put(apiFuzzKey(h.rng.Intn(apiFuzzKeyCount)), []byte("x"), 0) },
 		func() { _ = h.db.Delete(apiFuzzKey(h.rng.Intn(apiFuzzKeyCount))) },
 		func() { _, _, _ = h.db.DeleteRange(true, apiFuzzKey(0), apiFuzzKey(3), true, true) },
@@ -1071,14 +1071,14 @@ func (h *apiFuzzHarness) exerciseWriteTxReaders(tx *WriteTx, model *apiFuzzModel
 	if !slicesEqualString(gotKeys, wantKeys) {
 		h.t.Fatalf("tx iterator keys=%v want %v", gotKeys, wantKeys)
 	}
-	if tx.Len() != int64(model.Len()) {
-		gotBig, gotSmall := tx.LenBigSmall()
+	if tx.LenExact() != int64(model.Len()) {
+		gotBig, gotSmall := tx.LenBigSmallExact()
 		wantBig, wantSmall := apiFuzzBigSmall(model)
 		h.t.Fatalf("tx.Len=%d want %d; LenBigSmall=(%d,%d) want (%d,%d); iterator keys=%v model keys=%v",
-			tx.Len(), model.Len(), gotBig, gotSmall, wantBig, wantSmall, gotKeys, wantKeys)
+			tx.LenExact(), model.Len(), gotBig, gotSmall, wantBig, wantSmall, gotKeys, wantKeys)
 	}
 	big, small := apiFuzzBigSmall(model)
-	gotBig, gotSmall := tx.LenBigSmall()
+	gotBig, gotSmall := tx.LenBigSmallExact()
 	if gotBig != big || gotSmall != small {
 		h.t.Fatalf("tx.LenBigSmall=(%d,%d) want (%d,%d)", gotBig, gotSmall, big, small)
 	}
@@ -1161,11 +1161,11 @@ func (h *apiFuzzHarness) expectRODescendRange(ro *ReadOnlyTx, model *apiFuzzMode
 
 func (h *apiFuzzHarness) exerciseView() {
 	err := h.db.View(func(ro *ReadOnlyTx) error {
-		if ro.Len() != int64(h.model.Len()) {
-			h.t.Fatalf("ro.Len=%d want %d", ro.Len(), h.model.Len())
+		if ro.LenExact() != int64(h.model.Len()) {
+			h.t.Fatalf("ro.Len=%d want %d", ro.LenExact(), h.model.Len())
 		}
 		big, small := apiFuzzBigSmall(h.model)
-		gotBig, gotSmall := ro.LenBigSmall()
+		gotBig, gotSmall := ro.LenBigSmallExact()
 		if gotBig != big || gotSmall != small {
 			h.t.Fatalf("ro.LenBigSmall=(%d,%d) want (%d,%d)", gotBig, gotSmall, big, small)
 		}
@@ -1499,11 +1499,11 @@ func apiFuzzVerifyModel(t *testing.T, db *FlexDB, model *apiFuzzModel, phase str
 				phase, key, len(got), gotVtyp, len(want.value), want.vtyp)
 		}
 	}
-	if got := db.Len(); got != int64(model.Len()) {
+	if got := db.LenExact(); got != int64(model.Len()) {
 		t.Fatalf("%s Len=%d want %d; iterator keys=%v model keys=%v", phase, got, model.Len(), gotKeys, wantKeys)
 	}
 	wantBig, wantSmall := apiFuzzBigSmall(model)
-	gotBig, gotSmall := db.LenBigSmall()
+	gotBig, gotSmall := db.LenBigSmallExact()
 	if gotBig != wantBig || gotSmall != wantSmall {
 		t.Fatalf("%s LenBigSmall=(%d,%d) want (%d,%d); iterator keys=%v model keys=%v",
 			phase, gotBig, gotSmall, wantBig, wantSmall, gotKeys, wantKeys)

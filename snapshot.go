@@ -376,7 +376,9 @@ func (db *FlexDB) restoreSnapshotRoot(r snapshotRoot) {
 		db.tree = s.baseTree
 	}
 	db.mt.resetPendingKeyStatesLocked() // the counters below are exact
-	db.liveBigKeys, db.liveSmallKeys, db.liveKeys = r.Big, r.Small, r.Big+r.Small
+	db.liveBigKeys.Store(r.Big)
+	db.liveSmallKeys.Store(r.Small)
+	db.liveKeys.Store(r.Big + r.Small)
 	atomic.StoreInt64(&db.LogicalBytesWritten, r.Logical-db.totalLogicalBase)
 	atomic.StoreInt64(&db.autoVacuumDeletedBytes, r.AutoDeleted)
 	atomic.StoreInt64(&db.autoVacuumVLOGDeletedBytes, r.AutoVLOG)
@@ -395,8 +397,8 @@ func (db *FlexDB) forceSnapshot() error {
 	r.Pages = s.idx.pages.length()
 	r.Changes = s.changes.length()
 	r.Values = s.values.length()
-	r.Big = db.liveBigKeys
-	r.Small = db.liveSmallKeys
+	r.Big = db.liveBigKeys.Load()
+	r.Small = db.liveSmallKeys.Load()
 	r.Clock = db.hlc.Aload()
 	r.Physical = db.totalPhysicalBytesWrit()
 	r.Logical = db.totalLogicalBytesWrit()
@@ -427,8 +429,8 @@ func (db *FlexDB) forceSnapshot() error {
 
 func (db *FlexDB) snapshotSavepoint() snapshotRoot {
 	r := db.snap.root
-	r.Big = db.liveBigKeys
-	r.Small = db.liveSmallKeys
+	r.Big = db.liveBigKeys.Load()
+	r.Small = db.liveSmallKeys.Load()
 	r.Physical = db.totalPhysicalBytesWrit()
 	r.Logical = db.totalLogicalBytesWrit()
 	r.AutoDeleted = atomic.LoadInt64(&db.autoVacuumDeletedBytes)

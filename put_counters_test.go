@@ -68,7 +68,7 @@ func TestPutDoesNoFlexSpaceReadsForKeyCounters(t *testing.T) {
 		}
 	}
 	want := int64(len(keys) - deletes)
-	if got := db.Len(); got != want {
+	if got := db.LenExact(); got != want {
 		t.Fatalf("Len() = %d, want %d", got, want)
 	}
 }
@@ -100,16 +100,16 @@ func bruteCounts(db *FlexDB) (live, big, small int64) {
 func checkCounts(t *testing.T, db *FlexDB, when string) {
 	t.Helper()
 	live, big, small := bruteCounts(db)
-	if got := db.Len(); got != live {
+	if got := db.LenExact(); got != live {
 		t.Fatalf("%s: Len()=%d, brute=%d", when, got, live)
 	}
-	gb, gs := db.LenBigSmall()
+	gb, gs := db.LenBigSmallExact()
 	if gb != big || gs != small {
 		t.Fatalf("%s: LenBigSmall()=(%d,%d), brute=(%d,%d)", when, gb, gs, big, small)
 	}
 	db.View(func(ro *ReadOnlyTx) error {
-		if ro.Len() != live {
-			t.Fatalf("%s: ro.Len()=%d, brute=%d", when, ro.Len(), live)
+		if ro.LenExact() != live {
+			t.Fatalf("%s: ro.LenExact()=%d, brute=%d", when, ro.LenExact(), live)
 		}
 		return nil
 	})
@@ -178,7 +178,7 @@ func TestKeyCountersExactAcrossTransitions(t *testing.T) {
 	checkCounts(t, db, "after second sync")
 
 	// A rolled-back write transaction must leave counters unchanged.
-	before := db.Len()
+	before := db.LenExact()
 	errRollback := errors.New("rollback")
 	err = db.Update(func(tx *WriteTx) error {
 		for i := 1; i < n; i += 7 {
@@ -196,7 +196,7 @@ func TestKeyCountersExactAcrossTransitions(t *testing.T) {
 	if !errors.Is(err, errRollback) {
 		t.Fatalf("Update err = %v", err)
 	}
-	if got := db.Len(); got != before {
+	if got := db.LenExact(); got != before {
 		t.Fatalf("after rollback Len()=%d, want %d", got, before)
 	}
 	checkCounts(t, db, "after rollback")
@@ -239,12 +239,12 @@ func TestKeyCountersConcurrentReaders(t *testing.T) {
 					return
 				default:
 				}
-				if got := db.Len(); got != n {
+				if got := db.LenExact(); got != n {
 					t.Errorf("Len()=%d, want %d", got, n)
 					return
 				}
 				db.View(func(ro *ReadOnlyTx) error {
-					if b, s := ro.LenBigSmall(); b+s != n {
+					if b, s := ro.LenBigSmallExact(); b+s != n {
 						t.Errorf("LenBigSmall sum=%d, want %d", b+s, n)
 					}
 					return nil
@@ -327,7 +327,7 @@ func TestFlushAppliesDeferredCountsWithoutLookupPass(t *testing.T) {
 	}
 	testHookPendingLookup = nil
 	checkCounts(t, db, "after flush")
-	if got, want := db.Len(), int64(len(keys)-150-1); got != want {
+	if got, want := db.LenExact(), int64(len(keys)-150-1); got != want {
 		t.Fatalf("Len() = %d, want %d", got, want)
 	}
 }

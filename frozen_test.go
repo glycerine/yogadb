@@ -77,10 +77,10 @@ func frozenVerify(t *testing.T, db *FlexDB, model frozenModel, gone []string, ph
 		}
 	}
 
-	if got := db.Len(); got != int64(len(model)) {
+	if got := db.LenExact(); got != int64(len(model)) {
 		t.Fatalf("%s: Len = %d, want %d", phase, got, len(model))
 	}
-	if big, small := db.LenBigSmall(); big != wantBig || small != wantSmall {
+	if big, small := db.LenBigSmallExact(); big != wantBig || small != wantSmall {
 		t.Fatalf("%s: LenBigSmall = (%d, %d), want (%d, %d)", phase, big, small, wantBig, wantSmall)
 	}
 
@@ -110,7 +110,7 @@ func frozenVerify(t *testing.T, db *FlexDB, model frozenModel, gone []string, ph
 		if i != -1 {
 			t.Fatalf("%s: descend stopped with %d keys unseen", phase, i+1)
 		}
-		if n := ro.Len(); n != int64(len(model)) {
+		if n := ro.LenExact(); n != int64(len(model)) {
 			t.Fatalf("%s: View Len = %d, want %d", phase, n, len(model))
 		}
 		return nil
@@ -473,7 +473,7 @@ func TestFrozen_ConcurrentWithBackgroundFlush(t *testing.T) {
 				t.Fatalf("%s: Get(%s) = (%q, %v), want %d", phase, key(i), got, found, want)
 			}
 		}
-		if n := db.Len(); n != live {
+		if n := db.LenExact(); n != live {
 			t.Fatalf("%s: Len = %d, want %d", phase, n, live)
 		}
 	}
