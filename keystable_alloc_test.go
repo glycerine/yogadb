@@ -30,7 +30,7 @@ func TestKeyStableAlloc_PerKeyNearWhatItHolds(t *testing.T) {
 	ix := ks.ix.Load()
 	final := float64(ksChunkTotal(len(ks.slotDir))*int(unsafe.Sizeof(ksSlot{})) +
 		ksChunkTotal(len(ks.verDir))*int(unsafe.Sizeof(ksVer{})+unsafe.Sizeof(KV{})) +
-		cap(ks.sorted)*8 + cap(ks.keys)*16 + len(ix.ents)*int(unsafe.Sizeof(ksEnt{})))
+		cap(ks.sorted)*8 + len(ix.ents)*int(unsafe.Sizeof(ksEnt{})))
 	runtime.KeepAlive(ks)
 	t.Logf("%.0f bytes allocated per key, %.2f times what the sub-table ends up with", total/n, total/final)
 	// Doubling allocates at most twice what it ends up with.

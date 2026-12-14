@@ -414,11 +414,10 @@ func TestKeyStableClearZerosRetainedKVSlots(t *testing.T) {
 	s.set(KV{Key: "a", Value: []byte("value"), Vptr: VPtr{Length: 5, Offset: 9}, Hlc: 11}, x)
 	sl := s.slot(0)
 	rec := s.vkv(1)
-	keys := s.keys[:1]
 	s.clear(x)
 
-	if keys[0] != "" || sl.hash != 0 {
-		t.Fatalf("clear retained stale slot: %q hash %x", keys[0], sl.hash)
+	if sl.key != "" || sl.hash != 0 {
+		t.Fatalf("clear retained stale slot: %q hash %x", sl.key, sl.hash)
 	}
 	if r := *rec; r.Key != "" || r.Value != nil || r.Vptr != (VPtr{}) || r.Hlc != 0 {
 		t.Fatalf("clear retained stale KV record: %#v", r)

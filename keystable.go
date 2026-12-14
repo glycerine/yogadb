@@ -130,9 +130,8 @@ type keyStable struct {
 	versP   atomic.Pointer[[]ksVerChunk]
 	slotDir [][]ksSlot
 	verDir  []ksVerChunk
-	nslots  int      // slots in use
-	keys    []string // slot -> key; under mu
-	nvers   int      // version records ever handed out
+	nslots  int // slots in use
+	nvers   int // version records ever handed out
 
 	// ix is the hash index, published to the readers. A writer adds a
 	// slot to it in place; a bigger one is built whole and published.
@@ -187,7 +186,9 @@ const (
 // rebuilt: so a write changes one line of the index, not one here too.
 type ksSlot struct {
 	hash uint64
-	ent  int32 // the slot's entry in the index; under mu
+	ent  int32  // the slot's entry in the index; under mu
+	key  string // the slot's key; under mu. In the slot, not a slice
+	// of its own, so that it is never copied as the slots grow.
 }
 
 // A record of the version arena is one version of a slot's key: its KV,
@@ -330,6 +331,7 @@ func (s *keyStable) clear(x bool) {
 		sl := s.slot(i)
 		sl.hash = 0
 		sl.ent = 0
+		sl.key = ""
 	}
 	for e := int32(1); int(e) <= s.nvers; e++ {
 		*s.vkv(e) = KV{}
@@ -338,8 +340,6 @@ func (s *keyStable) clear(x bool) {
 		v.trimF = 0
 		v.pinfo = 0
 	}
-	clear(s.keys)
-	s.keys = s.keys[:0]
 	s.nslots = 0
 	s.nvers = 0
 	s.limbo = s.limbo[:0]
@@ -385,7 +385,7 @@ func (s *keyStable) appendSlot(key string, h uint64, head int32) (slotIdx int) {
 		s.slotsP.Store(&d)
 	}
 	sl := s.slot(slotIdx)
-	s.keys = append(s.keys, key)
+	sl.key = key
 	sl.hash = h
 	s.nslots++
 	s.sorted = append(s.sorted, slotIdx)
@@ -540,7 +540,7 @@ func (s *keyStable) Less(i, j int) bool {
 
 // internal
 func (s *keyStable) at(i int) string {
-	return s.keys[i]
+	return s.slot(i).key
 }
 
 // internal
@@ -721,7 +721,7 @@ func (s *keyStable) findEnt(key string, h uint64) (*ksEnt, int) {
 			if s.vkv(hd).Key == key {
 				return en, int(s1 - 1)
 			}
-		} else if s.keys[s1-1] == key {
+		} else if s.slot(int(s1-1)).key == key {
 			return en, int(s1 - 1)
 		}
 	}
