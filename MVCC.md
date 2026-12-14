@@ -1295,6 +1295,17 @@ latency while a flush installs.
    against 6.17-6.26M, Full Scan 0.82-0.84M against 0.73M, Random Read
    1.80-1.86M against 1.89-2.13M, Batch Random and Batch Write at
    parity.
+   - 58b6a4a: random read's gap was not the memtable: 905K of its 1M
+     Gets were of keys in no memtable, with the lower layer one empty
+     interval whose cache entry never published its (empty) view, so
+     each fell back to the stripe and read the memtables twice. The
+     empty view is published now.
+   At 58b6a4a, three pairs without checkpoints: Random Read 2.32-2.77M
+   against 1.93-2.14M, Prefix Scan 5.73-5.83M against 5.84-6.21M, Full
+   Scan 0.83-0.86M against 0.69-0.72M, Batch Random and Batch Write at
+   parity; with checkpoints (two pairs) Random Read 1.39-1.48M against
+   1.23M, Prefix Scan 7.4-8.5M against 7.4-7.6M, Full Scan 3.37-3.53M
+   against 3.59-3.82M.
 5. **Lower layer, Tier 1.** Interval views, `lowerMu`, no read sweeps; the
    read stripes go. Acceptance: full scan against flush. A scan running
    through a flush should no longer delay it or be delayed by it.
