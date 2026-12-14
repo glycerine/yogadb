@@ -674,6 +674,55 @@ Reclaiming in the epoch the grace period ended, retiring a node still
 reachable from the root, or publishing a root with a node not yet
 filled, each breaks the proof.
 
+### 8.2 The last stripe: what a cold read needs, two ways to get it
+
+After 8.1, a read takes a stripe only for an interval that is neither
+cached nor located: evicted with no publish since, written but still in
+the write buffer, or moved by a GC not yet followed by a publish (e8dddc9
+re-locates at the next one). Measured, that is almost never (8.1; 0 of
+about 244M Gets in four stress runs). To make it never, a reader with no
+lock must be able to do, for such an interval, what it does now under a
+stripe:
+
+1. find the interval's logical offset: the anchor's `loff` plus the
+   shifts on its path in the writer's sparse index, which an insert or a
+   delete changes in place;
+2. map it to physical extents: the FlexTree, changed in place by every
+   install, split, delete and GC;
+3. read the bytes, which may be in the write buffer (appended to, and
+   reused once written) or in a pending block.
+
+**Option A: copy-on-write all three (8.1 parts 2-4).** The sparse index
+becomes persistent with absolute offsets readers can use; the FlexTree
+copies the path it changes into free arena slots and publishes a new
+root, retiring the old slots to a grace period (`Cow.lean`); the write
+buffer and freed blocks are reused only after a grace period. Cost:
+the FlexTree's in-place leaf list, free lists, append cursor and CoW
+disk persistence (`SlotID`, `Dirty`, `ChildSlotIDs`, pages.go) all have
+to learn that a node's in-memory copy moves; every insert copies up to 7
+nodes of 1KB; and the reader needs a proof that the offset, tree and
+bytes it loaded belong together (a new Lean model: the three published
+together, as `rVer` does for the memtables).
+
+**Option B: total locations.** Keep the FlexTree as it is and make 8.1's
+locations cover every interval at every publish: (i) the writer computes
+a cache entry's location when its page reaches disk and keeps it in the
+entry, and eviction publishes it rather than queueing; (ii) an entry
+whose page is not yet on disk is not evicted; (iii) GC stamps locations
+per block rather than globally, so a GC invalidates only the pages it
+moves, and the writer publishes their new places as it writes them; (iv)
+the write buffer, once written, is reused only after a grace period, so
+a location may name bytes still in memory. `Seq.lean` already proves a
+reader's read through a location; what is new is an invariant, every
+published uncached anchor has a current location, kept by the writer.
+Cost: far less code than A, and no change to the FlexTree or its
+persistence.
+
+**Recommendation.** B, if any. A's only gain over B is reads of the
+FlexTree itself with no lock, which no reader needs once locations are
+total. But as measured, neither changes what readers see today; the
+case for either is the guarantee, not a number.
+
 ## 9. Contention and liveness
 
 - **Readers** never wait (except the maintenance gate). A reader retries
