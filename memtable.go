@@ -41,6 +41,7 @@ type memtable struct {
 	// scratch for putBatchX, which runs with exclusive access
 	batchHashes []uint64
 	batchSlots  []uint32
+	batchOrder  []int32 // putBatchX: the batch's puts, by shard
 	batchRes    []memPutResult
 	// ordSorted counts the keys that ensureOrdered has put through a
 	// comparison sort. Keys that arrive in ascending order need none.

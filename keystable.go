@@ -863,6 +863,12 @@ func (s *keyStable) setHV(kv *KV, h uint64, x bool, floor HLC) (old KV, replaced
 		spinLock(&s.mu)
 		defer s.mu.Unlock()
 	}
+	return s.setHVLocked(kv, h, x, floor)
+}
+
+// setHVLocked is setHV for a caller that holds mu, or all of the
+// memtable (x): x still says whether readers may be running.
+func (s *keyStable) setHVLocked(kv *KV, h uint64, x bool, floor HLC) (old KV, replaced bool, freed int) {
 	// The new version's record first: its line is cold, and its fetch
 	// for the write goes on while the lookup waits for its own lines.
 	e := s.newVer()

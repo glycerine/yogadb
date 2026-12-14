@@ -176,6 +176,31 @@ func (m *memtable) putBatchX(puts []KV, x bool) []memPutResult {
 		hs[i] = xxhash.Sum64String(puts[i].Key)
 	}
 
+	// The puts by shard, each shard's in batch order (a key's puts stay
+	// in order): a worker does a shard's at a time, and takes the
+	// shard's lock once for a run of them, not once a put.
+	var start [memShardCount + 1]int
+	for i := range puts {
+		start[memShardOf(hs[i])+1]++
+	}
+	for s := 1; s <= memShardCount; s++ {
+		start[s] += start[s-1]
+	}
+	order := m.batchOrder[:0]
+	if cap(order) < n {
+		order = make([]int32, n)
+	}
+	order = order[:n]
+	{
+		next := start
+		for i := range puts {
+			s := memShardOf(hs[i])
+			order[next[s]] = int32(i)
+			next[s]++
+		}
+	}
+	m.batchOrder = order
+
 	floor := m.floorHLC()
 	workers := min(runtime.GOMAXPROCS(0), 8, memShardCount)
 	if n < memBatchParallelPuts {
@@ -190,18 +215,31 @@ func (m *memtable) putBatchX(puts []KV, x bool) []memPutResult {
 		go func(w int) {
 			defer wg.Done()
 			var d int64
-			for i := range puts {
-				shi := memShardOf(hs[i])
-				if shi%workers != w {
-					continue
-				}
+			// A run holds the lock this long at most: a reader that
+			// takes it (an ordered build, a cursor) waits for no more.
+			const run = 32
+			for shi := w; shi < memShardCount; shi += workers {
 				ks := &m.shards[shi].ks
-				old, replaced, freed := ks.setHV(&puts[i], hs[i], x, floor)
-				res[i] = memPutResult{old: old, replaced: replaced}
-				m.keptAbove(replaced, old, floor)
-				slots[i] = uint32(ks.nslots - 1) // only this worker writes ks
-				// The replaced version is kept (keyStable.olds).
-				d += int64(kvSizeApprox(&puts[i]) - freed)
+				idx := order[start[shi]:start[shi+1]]
+				for len(idx) > 0 {
+					r := idx[:min(run, len(idx))]
+					idx = idx[len(r):]
+					if !x {
+						spinLock(&ks.mu)
+					}
+					for _, i32 := range r {
+						i := int(i32)
+						old, replaced, freed := ks.setHVLocked(&puts[i], hs[i], x, floor)
+						res[i] = memPutResult{old: old, replaced: replaced}
+						m.keptAbove(replaced, old, floor)
+						slots[i] = uint32(ks.nslots - 1) // only this worker writes ks
+						// The replaced version is kept (keyStable.olds).
+						d += int64(kvSizeApprox(&puts[i]) - freed)
+					}
+					if !x {
+						ks.mu.Unlock()
+					}
+				}
 			}
 			size.Add(d)
 		}(w)
