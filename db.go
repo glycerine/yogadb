@@ -7243,8 +7243,9 @@ func (db *FlexDB) installChunkDeferred(fz *memtable) (done bool, err error) {
 }
 
 // flushExclusiveIdle reports that doFlushExclusive would find nothing to
-// do: nothing to flush, no snapshot to force, no auto-vacuum due. This is
-// every tick of the flusher on a database that is not being written.
+// do: nothing to flush, no snapshot root to publish, no auto-vacuum due.
+// This is every tick of the flusher on a database that is not being
+// written, a snapshot under way or not.
 // The flusher then stays out of the exclusive lock, which waits for the
 // open view group to close and keeps new Views, and whoever else passes
 // the turnstile (a Batch commit), out until it has: an idle flusher held
@@ -7255,7 +7256,13 @@ func (db *FlexDB) flushExclusiveIdle() bool {
 	if db.closed || db.snapshotFault != nil || db.restoreID != "" {
 		return true
 	}
-	if db.snap != nil || !db.mt.empty.Load() {
+	if db.snap != nil {
+		// forceSnapshot publishes nothing if nothing was written since
+		// it last did.
+		if db.snapshotRootNow() != db.snap.durable {
+			return false
+		}
+	} else if !db.mt.empty.Load() {
 		return false
 	}
 	return db.cfg.AutoVacuumPct <= 0 || !db.autoVacuumShouldRunShared()

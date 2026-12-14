@@ -388,10 +388,10 @@ func (s *activeSnapshot) close() error {
 	return errors.Join(s.idx.pages.close(), s.changes.close(), s.values.close())
 }
 
-func (db *FlexDB) forceSnapshot() error {
-	if db.snapshotFault != nil {
-		return db.snapshotFault
-	}
+// snapshotRootNow is the root that forceSnapshot would publish now.
+// Caller holds the exclusive lock, or holds flushMu and has stopped the
+// writers: in snapshot mode every write takes the exclusive lock.
+func (db *FlexDB) snapshotRootNow() snapshotRoot {
 	s := db.snap
 	r := s.root
 	r.Pages = s.idx.pages.length()
@@ -404,6 +404,15 @@ func (db *FlexDB) forceSnapshot() error {
 	r.Logical = db.totalLogicalBytesWrit()
 	r.AutoDeleted = atomic.LoadInt64(&db.autoVacuumDeletedBytes)
 	r.AutoVLOG = atomic.LoadInt64(&db.autoVacuumVLOGDeletedBytes)
+	return r
+}
+
+func (db *FlexDB) forceSnapshot() error {
+	if db.snapshotFault != nil {
+		return db.snapshotFault
+	}
+	s := db.snap
+	r := db.snapshotRootNow()
 	if r == s.durable {
 		return nil
 	}

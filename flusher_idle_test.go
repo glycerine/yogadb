@@ -62,6 +62,29 @@ func TestIdleFlusherLeavesViewsAlone(t *testing.T) {
 		}
 	})
 
+	// The same while a snapshot is being taken: the tick has the
+	// snapshot's root to publish, under the exclusive lock, only if
+	// something was written since it last did.
+	t.Run("tick-snapshot", func(t *testing.T) {
+		db, _ := openTestDB(t, &Config{DisableBackgroundFlush: true})
+		fill(t, db)
+		if _, err := db.BeginSnapshot(); err != nil {
+			t.Fatalf("BeginSnapshot: %v", err)
+		}
+		if err := db.doFlush(); err != nil { // publishes the root
+			t.Fatalf("doFlush: %v", err)
+		}
+		ro := db.BeginView()
+		defer ro.Close()
+		inTime, err := within(ro, db.doFlush)
+		if err != nil {
+			t.Fatalf("doFlush: %v", err)
+		}
+		if !inTime {
+			t.Fatalf("a flusher tick during a snapshot, with nothing written since the last one, waited %v for an open View", wait)
+		}
+	})
+
 	// What its wait did to everyone else, with the flusher running.
 	t.Run("others", func(t *testing.T) {
 		db, _ := openTestDB(t, &Config{BackgroundFlushInterval: time.Millisecond})
