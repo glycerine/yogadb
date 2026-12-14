@@ -1451,6 +1451,13 @@ latency while a flush installs.
      442-519K/s synced, 577-651K/s against 558-727K/s not synced (means
      2-4% apart, inside each side's spread); the batch commit is 22% of
      ours's CPU samples against 33% of master's. No stall or cost found.
+   - A newer unified_bench (gomap `recent`, b66b508e6) scans 100 keys
+     per Prefix Scan query, one iterator each, and showed 2,717 B/op on
+     mvcc and 2,716 on master: each iterator whose VLOG read-ahead window
+     grew allocated a 256KB buffer. 20a3152 keeps read-ahead buffers on a
+     mutex-guarded free list on the value log (up to 32, surviving GC;
+     sync.Pool loses them at each GC and under -race): 271KB per
+     100-value query became 8.6KB.
 5. **Lower layer, Tier 1.** Interval views, `lowerMu`, no read sweeps; the
    read stripes go. Acceptance: full scan against flush. A scan running
    through a flush should no longer delay it or be delayed by it.
