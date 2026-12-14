@@ -1552,6 +1552,10 @@ type FlexDB struct {
 	// testHookLowerHit in lowerHit after the anchor is found.
 	testHookPublishLower func(stage int)
 	testHookLfRows       func()
+	// stripeReads counts the point reads and interval loads that fell
+	// back to a read stripe (the lower layer neither cached nor located,
+	// or the fast gate closed).
+	stripeReads atomic.Int64
 	// testHookInstallRead in lowerMiss before it caches the rows it read.
 	testHookInstallRead func()
 	testHookLowerHit    func()
@@ -2792,6 +2796,7 @@ func (db *FlexDB) FetchLarge(kv *KV) (val []byte, vtyp uint64, hlc HLC, err erro
 		return db.resolveVPtrForUserKV(*kv, false)
 	}
 	rs.fg.Add(-1)
+	db.stripeReads.Add(1)
 	stripe := L.lockRead()
 	defer L.unlockRead(stripe)
 	if db.snapshotFault != nil {
@@ -4484,6 +4489,7 @@ func (db *FlexDB) Find(smod SearchModifier, key string) (kvc *KVcloser, exact bo
 				return kvc, kvc != nil, err
 			}
 		}
+		db.stripeReads.Add(1)
 		stripe := db.topMutRW.lockRead()
 		defer db.topMutRW.unlockRead(stripe)
 		defer recoverIterIOErr(&err)
@@ -4811,6 +4817,7 @@ func (db *FlexDB) Get(key string) (value []byte, found bool, vtyp uint64, hlc HL
 	if value, found, vtyp, hlc, err, done := db.getFast(key); done {
 		return value, found, vtyp, hlc, err
 	}
+	db.stripeReads.Add(1)
 	stripe := db.topMutRW.lockRead()
 	const x = false
 	defer db.topMutRW.unlockRead(stripe)
@@ -5040,6 +5047,7 @@ func (db *FlexDB) getAtSnapshot(v memView, key string, S HLC) (val []byte, found
 		var handled bool
 		if kv, ok, handled = db.lowerHit(key); !handled {
 			if kv, ok, handled = db.lowerMiss(key); !handled {
+				db.stripeReads.Add(1)
 				stripe := db.topMutRW.lockRead()
 				defer db.topMutRW.unlockRead(stripe)
 				return db.getPassthrough(key, x)

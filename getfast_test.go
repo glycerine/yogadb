@@ -331,3 +331,49 @@ func TestExactFindNotBlockedByFlusher(t *testing.T) {
 		}
 	}
 }
+
+// TestReadsTakeNoStripe: Gets, exact and ordered Finds, and a View's scan
+// of cached intervals count no read falling back to a stripe.
+func TestReadsTakeNoStripe(t *testing.T) {
+	db, err := OpenFlexDB(t.TempDir(), &Config{OmitMemWalFsync: true, DisableBackgroundFlush: true})
+	panicOn(err)
+	defer db.Close()
+	db.AllowReads()
+	for i := 0; i < 2000; i++ {
+		_, err := db.Put(fmt.Sprintf("k%05d", i), []byte("v"), 0)
+		panicOn(err)
+	}
+	panicOn(db.Sync())
+	_, err = db.Put("k00100x", []byte("mem"), 0)
+	panicOn(err)
+	read := func() {
+		for i := 0; i < 2000; i += 7 {
+			_, _, _, _, err := db.Get(fmt.Sprintf("k%05d", i))
+			panicOn(err)
+			kvc, _, err := db.Find(Exact, fmt.Sprintf("k%05d", i))
+			panicOn(err)
+			kvc.Close()
+			kvc, _, err = db.Find(GT, fmt.Sprintf("k%05d", i))
+			panicOn(err)
+			kvc.Close()
+		}
+		panicOn(db.View(func(ro *ReadOnlyTx) error {
+			it := ro.NewIter()
+			defer it.Close()
+			n := 0
+			for it.SeekFirst(); it.Valid(); it.Next() {
+				n++
+			}
+			if n != 2001 {
+				t.Fatalf("scan: %d rows", n)
+			}
+			return nil
+		}))
+	}
+	read() // warm
+	s0 := db.stripeReads.Load()
+	read()
+	if d := db.stripeReads.Load() - s0; d != 0 {
+		t.Fatalf("%d reads took a stripe", d)
+	}
+}

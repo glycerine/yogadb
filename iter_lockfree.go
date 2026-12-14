@@ -55,6 +55,7 @@ func (db *FlexDB) lfRows(a *dbAnchor) (rows []KV, ok bool, err error) {
 	if rows, ok := db.lfPage(a); ok {
 		return rows, true, nil
 	}
+	db.stripeReads.Add(1)
 	L := &db.topMutRW
 	s := L.lockRead()
 	defer L.unlockRead(s)

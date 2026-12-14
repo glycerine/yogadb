@@ -631,6 +631,12 @@ does, in the fast gate (`findExactFast`). What still takes a stripe:
 an interval neither cached nor located, LAZY_SMALL's pinned result,
 iterators outside a View, `Len`'s count, and the writers' large-value
 append and Merge's read of the old value. The flusher's sweeps remain.
+`stripeReads` counts the reads that fell back to a stripe: with an 8MB
+cache over 30MB of intervals, 8 readers and a writer forcing a flush
+every 100K Puts, 72 of 67.7M Gets did (50 flushes, no FlexSpace GC,
+which runs only below 64 free blocks and makes every location stale).
+So dropping the sweeps, and step 7's gate for readers, would change
+little that readers see now.
 
 Proofs: `Split.lean`, `split_lookup_newest`: a reader that found nothing
 visible in its memtables and reads the lower layer any number of steps
