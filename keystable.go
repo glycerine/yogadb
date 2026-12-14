@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/cespare/xxhash/v2"
 )
@@ -413,28 +414,60 @@ func ksIndexAdd(ix *ksIndex, sl *ksSlot, slot int, head int32) {
 	ix.n++
 }
 
-// rebuildIndex builds an index of the slots in s.sorted below n, with
-// room to grow, and publishes it; slot nslot, if among them, has head
-// nhead, the others the heads they have. Readers holding the old one go
-// on with it, and look again (lookup).
+// rebuildIndex builds an index of the slots below n, with room to grow,
+// and publishes it; slot nslot, if among them, has head nhead, the
+// others the heads they have in the old index (a slot not in it, removed,
+// stays out). Readers holding the old one go on with it, and look again
+// (lookup). It walks the slots in order, as the slot array is laid out:
+// in key order, a random order for random keys, each slot would be a
+// cache miss.
 func (s *keyStable) rebuildIndex(n, nslot int, nhead int32) {
 	old := s.ix.Load()
 	c := keyStableBucketCount(max(n, 16)) // at least 4n entries
 	ix := &ksIndex{ents: make([]ksEnt, c)}
-	for _, slot := range s.sorted {
-		if slot >= n {
-			continue
-		}
+	for slot := 0; slot < n; slot++ {
+		sl := s.slot(slot)
 		var head int32
 		if slot == nslot {
 			head = nhead
 		} else if old != nil {
-			head = old.ents[s.slot(slot).ent].head.Load()
+			en := &old.ents[sl.ent]
+			if en.slot1.Load() != int32(slot+1) {
+				continue // removed
+			}
+			head = en.head.Load()
 		}
-		ksIndexAdd(ix, s.slot(slot), slot, head)
+		ksIndexFill(ix, sl, slot, head)
 	}
 	s.ix.Store(ix)
 }
+
+// ksEntPlain is ksEnt's layout with plain fields, for filling an index
+// no reader has yet.
+type ksEntPlain struct {
+	tag         uint32
+	slot1, head int32
+	_           int32
+}
+
+// ksIndexFill is ksIndexAdd for an index not yet published: plain
+// stores, published by the store of the index itself. An atomic store
+// is a full barrier on amd64 (XCHG), which keeps a rebuild's cache
+// misses from overlapping: three times the cost.
+func ksIndexFill(ix *ksIndex, sl *ksSlot, slot int, head int32) {
+	mask := len(ix.ents) - 1
+	i := int(sl.hash) & mask
+	for (*ksEntPlain)(unsafe.Pointer(&ix.ents[i])).slot1 != 0 {
+		i = (i + 1) & mask
+	}
+	*(*ksEntPlain)(unsafe.Pointer(&ix.ents[i])) = ksEntPlain{tag: ksTag(sl.hash), slot1: int32(slot + 1), head: head}
+	sl.ent = int32(i)
+	ix.n++
+}
+
+// ksEnt and ksEntPlain must have the same layout.
+var _ = [1]struct{}{}[unsafe.Sizeof(ksEnt{})-unsafe.Sizeof(ksEntPlain{})]
+var _ = [1]struct{}{}[unsafe.Offsetof(ksEnt{}.head)-unsafe.Offsetof(ksEntPlain{}.head)]
 
 // headOf is slot's head, for a caller holding mu (or x).
 func (s *keyStable) headOf(slot int) int32 {
