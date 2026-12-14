@@ -44,8 +44,13 @@ const (
 	flexdbSparseIntervalCount         = 2000                  //2000(6.3); 100(8.974); 1000(5.894, 5.6) ; 1500(7.993), 4000(10.35), 500(7.142);                  // with flexdbUnsortedWriteQuota=6;              // old:500=>15.77 ; 2000=>14.64 ; 3000=>14.53; 1000=>16.4; 200=>16.68; 4000(2000 flexdbUnsortedWriteQuota)=>
 	flexdbSparseIntervalSize          = SLOTTED_PAGE_KB << 10 // 64 KB
 	memtableCap                       = 1 << 30               // 1 GB
-	memtableWalBufCap                 = 8 << 20               // 8 MB log buffer (must be at least 2x than MaxKeySize + space for a KV struct) so we don't deadlock trying to flush the memtable and write a new large key.
-	memtableFlushBatch                = 1024
+	// memtableHardCap: while a View is open, a writer that finds the
+	// active memtable full does not wait for room (the room may wait for
+	// that View); the memtable grows past memtableCap up to this, and
+	// then the write fails with ErrMemoryFull (MVCC.md, section 9).
+	memtableHardCap    = 2 * memtableCap
+	memtableWalBufCap  = 8 << 20 // 8 MB log buffer (must be at least 2x than MaxKeySize + space for a KV struct) so we don't deadlock trying to flush the memtable and write a new large key.
+	memtableFlushBatch = 1024
 	// flushGroupMax caps a flush group. A View waiting for flushMu
 	// waits for at most the group being installed; a whole interval
 	// (up to flexdbSparseIntervalCount keys) takes a millisecond or more.
@@ -478,7 +483,10 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 	// writers stopped and readers running (MVCC.md, section 4.2): its
 	// versions carry one HLC above the watermark, which goes up to it only
 	// when the batch is all in. Anything else takes the database to itself.
-	shared, rstripe := s.lockShared(wantMetrics)
+	shared, rstripe, err := s.lockShared(wantMetrics)
+	if err != nil {
+		return HLCInterval{}, nil, err
+	}
 	x := !shared
 	if !shared {
 		db.lockSnapshotWriter()
@@ -788,7 +796,9 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 		for i := range s.puts {
 			batchMemSize += int64(kvSizeApprox(&s.puts[i]))
 		}
-		if mt.size.Load()+batchMemSize >= memtableCap && batchMemSize < memtableCap && !mt.empty.Load() {
+		// Shared (x false), the batch fits, or a View is open and the
+		// memtable grows past its target (lockShared): no inline flush.
+		if x && mt.size.Load()+batchMemSize >= memtableCap && batchMemSize < memtableCap && !mt.empty.Load() {
 			// The batch fits an empty memtable: empty this one first,
 			// rather than flush it partway through the batch, which
 			// would make the batch's first part durable on its own.
@@ -796,7 +806,7 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 				return HLCInterval{}, nil, err
 			}
 		}
-		if mt.size.Load()+batchMemSize < memtableCap {
+		if !x || mt.size.Load()+batchMemSize < memtableCap {
 			var ok bool
 			ok, err = mt.logAppendBatchLocked(s.puts, s.allValuesAliasKeys)
 			if err != nil {
@@ -868,7 +878,7 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 	largeLookupIdx := 0
 	for idx := 0; idx < len(s.puts); idx++ {
 
-		if mt.size.Load() >= memtableCap {
+		if x && mt.size.Load() >= memtableCap {
 			// Memtable full - flush inline: the batch is larger than a
 			// memtable, and its transaction ends with this part.
 			if walTxn {
@@ -995,13 +1005,16 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 // needs the database to itself: an inline flush (the batch does not fit
 // the memtable), the bulk initial load, a snapshot, auto-vacuum, a
 // database closed or faulted, metrics, or a memtable that keeps one
-// version of a key (wormhole).
-func (s *Batch) lockShared(wantMetrics bool) (bool, uint32) {
+// version of a key (wormhole). But while a View is open a batch that does
+// not fit is not flushed inline, as that would wait for the View, perhaps
+// the caller's own: it commits past the target, and the flusher is asked
+// for room; at the hard cap it fails with ErrMemoryFull (as beginWrite).
+func (s *Batch) lockShared(wantMetrics bool) (bool, uint32, error) {
 	db := s.db
 	l := &db.topMutRW
 	if wantMetrics || l.viewStopsWriters || !db.allowReads.Load() ||
 		s.err != nil {
-		return false, 0
+		return false, 0, nil
 	}
 	size := int64(0)
 	for i := range s.puts {
@@ -1013,12 +1026,22 @@ func (s *Batch) lockShared(wantMetrics bool) (bool, uint32) {
 	r := l.lockStopWriters()
 	mt := db.mt
 	if db.closed || db.snapshotFault != nil || db.restoreID != "" || db.snap != nil ||
-		mt == nil || db.bulkInitialFastPathEligibleLocked(mt) ||
-		mt.size.Load()+size >= memtableCap {
+		mt == nil || db.bulkInitialFastPathEligibleLocked(mt) {
 		l.unlockStopWriters(r)
-		return false, 0
+		return false, 0, nil
 	}
-	return true, r
+	if sz := mt.size.Load() + size; sz >= memtableCap {
+		if !db.viewsOpen() {
+			l.unlockStopWriters(r)
+			return false, 0, nil
+		}
+		if sz >= memtableHardCap {
+			l.unlockStopWriters(r)
+			return false, 0, ErrMemoryFull
+		}
+		db.kickFlush()
+	}
+	return true, r, nil
 }
 
 // Reset forgets any existing queued up puts.
@@ -4131,6 +4154,12 @@ func (db *FlexDB) writeLockHeldTruncateMemWALAfterSync(timestamp, treeVersion ui
 }
 
 var ErrKeyEmpty = fmt.Errorf("key cannot be the empty string")
+
+// ErrMemoryFull: a write found the active memtable at its hard cap while a
+// View was open. Waiting for room could mean waiting for that View, which
+// may be the writer's own; the write is refused instead. End the Views
+// and try again.
+var ErrMemoryFull = errors.New("yogadb: memtable full while a View is open")
 
 func validateUserKey(key string) error {
 	if key == "" {

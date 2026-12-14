@@ -317,11 +317,22 @@ func (db *FlexDB) beginWrite() (w uint32, ok bool, err error) {
 			db.topMutRW.unlockWrite(w)
 			return 0, false, nil
 		}
-		if db.mt.size.Load() < memtableCap {
+		sz := db.mt.size.Load()
+		if sz < memtableCap {
 			return w, true, nil
 		}
-		// Wait for room holding nothing.
+		views := db.viewsOpen()
+		if views && sz < memtableHardCap {
+			// Room may wait for an open View, perhaps the caller's own:
+			// write past the target, and have the flusher make room.
+			db.kickFlush()
+			return w, true, nil
+		}
 		db.topMutRW.unlockWrite(w)
+		if views {
+			return 0, false, ErrMemoryFull
+		}
+		// Wait for room holding nothing.
 		if err := db.makeRoom(); err != nil {
 			return 0, false, err
 		}
@@ -345,6 +356,26 @@ func (db *FlexDB) endWrite(w uint32, h HLC) {
 		} else {
 			db.mvcc.advanceGrace()
 		}
+	}
+}
+
+// viewsOpen reports whether a view group is open: it holds viewGate from
+// its first View in to its last one out, and maintenance (makeRoom, by
+// lockMaint) takes viewGate first. A caller inside a View always finds
+// one open.
+func (db *FlexDB) viewsOpen() bool {
+	if db.topMutRW.viewGate.TryLock() {
+		db.topMutRW.viewGate.Unlock()
+		return false
+	}
+	return true
+}
+
+// kickFlush asks the background flusher, if any, for a flush now.
+func (db *FlexDB) kickFlush() {
+	select {
+	case db.flushTrigger <- struct{}{}:
+	default:
 	}
 }
 
