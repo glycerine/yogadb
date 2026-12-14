@@ -346,7 +346,12 @@ func (s *keyStable) clear(x bool) {
 	s.free = s.free[:0]
 	s.sorted = s.sorted[:0]
 	s.sortedLen = 0
-	s.ix.Store(nil)
+	// The index stays, emptied: a memtable reused to hold as many keys
+	// again rebuilds none while it fills.
+	if ix := s.ix.Load(); ix != nil {
+		clear(ix.ents)
+		ix.n = 0
+	}
 	s.sortedDirty = false
 }
 

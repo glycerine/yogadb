@@ -1131,8 +1131,13 @@ latency while a flush installs.
    allocation at all in its heap profile); mvcc's Sync rotates, keeping
    readers going, and Batch Write fills a fresh memtable (about 400MB
    of index and arena growth, a live heap of 1.1GB against 0.66GB, and
-   the GC marking it). Swapping the cleared spare's sub-tables into an
-   empty active memtable after the drop would close it; not done.
+   the GC marking it). So a Sync that leaves the active memtable empty
+   and a spare with four times its room rotates once more
+   (`swapToSpare`), after the spare's grace period: the spare, its
+   arrays, index (which `clear` now keeps, emptied) and ordered index
+   kept, becomes the active memtable, and the empty one is dropped. It
+   is a rotation, so the rotation and reuse rules cover it. Batch Write
+   after a checkpoint: 1.13-1.16M against master's 1.23-1.25M.
 5. **Lower layer, Tier 1.** Interval views, `lowerMu`, no read sweeps; the
    read stripes go. Acceptance: full scan against flush. A scan running
    through a flush should no longer delay it or be delayed by it.

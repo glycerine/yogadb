@@ -89,6 +89,17 @@ func (m *memtable) clearShards(x bool) {
 	m.ordDirty.Store(false)
 }
 
+// slotCap is the number of slots m's sub-tables have room for without
+// growing.
+func (m *memtable) slotCap() (n int) {
+	for _, sh := range m.shards {
+		for c := range sh.ks.slotDir {
+			n += ksChunkSize(c)
+		}
+	}
+	return n
+}
+
 func (m *memtable) shardsLen() (n int64) {
 	for _, sh := range m.shards {
 		n += int64(sh.ks.nslots)

@@ -382,6 +382,53 @@ func (db *FlexDB) retireFrozen(fz *memtable) error {
 	return nil
 }
 
+// swapToSpare rotates an empty active memtable out for the spare, if the
+// spare has room for many more keys: a Sync's rotation leaves the next
+// writes a fresh memtable, which grows its arrays and index as they come,
+// while the memtable it flushed, already grown, waits as the spare. It
+// waits for the spare's grace period first, so that the rotation reuses
+// it. It reports whether it rotated; the caller then drops the empty
+// frozen memtable (doFlush).
+func (db *FlexDB) swapToSpare() bool {
+	L := &db.topMutRW
+	L.lockFlush()
+	defer L.unlockFlush()
+	m, sp := db.mt, db.spare
+	ok := func() bool {
+		return db.frozen == nil && db.mt == m && db.spare == sp && sp != nil &&
+			!db.closed && db.allowReads.Load() && db.snap == nil &&
+			db.restoreID == "" && db.snapshotFault == nil &&
+			m.snapshot == nil && m.bulk.count == 0 && m.empty.Load()
+	}
+	if !ok() {
+		return false
+	}
+	c, cs := m.slotCap(), sp.slotCap()
+	if cs < swapToSpareMin || cs < 4*c {
+		return false
+	}
+	if db.spareDropE != 0 && !db.mvcc.graceEndedSince(db.spareDropE) {
+		db.mvcc.flushGrace()
+	}
+	L.flusherStopWriters()
+	defer L.flusherResumeWriters()
+	if !ok() {
+		return false
+	}
+	nm, err := db.rotatePrepare()
+	if err != nil {
+		return false
+	}
+	L.sweepR()
+	db.rotateSwap(nm)
+	L.unsweepR()
+	return true
+}
+
+// swapToSpareMin is the fewest slots a spare must have room for to be
+// swapped in.
+const swapToSpareMin = 1 << 14
+
 // takeSpare returns the spare memtable, emptied, if no reader can have it
 // any more; otherwise nil, and the spare is left to the GC. Caller holds
 // flushMu.
@@ -392,7 +439,12 @@ func (db *FlexDB) takeSpare() *memtable {
 		return nil
 	}
 	fz.immutable.Store(false)
+	// The ordered index's array is kept too: no reader has it, the
+	// grace period being over. Emptied, so that it holds no old keys.
+	ord := fz.ord
+	clear(ord)
 	fz.clearData(true)
+	fz.ord = ord[:0]
 	fz.memWalBuf = fz.memWalBuf[:0]
 	fz.memWalWriteOffset = memWalHeaderSize
 	return fz

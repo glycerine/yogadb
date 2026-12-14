@@ -423,8 +423,15 @@ func TestKeyStableClearZerosRetainedKVSlots(t *testing.T) {
 	if r := *rec; r.Key != "" || r.Value != nil || r.Vptr != (VPtr{}) || r.Hlc != 0 {
 		t.Fatalf("clear retained stale KV record: %#v", r)
 	}
-	if s.ix.Load() != nil {
-		t.Fatal("clear left the index")
+	if ix := s.ix.Load(); ix != nil {
+		if ix.n != 0 {
+			t.Fatalf("clear left %d index entries", ix.n)
+		}
+		for i := range ix.ents {
+			if ix.ents[i].slot1.Load() != 0 {
+				t.Fatalf("clear left index entry %d", i)
+			}
+		}
 	}
 	if s.sortedDirty {
 		t.Fatal("clear left sortedDirty=true")

@@ -235,6 +235,19 @@ func (db *FlexDB) syncShared() (ok bool, err error) {
 			return true, err
 		}
 	}
+	if db.swapToSpare() {
+		for {
+			L.lockFlush()
+			done := db.frozen == nil
+			L.unlockFlush()
+			if done {
+				break
+			}
+			if err := db.doFlush(); err != nil {
+				return true, err
+			}
+		}
+	}
 	L.lockFlush()
 	defer L.unlockFlush()
 	if !needRot && db.cache != nil && db.cache.hasDirtyPages() {
