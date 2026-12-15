@@ -1149,13 +1149,17 @@ The known limits:
 - `viewsOpen()` says yes while maintenance holds `viewGate` with no View
   open (`ViewGate_Known_maintprobe`).
 - A WriteTx that needs the exclusive lock, begun inside a View, waits for
-  that View (`ViewGate_Known_txexclusive`; the comment on `Update` in
-  tx.go says when).
-- A View opened inside a View, and waited for there, never opens if a
-  maintenance operation asks for the database in between: it waits for
-  the outer View and holds the turnstile, which keeps the inner one out.
-  The rule of a `sync.RWMutex` read-locked twice (the comment on `View`
-  in tx.go). No config: the model's Views do not nest.
+  that View (`ViewGate_Known_txexclusive`). Since SESSIONS.md, an Update
+  inside a View of its own session returns `ErrNestedTx`, and one that a
+  View waits for on another goroutine is a user error (SESSIONS.md 8).
+- A View opened inside a View, and waited for there, never opened if a
+  maintenance operation asked for the database in between: it waited for
+  the outer View and held the turnstile, which kept the inner one out
+  (D-9, `ViewGate_Bug_nestturn_live`). Since SESSIONS.md 4.4 a session's
+  nested Views rejoin the view group past the turnstile (`rejoinView`,
+  `ViewGate_Live_nested`), at any depth. The cost: a goroutine that always
+  opens its next View before it closes its last keeps maintenance out, as
+  one View left open does (`FairAll` in ViewGate.tla assumes it does not).
 - Whoever takes `flushMu` ahead of the waiters, in a stream that never
   lets up, holds a waiter off for ever: an Update inside a View by Syncs
   and ticks in turn (`ViewGate_Known_storm_live`), a maintenance operation

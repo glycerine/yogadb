@@ -185,22 +185,26 @@ that starts a goroutine per request makes a Session per request.
 ## 4. Session state and the nesting rules
 
 ```go
+type sessOp uint8 // opView, opBeginView, opFind, opTxView, opUpdate,
+                  // opBeginUpdate, opMerge, opKinds
+
 type SessionPerGoro struct {
-	db      *FlexDB
-	views   int32      // open ReadOnlyTx from this Session (View or BeginView)
-	wtx     *WriteTx   // the open WriteTx, if any
-	inMerge bool       // inside a Merge callback
-	closed  bool
-	// debug mode only:
-	goid    int        // goroNumber() at NewSessionPerGoro
-	opened  []openRec  // what is open, and the stack where it opened
+	db     *FlexDB
+	open   [opKinds]int32 // what is open, counted by kind: any depth
+	wtx    *WriteTx       // the open WriteTx, if any
+	closed bool
+	dbg    *sessionDebug  // debug mode only: goid, and the open
+	                      // operations in order with their stacks
 	// later: preferred read and write stripe, scratch buffers (section 9)
 }
 ```
 
 The fields are plain, not atomic: one goroutine owns the Session. A check
-on the hot path is one load of `views|wtx|inMerge`, all zero for a Session
-with nothing open, and so costs a nanosecond or less on `Get`.
+on the hot path is a load of one counter (`open[opMerge]` on every call),
+and costs no allocation (`TestSessionNoAllocs`). Counts, not a stack:
+Views nest to any depth, as helper functions open them, and a
+`BeginView` may close out of order. Only debug mode keeps the order, for
+its messages ("Sync inside View > Update > Merge callback").
 
 ### 4.1 The rules
 
@@ -270,7 +274,7 @@ and pass `nil`: they never return `ErrNestedTx`.
 - A Batch that holds an error returns it before taking any lock (D-4).
   Today it takes the exclusive lock only to return the error.
 - The shared Merge defers `endWrite`, so a callback panic no longer leaks
-  the write stripe (D-7). `inMerge` is reset in the same defer.
+  the write stripe (D-7). The Merge count is taken off by defer too.
 
 ### 4.3 A Session with a WriteTx open behaves like a connection in a transaction
 
@@ -318,7 +322,8 @@ None of these have a void result, so nothing has to panic (section 6).
 Today a View inside a View can deadlock (2.2, D-9). The inner one passes
 the turnstile, `viewTurn`, and a maintenance call waiting for the outer
 View holds the turnstile. With a Session the database knows the caller is
-already in the view group: `s.views > 0` means `viewCount > 0` and
+already in the view group: `s.viewsOpen() > 0` (its View, BeginView and
+Find counts) means `viewCount > 0` and
 `viewGate` is held on the group's behalf, and it cannot be released before
 the outer View closes. So the inner View skips the turnstile:
 
@@ -349,10 +354,18 @@ user Session (the flusher, auto-vacuum, the snapshot builder, `MergeFrom`'s
 reads of its source) call the unexported functions directly, as they do
 today.
 
-To check in the models: `ViewGate.tla`'s Views do not nest. A `VRejoin`
-action (viewMu, count + 1, no turnstile, enabled only for a process whose
-outer View is open) should keep `LiveSpec` passing. This is the one change
-to the lock protocol in this plan.
+Checked in the models (built): `ViewGate.tla`'s Views nest to `MaxNest`
+per goroutine, by `NMu` and `VRejoin` (viewMu, count + 1, no turnstile).
+`ViewGate_Live_nested` passes; `ViewGate_Bug_nestturn_live`, nested Views
+through the turnstile as before, fails `NestedOpens` (D-9); the invariants
+`NestedNeverWaits` and `RejoinInGroup` hold in `ViewGate_nested`. This is
+the one change to the lock protocol in this plan.
+
+Its cost, found by `ViewGate_LiveAll_nested`: a goroutine that always
+opens its next View before it closes its last never leaves the group, and
+keeps maintenance out for as long as it does, as one View left open does.
+Other goroutines' new Views still wait at the turnstile. `FairAll` assumes
+every goroutine at times has no View open.
 
 ## 5. Handles: closed flags and owner links
 
@@ -363,7 +376,8 @@ to the lock protocol in this plan.
     that cannot return an error (`Len*`, `NewIter`, Ascend/Descend) panic
     with a clear message, as `WriteTx.checkOpen` already does
     (`tx.go:295`).
-  - `View` and `BeginView` add 1 to `s.views`; Close subtracts 1.
+  - `View` and `BeginView` count 1 in `s.open`; Close (or the end of
+    `View`) takes it off.
 - **`WriteTx`**: `s.wtx` is set at begin and cleared at Commit or
   Rollback. `checkOpen` exists already.
 - **`KVcloser` with `lockHeld`** links to its tx. `Fetch` after the tx
@@ -372,8 +386,8 @@ to the lock protocol in this plan.
 - **`Iter`** links to its tx. The tx's Close already closes its
   iterators. Debug mode checks the owner.
 - **`Batch`** links to its Session. `Commit` runs the Session checks.
-- **Merge**: `s.inMerge = true` around the callback, reset in the
-  deferred `endWrite` (4.2).
+- **Merge**: `opMerge` counted around the callback, taken off by defer,
+  so a callback that panics leaves the session clean (4.2).
 
 ## 6. Errors
 

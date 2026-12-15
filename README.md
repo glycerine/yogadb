@@ -297,11 +297,53 @@ The Extent Map (FlexSpace/FlexTree): The FlexTree maps those logical blocks to p
 
 # comment on the API / goroutine safety
 
-* API notes: all Go API calls are goroutine safe. Multiple
-concurrent reads/writers are supproted, but readers and writers will
-contend for various locks as we do not do MVCC or Copy-on-Write.
-We eliminated the lock-convoy prone sync.RWMutex and improved
-performance as a result.
+* API notes: every read, write, transaction and maintenance call is a
+method on a `*SessionPerGoro`, one goroutine's handle on the database.
+Each goroutine makes its own with `db.NewSessionPerGoro()`, which is
+cheap, and never shares it: the session is how the database knows what
+its goroutine already has open (a View, a WriteTx, a Merge callback),
+and so can refuse, with `ErrNestedTx`, a call that would wait for it for
+ever, instead of deadlocking. Many goroutines, each with its own
+session, read and write the database at once: Views read at an MVCC
+snapshot and do not hold writers off (MVCC.md).
+
+~~~
+ses := db.NewSessionPerGoro() // this goroutine's
+_, err := ses.Put("k", []byte("v"), 0)
+err = ses.View(func(ro *yogadb.ReadOnlyTx) error {
+	v, found, _, _, err := ro.Get("k")
+	_ = ses.View(helper)          // Views nest to any depth
+	_, err = ses.Put("k2", v, 0)  // writes work in a View
+	err = ses.Sync()              // ErrNestedTx: would wait for this View
+	...
+})
+err = ses.Update(func(rw *yogadb.WriteTx) error {
+	_, err := ses.Put("k3", nil, 0) // part of rw, like rw.Put
+	...
+})
+~~~
+
+The rules, in short (SESSIONS.md has them in full):
+- Inside a View: reads, writes, ordered Finds and nested Views work; a
+  call that waits for Views (Update, Sync, vacuums, CheckIntegrity, the
+  metrics, DeleteRange, Clear, snapshots, MergeFrom) returns ErrNestedTx.
+- Inside a WriteTx: the session's calls go to the WriteTx, as on a
+  connection with an open transaction; a View is a read-only face of it.
+- Inside a Merge callback: every call returns ErrNestedTx.
+- Inside any transaction, do not wait for another goroutine's database
+  call. The database cannot see that wait.
+- A View, or a KVcloser found through it, used after the View ended
+  returns ErrTxClosed. A session whose database is closed returns
+  ErrClosed.
+
+Set `YOGADB_SESSION_DEBUG=1` (or `yogadb.SessionDebug = true`) to check
+the rules at run time: a session used from a goroutine other than its
+own panics, a second session of one goroutine cannot get around the
+rules, ErrNestedTx says where the open transaction began, and a double
+ReadOnlyTx.Close panics. It costs about a microsecond a call: for tests.
+
+The in-memory `ramflextree` package has the same API, so code can move
+between the two unchanged.
 
 db, err := OpenFlexDB(...) opens or creates a FlexDB at the given directory path.
 
@@ -545,37 +587,26 @@ in FlexSpace, then atomically renames new -> old.
 
 # Transactions (Tx)
 
-YogaDB offers linearizable data access. A sync.RWMutex 
-allows one writer at a time, and multiple readers can read
-simultaneously (when there is no writer).
+Read-only (View) and read-write (Update) transactions are methods on a
+session (see the API notes above).
 
-Read-only (View) and read-write (Update) transactions are available.
+- `ses.View(fn)` / `ses.BeginView()`: a read-only transaction at a
+  snapshot. Writers, point reads and the flusher go on while it is open;
+  maintenance waits for it. Views nest to any depth.
+- `ses.Update(fn)` / `ses.BeginUpdate()`: a serializable read-write
+  transaction. Readers go on during it; other writers wait. Update
+  commits when fn returns nil and rolls back when it returns an error;
+  with BeginUpdate, call `Commit` or `Rollback`, which are terminal and
+  idempotent.
+
 Inside a write transaction, `Clear(true)` and `DeleteRange` calls that return
 `allGone=true` are applied immediately and become the new rollback baseline for
 that same transaction. Later write operations are allowed and behave like a
 fresh write transaction: commit keeps them, while rollback discards only those
 later writes. The all-gone clear/delete itself is not rolled back.
 
-~~~
-
-  In db.go:
-   - topMutRW sync.RWMutex in FlexDB for serializing write transactions
-   - Tx struct with atomic state, COW btree snapshots, write buffer
-   - db.Update(fn) / db.BeginUpdate() - serializable read-write transaction
-   - db.View(fn) - concurrent read-only transaction
-   - tx.Get() - reads write buffer > memtable snapshots > FlexSpace
-   - tx.Put() / tx.Delete() - buffers writes locally (Update only)
-   - tx.Commit() / tx.Rollback() - first-wins semantics
-          
- Tests of Tx: flexdb_tx_test.go (11 tests):
-   - Double Commit, Double Cancel (both idempotent)
-   - Cancel->Commit (returns ErrTxDone), Commit->Cancel (Cancel is no-op)
-   - Update basic, View basic, Update sees own writes
-   - Cancel discards writes, Auto-cancel on return without Commit/Cancel
-   - View rejects Put/Delete with ErrTxNotWritable
-   - Serialized concurrent Updates (10 goroutines increment a counter to exactly 10)
-
-~~~
+The lock protocol behind this is in NEW_LOCKING.md and MVCC.md, and is
+model-checked in formal/ (ViewGate.tla among others).
 
 # Q and A
 

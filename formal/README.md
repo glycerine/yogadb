@@ -452,11 +452,16 @@ waited 42ms at most and a Sync 28ms; against one, 22ms and 9ms.
   tick 5 seconds apart does not do. `lockFlushWaiter` counts itself first;
   its look and its wait for `flushMu` are one step, for nothing of its
   state changes between them.
-- Its Views do not nest. A View opened inside a View and waited for
-  there never opens once a maintenance operation waits for the outer one
-  (it holds the turnstile): checked on the code, 2 seconds with no open
-  and then both done when the outer View closed, and written on `View` in
-  tx.go.
+- Its Views nest, to `MaxNest` deep per goroutine, only by rejoining the
+  view group (`rejoinView`, SESSIONS.md 4.4): `NStart`, `NMu`, `NClose`,
+  `NExit`, and `VRejoin` for a goroutine whose nested Views outlived its
+  first. A goroutine's Views are one MVCC reader, gone when all have
+  closed: grace periods wait for it at least as long as for any of them.
+  With `NestedRejoins` FALSE a nested View takes the turnstile, as before
+  SESSIONS.md, and never opens while maintenance waits for the outer one
+  (D-9, `ViewGate_Bug_nestturn_live`). `FairAll` assumes every goroutine
+  at times has no View open: one that always opens its next View before
+  closing its last keeps maintenance out, as a View left open does.
 - `VacuumCrash.tla` has the crash and no other error, no passive open
   (`TestRecovery_PassiveOpenAfterCrashInsideVacuumKV`), and neither
   VacuumVLOG nor a merge's install of its tree. The merge was read

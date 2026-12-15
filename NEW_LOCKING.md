@@ -383,6 +383,11 @@ See `formal/README.md` for how to run them and for the results.
 
 ## 11. API contract changes
 
+(Superseded in part by SESSIONS.md: calls are made on a per-goroutine
+`SessionPerGoro`; a session's nested Views rejoin the view group and
+never deadlock; Puts inside a View are allowed; a call that would wait
+for its own session's transaction returns `ErrNestedTx`.)
+
 - A View opened inside another View on the same goroutine can deadlock
   (when a writer is waiting, as with `sync.RWMutex` today).
 - `db.Get` inside a View no longer risks deadlock. `db.Put` inside a View
