@@ -16,10 +16,19 @@
 (* resumes the grace period later. MaxFrozen: the frozen list's length    *)
 (* (the code has 1). Property UpdatesReturn: every View that calls Update *)
 (* sees it return and closes.                                              *)
+(*                                                                         *)
+(* The flusher does not watch the grace period: it sleeps (FSleep) when    *)
+(* the period has not ended and no WriteTx waits, and moves on only when   *)
+(* woken (FWake). It used to poll with time.Sleep, which needs a clock    *)
+(* that testing/synctest may never move. A View closing wakes it          *)
+(* (WakeOnClose: its reader count may have reached zero), and so does a   *)
+(* WriteTx starting to wait for flushMu (WakeOnAwait: awaitFlush). That   *)
+(* the code's wake loses none of these is GraceWake.tla.                  *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
-CONSTANTS Views, MaxFrozen, GraceYields, FailNotWait, None
+CONSTANTS Views, MaxFrozen, GraceYields, FailNotWait, None,
+          WakeOnClose, WakeOnAwait
 
 VARIABLES
   vs,       \* view -> "idle" | "open" | "closed"
@@ -28,9 +37,10 @@ VARIABLES
   active,   \* the active memtable holds writes
   frozen,   \* frozen memtables, oldest first: each the Views its grace waits for
   mu,       \* flushMu's holder: None, "F", or the View whose Update holds it
-  fpc       \* the flusher: "idle" | "grace" | "install"
+  fpc,      \* the flusher: "idle" | "grace" | "sleep" | "install"
+  woke      \* the flusher has been woken since it last slept
 
-vars == <<vs, up, reg, active, frozen, mu, fpc>>
+vars == <<vs, up, reg, active, frozen, mu, fpc, woke>>
 
 Init ==
   /\ vs = [v \in Views |-> "idle"]
@@ -40,6 +50,7 @@ Init ==
   /\ frozen = <<>>
   /\ mu = None
   /\ fpc = "idle"
+  /\ woke = FALSE
 
 GraceDone(f) == f \cap reg = {}
 
@@ -48,18 +59,20 @@ VOpen(v) ==
   /\ vs[v] = "idle"
   /\ vs' = [vs EXCEPT ![v] = "open"]
   /\ reg' = reg \cup {v}
-  /\ UNCHANGED <<up, active, frozen, mu, fpc>>
+  /\ UNCHANGED <<up, active, frozen, mu, fpc, woke>>
 
 (* Inside its fn, the View calls Update (or does not: then up stays none). *)
 VCallUpdate(v) ==
   /\ vs[v] = "open" /\ up[v] = "none"
   /\ up' = [up EXCEPT ![v] = "wait"]
+  /\ woke' = (woke \/ WakeOnAwait)        \* awaitFlush
   /\ UNCHANGED <<vs, reg, active, frozen, mu, fpc>>
 
 VClose(v) ==
   /\ vs[v] = "open" /\ up[v] \in {"none", "done"}
   /\ vs' = [vs EXCEPT ![v] = "closed"]
   /\ reg' = reg \ {v}
+  /\ woke' = (woke \/ WakeOnClose)        \* its count may have reached zero
   /\ UNCHANGED <<up, active, frozen, mu, fpc>>
 
 (* ---- the WriteTx of View v ---- *)
@@ -67,13 +80,13 @@ TLock(v) ==
   /\ up[v] = "wait" /\ mu = None
   /\ mu' = v
   /\ up' = [up EXCEPT ![v] = "lock"]
-  /\ UNCHANGED <<vs, reg, active, frozen, fpc>>
+  /\ UNCHANGED <<vs, reg, active, frozen, fpc, woke>>
 
 TBegin(v) ==
   /\ up[v] = "lock"
   /\ \/ /\ ~active
         /\ up' = [up EXCEPT ![v] = "begun"]
-        /\ UNCHANGED <<frozen, active>>
+        /\ UNCHANGED <<frozen, active, woke>>
      \/ /\ active /\ Len(frozen) < MaxFrozen
         /\ frozen' = Append(frozen, reg)
         /\ active' = FALSE
@@ -81,8 +94,8 @@ TBegin(v) ==
      \/ /\ active /\ Len(frozen) = MaxFrozen
         /\ GraceDone(Head(frozen))      \* install the oldest: its grace first
         /\ frozen' = Tail(frozen)
-        /\ UNCHANGED <<up, active>>
-  /\ UNCHANGED <<vs, reg, mu, fpc>>
+        /\ UNCHANGED <<up, active, woke>>
+  /\ UNCHANGED <<vs, reg, mu, fpc, woke>>
 
 (* With a View open, a WriteTx does not wait for one (as a Put does not:  *)
 (* ErrMemoryFull): it needs the frozen slot, and the oldest frozen        *)
@@ -93,20 +106,20 @@ TFail(v) ==
   /\ ~GraceDone(Head(frozen)) /\ reg # {}
   /\ mu' = None
   /\ up' = [up EXCEPT ![v] = "done"]
-  /\ UNCHANGED <<vs, reg, active, frozen, fpc>>
+  /\ UNCHANGED <<vs, reg, active, frozen, fpc, woke>>
 
 TCommit(v) ==
   /\ up[v] = "begun"
   /\ active' = TRUE
   /\ mu' = None
   /\ up' = [up EXCEPT ![v] = "done"]
-  /\ UNCHANGED <<vs, reg, frozen, fpc>>
+  /\ UNCHANGED <<vs, reg, frozen, fpc, woke>>
 
 (* ---- writers ---- *)
 Put ==
   /\ ~active /\ \E v \in Views : vs[v] # "closed"   \* bounded: while work remains
   /\ active' = TRUE
-  /\ UNCHANGED <<vs, up, reg, frozen, mu, fpc>>
+  /\ UNCHANGED <<vs, up, reg, frozen, mu, fpc, woke>>
 
 (* ---- the flusher ---- *)
 FStart ==
@@ -114,14 +127,28 @@ FStart ==
   /\ mu' = "F"
   /\ IF frozen = <<>>
        THEN /\ frozen' = <<reg>> /\ active' = FALSE
-       ELSE UNCHANGED <<frozen, active>>
+       ELSE UNCHANGED <<frozen, active, woke>>
   /\ fpc' = "grace"
-  /\ UNCHANGED <<vs, up, reg>>
+  /\ UNCHANGED <<vs, up, reg, woke>>
 
 FGraceDone ==
   /\ fpc = "grace" /\ frozen # <<>> /\ GraceDone(Head(frozen))
   /\ fpc' = "install"
+  /\ UNCHANGED <<vs, up, reg, active, frozen, mu, woke>>
+
+(* Nothing to do yet: sleep until woken. The waiter's check and its sleep *)
+(* are one step here; in the code it takes the wake's generation before   *)
+(* it checks (GraceWake.tla), which comes to the same.                    *)
+FSleep ==
+  /\ fpc = "grace" /\ frozen # <<>> /\ ~GraceDone(Head(frozen))
+  /\ ~(GraceYields /\ \E v \in Views : up[v] = "wait")
+  /\ fpc' = "sleep" /\ woke' = FALSE
   /\ UNCHANGED <<vs, up, reg, active, frozen, mu>>
+
+FWake ==
+  /\ fpc = "sleep" /\ woke
+  /\ fpc' = "grace"
+  /\ UNCHANGED <<vs, up, reg, active, frozen, mu, woke>>
 
 (* A WriteTx waits for flushMu: hand it over (yieldFlush waits until a   *)
 (* waiter is admitted); the grace period resumes later.                   *)
@@ -133,30 +160,31 @@ FYieldGrace ==
        /\ mu' = v
        /\ up' = [up EXCEPT ![v] = "lock"]
   /\ fpc' = "idle"
-  /\ UNCHANGED <<vs, reg, active, frozen>>
+  /\ UNCHANGED <<vs, reg, active, frozen, woke>>
 
 (* A WriteTx installed it meanwhile: nothing left to wait for. *)
 FGraceGone ==
   /\ fpc = "grace" /\ frozen = <<>>
   /\ mu' = None /\ fpc' = "idle"
-  /\ UNCHANGED <<vs, up, reg, active, frozen>>
+  /\ UNCHANGED <<vs, up, reg, active, frozen, woke>>
 
 FInstall ==
   /\ fpc = "install"
   /\ frozen' = Tail(frozen)
   /\ mu' = None /\ fpc' = "idle"
-  /\ UNCHANGED <<vs, up, reg, active>>
+  /\ UNCHANGED <<vs, up, reg, active, woke>>
 
 Next ==
   \/ \E v \in Views : VOpen(v) \/ VCallUpdate(v) \/ VClose(v)
                       \/ TLock(v) \/ TBegin(v) \/ TCommit(v) \/ TFail(v)
   \/ Put \/ FStart \/ FGraceDone \/ FYieldGrace \/ FGraceGone \/ FInstall
+  \/ FSleep \/ FWake
 
 Fair == /\ \A v \in Views : WF_vars(VOpen(v)) /\ WF_vars(VClose(v))
                             /\ WF_vars(TLock(v)) /\ WF_vars(TBegin(v))
                             /\ WF_vars(TCommit(v)) /\ WF_vars(TFail(v))
         /\ WF_vars(FGraceDone) /\ WF_vars(FYieldGrace) /\ WF_vars(FGraceGone)
-        /\ WF_vars(FInstall) /\ WF_vars(FStart)
+        /\ WF_vars(FInstall) /\ WF_vars(FStart) /\ WF_vars(FWake)
 
 Spec == Init /\ [][Next]_vars /\ Fair
 
@@ -165,6 +193,12 @@ TypeOK == /\ Len(frozen) <= MaxFrozen
 
 (* Every View, Update or not, gets to close. *)
 UpdatesReturn == <>(\A v \in Views : vs[v] = "closed")
+
+(* The flusher is not left asleep: once the Views have closed it installs *)
+(* what was frozen and written, and stops. (With UpdatesReturn alone the  *)
+(* Views could all close and leave it sleeping: nothing they wait for     *)
+(* needs it.)                                                              *)
+FlushCompletes == <>[](fpc = "idle" /\ frozen = <<>> /\ ~active)
 
 (* Safety: an install never starts before its grace period ends (FInstall *)
 (* follows FGraceDone with flushMu held; a View cannot register into an    *)
