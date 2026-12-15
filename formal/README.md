@@ -297,8 +297,8 @@ a grace period holding `flushMu` with no yield, or with the writers
 stopped).
 
 `ViewGate.tla`, liveness, under three fairness assumptions. Views need not
-close and a WriteTx need not end: `ViewsOpen`, `TxBegins` (an Update inside
-a View begins or fails though the View stays open), `WritersRun` (a writer
+close and a WriteTx need not end: `ViewsOpen`, `TxBegins` (an Update begins
+or fails though another goroutine's View stays open), `WritersRun` (a writer
 waits for a WriteTx to end, and for no View). Views need not close, WriteTxs
 end: `SyncReturnsWhenDone` (a Sync returns once what was written before it
 is in FlexSpace, whatever Views stay open). Everything ends: `ViewsFinish`,

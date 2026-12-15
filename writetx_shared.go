@@ -33,7 +33,8 @@ func (db *FlexDB) sharedSyncOK() bool {
 // It needs an empty active memtable, with the writers stopped, and it
 // never waits for a reader while it holds them stopped: a View may stay
 // open as long as its caller likes, and its caller may be waiting for a
-// writer, or be the transaction's own. So what it finds frozen it
+// writer. (Its own session's View it never meets: an Update inside one
+// returns ErrNestedTx, SESSIONS.md.) So what it finds frozen it
 // installs only if that memtable's grace period has ended or ends at
 // once (graceEndsSoon); otherwise it leaves it frozen and runs over it.
 // A View is a reader the grace period waits for whenever it opened; asking
@@ -42,9 +43,10 @@ func (db *FlexDB) sharedSyncOK() bool {
 func (db *FlexDB) beginSharedTx(managedByUpdate bool) (*WriteTx, error) {
 	L := &db.topMutRW
 	for {
-		// With a View open, which may be the caller's own, flushMu is
-		// taken as a waiter, which a flusher waiting out that View lets
-		// in.
+		// With a View open, another goroutine's, which may stay open as
+		// long as its caller likes, flushMu is taken as a waiter, which a
+		// flusher waiting out that View lets in: writers do not wait for
+		// readers (MVCC.md). SESSIONS.md, step 7: this was kept.
 		lock := L.lockFlush
 		if db.viewsOpen() {
 			lock = L.lockFlushWaiter
@@ -103,8 +105,9 @@ func (db *FlexDB) beginSharedTx(managedByUpdate bool) (*WriteTx, error) {
 				// It stays frozen: a reader is in the way.
 			case views:
 				// No room to rotate, and a View open: the transaction
-				// fails rather than wait for it (GraceYield.tla, TFail;
-				// as a Put at the hard cap does).
+				// fails rather than wait for it, as long as it may stay
+				// open (GraceYield.tla, TFail; as a Put at the hard cap
+				// does).
 				release()
 				return nil, fmt.Errorf("flexdb: begin write transaction: a frozen memtable waits for an open View: %w", ErrMemoryFull)
 			default:

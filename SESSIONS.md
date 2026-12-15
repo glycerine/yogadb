@@ -454,21 +454,29 @@ own Session, waits for itself through the other goroutine. No identity
 check can see that. The Session and View documentation says so: inside a
 transaction, do not wait for another goroutine's database call.
 
-**What this allows: removing the WriteTx part of the GraceYield
-machinery.** With an Update inside a View an error in one Session, and a
-user error across two, no correct program has a WriteTx begin that waits
-for a View its own goroutine holds. The parts that exist only for that
-case can go:
-- the View-open path of `lockFlushWaiter` used by `beginSharedTx`;
-- the flusher's yield to a WriteTx counted in `flushAwaited`;
-- the WriteTx side of `GraceYield.tla` and of `ViewGate.tla`'s `TxBegins`;
-- the tests that exercise it, such as
-  `TestUpdateInsideViewWithSyncWaiting` and `TestUpdateInsideView*`.
+**What this was to allow: removing the WriteTx part of the GraceYield
+machinery. Surveyed in step 7 (2026-12-15), and kept.** The plan's
+premise was that the WriteTx's counted-waiter path in `beginSharedTx`
+(`lockFlushWaiter` with a View open, the flusher's yield to it, the
+`ErrMemoryFull` failure when a frozen memtable waits for a View) exists
+only for an Update inside its own goroutine's View. It does not. It also
+lets an Update on one goroutine begin while another goroutine's View is
+open and the flusher is waiting out that View's grace period. With the
+path turned off, `TestUpdateWhileViewOpenBehindFlush` and
+`TestUpdateWhileViewOpenWithSyncWaiting` hang: their goroutine holds the
+View until the Update returns. A program that does not wait would not
+hang, but its Update would wait for as long as the other goroutine kept
+its View open, against MVCC.md's "writers never wait for readers". So it
+stays, and step 7 restated why: the comments, the tests (renamed from
+`TestUpdateInsideView*`) and `ViewGate.tla`'s `TxBegins` now speak of
+another goroutine's View, not the Update's own.
 
-Views and maintenance also use the yield, so only the WriteTx part goes.
-Which code exactly is to be settled by its own survey, after steps 1 to 4
-(step 7 of section 10). That survey also checks the remaining audit
-findings against the new rules, since some may become user errors too.
+The survey also checked the audit findings (~/trash/modeling-brief.md)
+against the rules. Fixed with tests: D-2, D-3, D-4, D-7, D-9, D-28, D-30,
+D-31. Now `ErrNestedTx`: D-1, D-5, D-6, D-8. D-65: calls after Close
+return `ErrClosed`; calls in flight during Close still race. The others
+(lock fairness, durability, crash safety, data races) are outside this
+plan.
 
 ## 9. Later, once Sessions exist
 
@@ -512,7 +520,7 @@ findings against the new rules, since some may become user errors too.
      WriteTx.
    - Debug-mode tests: a Session used from another goroutine; a second
      Session in one goroutine; Close with a transaction open.
-   - Existing tests that nest on purpose (`TestUpdateInsideView*`,
+   - Existing tests that nest on purpose (`TestUpdateWhileViewOpen*`,
      `TestPutInsideViewFullMemtable`) are rewritten: either to expect
      `ErrNestedTx`, or to use two goroutines where the cross-goroutine
      path is the point.
@@ -522,7 +530,8 @@ findings against the new rules, since some may become user errors too.
 
 7. **Remove the WriteTx yield machinery (section 8).** Survey first, then
    change the code and the TLA models together, and re-run the model
-   checks. One commit.
+   checks. One commit. Done as a survey and a restatement: the machinery
+   is kept (section 8).
 
 Step 1 is large but mechanical. Steps 2 and 3 are the substance. Each
 step is its own commit, with the suite green after each.

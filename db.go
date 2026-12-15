@@ -6989,8 +6989,9 @@ flush:
 		// G2: no reader whose snapshot may be below fz's versions is
 		// left before the install starts. Holds flushMu only, and lets
 		// it go to a View, maintenance operation or WriteTx waiting for
-		// it: one may be inside a View this grace period waits for
-		// (GraceYield.tla, FYieldGrace).
+		// it: the grace period waits for Views, which may stay open as
+		// long as their callers like, and writers do not wait for
+		// readers (GraceYield.tla, FYieldGrace).
 		for spins := 0; !db.mvcc.graceEndedSince(db.frozenE); spins++ {
 			if L.flushAwaited.Load() > 0 {
 				db.flushYields.Add(1)

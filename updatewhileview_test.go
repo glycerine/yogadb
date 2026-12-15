@@ -6,11 +6,12 @@ import (
 	"time"
 )
 
-// TestUpdateInsideView: an Update inside a View's fn returns, whether the
+// TestUpdateWhileViewOpen: an Update on another goroutine returns while a
+// View stays open (the test's goroutine waits for it there), whether the
 // memtable holds writes or not, so long as no older frozen memtable is
 // still waiting to be installed; the View does not see what it wrote,
 // and a View begun after does.
-func TestUpdateInsideView(t *testing.T) {
+func TestUpdateWhileViewOpen(t *testing.T) {
 	for _, c := range []string{"empty", "written", "frozen", "empty-abort", "written-abort", "frozen-abort"} {
 		pre, abort := c, false
 		if n := len(c) - len("-abort"); n > 0 && c[n:] == "-abort" {
@@ -88,10 +89,10 @@ func TestUpdateInsideView(t *testing.T) {
 
 var errAbortTx = errors.New("abort the transaction")
 
-// TestUpdateInsideViewRecovers: a transaction committed inside a View,
+// TestUpdateWhileViewOpenRecovers: a transaction committed inside a View,
 // beside a frozen memtable left uninstalled, is all there after a reopen
 // with no Sync, and so are the frozen memtable's writes.
-func TestUpdateInsideViewRecovers(t *testing.T) {
+func TestUpdateWhileViewOpenRecovers(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &Config{DisableBackgroundFlush: true}
 	db, err := OpenFlexDB(dir, cfg)
@@ -130,13 +131,14 @@ func TestUpdateInsideViewRecovers(t *testing.T) {
 	}
 }
 
-// TestUpdateInsideViewBehindFlush: the background flusher rotates while a
+// TestUpdateWhileViewOpenBehindFlush: the background flusher rotates while a
 // View is open and waits out that View in its grace period; then the
-// active memtable gets writes, and Update is called inside the View. It
-// must return (GraceYield.tla): the flusher lets flushMu go to it, and it
-// fails with ErrMemoryFull rather than wait for its own View. After the
+// active memtable gets writes, and an Update starts on another goroutine.
+// It must return while the View stays open (GraceYield.tla): the flusher
+// lets flushMu go to it, and it fails with ErrMemoryFull rather than wait
+// for a View that may stay open as long as its caller likes. After the
 // View, Updates work again and the flush finishes.
-func TestUpdateInsideViewBehindFlush(t *testing.T) {
+func TestUpdateWhileViewOpenBehindFlush(t *testing.T) {
 	db, _ := openTestDB(t, &Config{BackgroundFlushInterval: time.Hour})
 	defer db.Close()
 	panicOn(db.sess().View(func(ro *ReadOnlyTx) error {

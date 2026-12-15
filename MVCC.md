@@ -1626,7 +1626,7 @@ which a WriteTx begun with a View open uses); a WriteTx that must
 install a frozen memtable whose grace period has not ended fails with
 `ErrMemoryFull` instead of waiting, as a Put at the hard cap does. One
 frozen slot suffices; a second without the failure would still hang
-(`GraceYield_Bug_twowait`). `TestUpdateInsideViewBehindFlush`.
+(`GraceYield_Bug_twowait`). `TestUpdateWhileViewOpenBehindFlush`.
 
 **Newer unified_bench (gomap `recent`, b66b508e6), 20a3152 against
 master, 3 rounds a configuration.** Prefix Scan 2.0-2.9M keys/s against

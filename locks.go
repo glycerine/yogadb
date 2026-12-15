@@ -530,9 +530,10 @@ func (l *dbLocks) unlockFlush() {
 // flushWaiting is set by whoever waits in lockFlush, not by the flusher
 // alone: a Sync queued behind a flusher that is waiting out a View keeps
 // it set until that View closes. A caller that waited for it first was
-// not counted, so that flusher never let it in: an Update inside that
-// View waited for its own View (ViewGate.tla, TxBegins;
-// TestUpdateInsideViewWithSyncWaiting). Counted, it makes the flusher let
+// not counted, so that flusher never let it in: an Update begun while
+// that View was open waited for it to close, which it might never do
+// while its goroutine waited for the Update (ViewGate.tla, TxBegins;
+// TestUpdateWhileViewOpenWithSyncWaiting). Counted, it makes the flusher let
 // flushMu go; whoever set flushWaiting then gets flushMu and clears it.
 func (l *dbLocks) lockFlushWaiter() {
 	for {

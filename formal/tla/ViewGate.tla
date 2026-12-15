@@ -69,7 +69,7 @@
 (* MaxStarts bounds how many operations that take flushMu ahead of the    *)
 (* waiters start: the flusher's ticks, the Syncs, the WriteTxs. 0 is no   *)
 (* bound. Ahead means what it says: a waiter (a maintenance operation, an *)
-(* Update inside a View) gets flushMu when nobody who goes ahead wants    *)
+(* Update begun with a View open) gets flushMu when nobody ahead wants   *)
 (* it, and a stream of those that never lets up holds it off for ever.    *)
 (* ViewGate_Known_storm_live.cfg and ViewGate_Known_tickstorm_live.cfg    *)
 (* state that. With a bound the waiter gets in whatever the ones ahead    *)
@@ -1116,9 +1116,13 @@ NestedOpens ==
 NestedCloses ==
   \A v \in Views : npc[v] = "n_xmu" ~> npc[v] = "n_none"
 
-(* An Update inside a View begins, or fails, though the View stays open:   *)
-(* a WriteTx that starts with a view group open has begun or failed by     *)
-(* the time that group closes, if it ever does.                            *)
+(* An Update begins, or fails, though a View stays open: a WriteTx that    *)
+(* starts with a view group open has begun or failed by the time that     *)
+(* group closes, if it ever does. Writers do not wait for readers. Since   *)
+(* SESSIONS.md the View is another goroutine's (an Update inside its own  *)
+(* session's View returns ErrNestedTx); one that waits for the Update     *)
+(* would deadlock without this, and one that does not would hold it up    *)
+(* for as long as it stays open.                                           *)
 TxBegins ==
   \A t \in Txs : (pc[t] = "t_probe1" /\ gate = Group)
                    ~> (pc[t] \in {"t_body", "t_idle"} \/ gate # Group)

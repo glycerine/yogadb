@@ -58,8 +58,9 @@ func waitFlushSettled(t *testing.T, db *FlexDB) bool {
 	return prev
 }
 
-// TestUpdateInsideViewWithSyncWaiting: an Update inside a View begins,
-// also when a Sync is waiting for the flush that waits for that View.
+// TestUpdateWhileViewOpenWithSyncWaiting: an Update begins while another
+// goroutine's View stays open, also when a Sync is waiting for the flush
+// that waits for that View.
 //
 // The flusher waits out the Views open before its rotation holding
 // flushMu, and lets flushMu go to a WriteTx begun with a View open
@@ -67,9 +68,10 @@ func waitFlushSettled(t *testing.T, db *FlexDB) bool {
 // itself there only after it had waited for flushWaiting to clear. A Sync
 // (any second caller of lockFlush) queued behind the flusher keeps
 // flushWaiting set for as long as it waits: until the View closes. So
-// the transaction was never counted, the flusher never let it in, and an
-// Update inside that View waited for its own View to close.
-func TestUpdateInsideViewWithSyncWaiting(t *testing.T) {
+// the transaction was never counted, the flusher never let it in, and
+// the Update waited for the View to close. (The test's goroutine holds
+// the View until the Update returns: there, a deadlock.)
+func TestUpdateWhileViewOpenWithSyncWaiting(t *testing.T) {
 	db, _ := openTestDB(t, &Config{BackgroundFlushInterval: time.Hour})
 	synced := make(chan error, 1)
 	done := make(chan error, 1)
@@ -227,7 +229,7 @@ func TestUpdateBeginDoesNotWaitForView(t *testing.T) {
 // that lets the spare be reused: for every reader registered by then,
 // that View among them, with no yield. Sync did not return until the View
 // closed; behind it waited the flusher, maintenance and every WriteTx,
-// and an Update inside that View was a deadlock.
+// and an Update while that View stayed open waited for it.
 func TestSyncDoesNotWaitForLaterView(t *testing.T) {
 	db, _ := openTestDB(t, &Config{DisableBackgroundFlush: true})
 	putMany(db, 100_000)
