@@ -1,9 +1,9 @@
 /-
-The lock order as the code has it since MVCC.md step 3c (locks.go), for a
-memtable that Views read at a snapshot (viewStopsWriters false, the
-default). `LockOrder.lean` has the order of NEW_LOCKING.md, in which a view
-group stops the writers and holds flushMu; that order is still the code's
-for the wormhole memtable. Here:
+The lock order as the code has it since MVCC.md step 3c (locks.go): Views
+read the memtable at a snapshot. `LockOrder.lean` has the order of
+NEW_LOCKING.md, in which a view group stops the writers and holds flushMu;
+the code kept that order for the wormhole memtable until it was removed
+(29c1bb4), and no longer has it. Here:
 
 * `viewGate` is a lock of its own, between `viewMu` and `flushMu`. The view
   group holds it and nothing else; a maintenance operation takes it first.

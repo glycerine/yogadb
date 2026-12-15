@@ -443,7 +443,7 @@ waited 42ms at most and a Sync 28ms; against one, 22ms and 9ms.
   `recoverVacuumKV` or `keyStable.lookup` needs the matching change here.
 - `ViewGate.tla` has no data: `active` and `frozen` say only whether each
   memtable holds anything. It has no read stripes and no fast gate
-  (`NewLocking.tla`, `MVCC.tla`), no `viewStopsWriters` mode, no Close.
+  (`NewLocking.tla`, `MVCC.tla`), and no Close.
   The states that need the exclusive lock (a snapshot, a restore, an
   auto-vacuum that is due) are one nondeterministic choice each
   (`FlusherMayNeedX`, `TxMayNeedX`).
