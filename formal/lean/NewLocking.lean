@@ -12,3 +12,5 @@ import NewLocking.Chain
 import NewLocking.Split
 import NewLocking.Cow
 import NewLocking.Seq
+import NewLocking.GraceWake
+import NewLocking.GraceWakeLive

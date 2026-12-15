@@ -439,6 +439,9 @@ waited 42ms at most and a Sync 28ms; against one, 22ms and 9ms.
 | | `yoga3_no_deadlock` | no deadlock among them, with the view group's exit (L5) as the one exception |
 | | `writer_holds_flushMu`, `writer_holds_stripes`, `reader_holds_guard`, `lower_guarded` | whoever changes the lower layer's working copy holds `flushMu` and every read stripe; whoever reads it in place holds `flushMu` or a read stripe; so no two such operations run at once |
 | | `viewFindLazy_old_unguarded` | the bug of 30258a8: a View's Find(LAZY_SMALL) read the working copy holding neither |
+| `GraceWake.lean` | `grace_safe` | `GraceSafe` of `GraceWake.tla` (config `GraceWake_free`): a waiter is done only once every reader registered at or before `e0` has left; for any number of readers, Views among them, stripes, rounds and runs of advanceGrace |
+| `GraceWakeLive.lean` | `reach_linv` | in every reachable state, no lost wakeup: a waiter blocked with its generation open has a wake on its way (a reader about to wake, a counter whose last reader will, `missed` with a swap to come, or for S an armed timer when a View is what it waits for) |
+| | `waiters_return` | `WaitersReturn`: under `Fair`, in every behavior F and S each return, and stay returned; for the same parameters, unbounded. TLC's run of `GraceWake_free` (2 readers, 2 stripes, 1 round, 1 run) did not finish |
 
 ### Limits of these models
 

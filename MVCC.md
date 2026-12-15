@@ -1684,6 +1684,13 @@ has a switch, and with it off a waiter sleeps for good (`Returns`,
 | `GraceWake_Bug_viewcountlate` | a View counted in `views` after it counts as a reader | | `WaitersReturn` violated |
 | `GraceWake_Bug_notimeoutwake` | the timer sets its flag and wakes no one | | `WaitersReturn` violated |
 
+`GraceWake_free` (every wake source, both waiters free to wait at once)
+is proved in Lean rather than checked: `formal/lean/NewLocking/GraceWake.lean`
+(`grace_safe`) and `GraceWakeLive.lean` (`waiters_return`), for any number
+of readers, Views, stripes, rounds and runs of advanceGrace. The proof's
+inductive invariant states the no-lost-wakeup rule outright: every waiter
+blocked with its generation open has a wake on its way.
+
 **Fail-stop (b4ec998, c5dcbf2 and the commit after; failstop.go).** A
 write to the disk that fails inside the database panics. A flush that
 panicked kept `flushMu`, and at times the read stripes and the writers;
