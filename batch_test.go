@@ -18,7 +18,7 @@ func TestFlexDB_BatchBasic(t *testing.T) {
 	_ = fs
 	//vv("fs = '%#v'", fs)
 
-	batch := db.NewBatch()
+	batch := db.sess().NewBatch()
 	batch.Set("k1", []byte("v1"), 0)
 	batch.Set("k2", []byte("v2"), 0)
 	batch.Set("k3", []byte("v3"), 0)
@@ -39,7 +39,7 @@ func TestFlexDB_BatchOverwrite(t *testing.T) {
 
 	mustPut(t, db, "k1", "original")
 
-	batch := db.NewBatch()
+	batch := db.sess().NewBatch()
 	batch.Set("k1", []byte("updated"), 0)
 	batch.Set("k1", []byte("final"), 0)
 	if _, err := batch.Commit(false); err != nil {
@@ -55,7 +55,7 @@ func TestFlexDB_BatchEmpty(t *testing.T) {
 	db, _ := openTestDB(t, nil)
 	mustPut(t, db, "k1", "v1")
 
-	batch := db.NewBatch()
+	batch := db.sess().NewBatch()
 	if _, err := batch.Commit(false); err != nil {
 		t.Fatal(err)
 	}
@@ -75,7 +75,7 @@ func TestFlexDB_BatchPersistence(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	batch := db.NewBatch()
+	batch := db.sess().NewBatch()
 	for i := 0; i < 100; i++ {
 		batch.Set(fmt.Sprintf("key%03d", i), []byte(fmt.Sprintf("val%03d", i)), 0)
 	}
@@ -83,7 +83,7 @@ func TestFlexDB_BatchPersistence(t *testing.T) {
 		t.Fatal(err)
 	}
 	batch.Close()
-	db.Sync()
+	db.sess().Sync()
 	db.Close()
 
 	// Reopen and verify.
@@ -102,7 +102,7 @@ func Test630_FlexDB_BatchMany(t *testing.T) {
 	db, fs := openTestDB(t, nil)
 	_ = fs
 	const n = 10000
-	batch := db.NewBatch()
+	batch := db.sess().NewBatch()
 	nWrit := 0
 	for i := 0; i < n; i++ {
 		key := fmt.Sprintf("key%06d", i)
@@ -115,7 +115,7 @@ func Test630_FlexDB_BatchMany(t *testing.T) {
 	}
 	batch.Close()
 
-	db.Sync()
+	db.sess().Sync()
 
 	for i := 0; i < n; i++ {
 		mustGet(t, db, fmt.Sprintf("key%06d", i), fmt.Sprintf("val%06d", i))
@@ -193,7 +193,7 @@ func batchLoadAndReadOut(fs vfs.FS, t *testing.T, db *FlexDB, dataPath string) e
 
 	// Configuration for batching
 	const maxBatchCount = 10000
-	batch := db.NewBatch()
+	batch := db.sess().NewBatch()
 	defer batch.Close()
 	currentBatchCount := 0
 
@@ -239,7 +239,7 @@ func batchLoadAndReadOut(fs vfs.FS, t *testing.T, db *FlexDB, dataPath string) e
 			panicOn(err)
 		}
 	}
-	db.Sync()
+	db.sess().Sync()
 	db.AllowReads()
 
 	//vv("lines = %v; duplicates = %v; unique seen = %v", lines, duplicates, len(verify))
@@ -252,7 +252,7 @@ func batchLoadAndReadOut(fs vfs.FS, t *testing.T, db *FlexDB, dataPath string) e
 
 	// write back out, to check completeness (no data is lost) and sorted-ness (proper order).
 	saw := 0
-	db.View(func(roDB *ReadOnlyTx) error {
+	db.sess().View(func(roDB *ReadOnlyTx) error {
 		roDB.Ascend("", func(key string, value []byte, vtyp uint64, hlc HLC) bool {
 			saw++
 			_, ok := verify[key]
@@ -272,7 +272,7 @@ func batchLoadAndReadOut(fs vfs.FS, t *testing.T, db *FlexDB, dataPath string) e
 		alwaysPrintf("bad! nLeft = %v that were not gotten back out after being put in!", nLeft)
 		i := 0
 		for k := range verify {
-			_, inDB, _, _, _ := db.Get(k) // looks like none of them are in the db.
+			_, inDB, _, _, _ := db.sess().Get(k) // looks like none of them are in the db.
 
 			fmt.Printf("in but not out [%02d]: '%v'  (inDB: %v)\n", i, k, inDB)
 			i++

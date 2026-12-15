@@ -28,10 +28,10 @@ func TestViewFindLazySmallDuringInstall(t *testing.T) {
 	key := func(i int) string { return fmt.Sprintf("k%04d", 2*i) }
 	val := func(i int) string { return fmt.Sprintf("value-of-%04d-%s", 2*i, strings.Repeat("x", i%7)) }
 	for i := 0; i < n; i++ {
-		_, err := db.Put(key(i), []byte(val(i)), 0)
+		_, err := db.sess().Put(key(i), []byte(val(i)), 0)
 		panicOn(err)
 	}
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
@@ -54,7 +54,7 @@ func TestViewFindLazySmallDuringInstall(t *testing.T) {
 				default:
 				}
 				i := j % n
-				kvc, exact, err := db.Find(GTE|LAZY_SMALL, key(i))
+				kvc, exact, err := db.sess().Find(GTE|LAZY_SMALL, key(i))
 				finds.Add(1)
 				if err != nil || kvc == nil {
 					s := fmt.Sprintf("Find(GTE|LAZY_SMALL, %q): kvc=%v err=%v", key(i), kvc, err)
@@ -78,10 +78,10 @@ func TestViewFindLazySmallDuringInstall(t *testing.T) {
 	rounds := 0
 	for ; time.Now().Before(deadline) && bad.Load() == nil; rounds++ {
 		for i := rounds % 3; i < n; i += 3 {
-			_, err := db.Put(fmt.Sprintf("%s_%06d", key(i), rounds), []byte("w"), 0)
+			_, err := db.sess().Put(fmt.Sprintf("%s_%06d", key(i), rounds), []byte("w"), 0)
 			panicOn(err)
 		}
-		panicOn(db.Sync())
+		panicOn(db.sess().Sync())
 	}
 	close(stop)
 	wg.Wait()

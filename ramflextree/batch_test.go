@@ -11,7 +11,7 @@ import (
 func TestFlexDB_BatchBasic(t *testing.T) {
 	db := openTestDB(t, nil)
 
-	batch := db.NewBatch()
+	batch := db.sess().NewBatch()
 	batch.Set("k1", []byte("v1"), 0)
 	batch.Set("k2", []byte("v2"), 0)
 	batch.Set("k3", []byte("v3"), 0)
@@ -32,7 +32,7 @@ func TestFlexDB_BatchOverwrite(t *testing.T) {
 
 	mustPut(t, db, "k1", "original")
 
-	batch := db.NewBatch()
+	batch := db.sess().NewBatch()
 	batch.Set("k1", []byte("updated"), 0)
 	batch.Set("k1", []byte("final"), 0)
 	if _, err := batch.Commit(false); err != nil {
@@ -48,7 +48,7 @@ func TestFlexDB_BatchEmpty(t *testing.T) {
 	db := openTestDB(t, nil)
 	mustPut(t, db, "k1", "v1")
 
-	batch := db.NewBatch()
+	batch := db.sess().NewBatch()
 	if _, err := batch.Commit(false); err != nil {
 		t.Fatal(err)
 	}
@@ -62,7 +62,7 @@ func Test630_FlexDB_BatchMany(t *testing.T) {
 	db := openTestDB(t, nil)
 
 	const n = 10000
-	batch := db.NewBatch()
+	batch := db.sess().NewBatch()
 	nWrit := 0
 	for i := 0; i < n; i++ {
 		key := fmt.Sprintf("key%06d", i)
@@ -75,7 +75,7 @@ func Test630_FlexDB_BatchMany(t *testing.T) {
 	}
 	batch.Close()
 
-	db.Sync()
+	db.sess().Sync()
 
 	for i := 0; i < n; i++ {
 		mustGet(t, db, fmt.Sprintf("key%06d", i), fmt.Sprintf("val%06d", i))

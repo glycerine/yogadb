@@ -63,13 +63,13 @@ func TestSharedWAL_ReplayMatchesMemtable(t *testing.T) {
 				k := keys[(i*7+w*131)%nkeys]
 				switch {
 				case i%50 == 49:
-					panicOn(db.Delete(k))
+					panicOn(db.sess().Delete(k))
 				case i%10 == 9:
-					panicOn(db.Merge(k, func(old []byte, exists bool, _ uint64) ([]byte, bool, bool, uint64) {
+					panicOn(db.sess().Merge(k, func(old []byte, exists bool, _ uint64) ([]byte, bool, bool, uint64) {
 						return append([]byte(fmt.Sprintf("m%d.%06d.", w, i)), pad[:20]...), true, false, 0
 					}))
 				default:
-					_, err := db.Put(k, append([]byte(fmt.Sprintf("w%d.%06d.", w, i)), pad...), 0)
+					_, err := db.sess().Put(k, append([]byte(fmt.Sprintf("w%d.%06d.", w, i)), pad...), 0)
 					panicOn(err)
 				}
 			}
@@ -86,11 +86,11 @@ func TestSharedWAL_ReplayMatchesMemtable(t *testing.T) {
 	}
 	want := make([]state, nkeys)
 	for i, k := range keys {
-		v, found, _, _, err := db.Get(k)
+		v, found, _, _, err := db.sess().Get(k)
 		panicOn(err)
 		want[i] = state{string(v), found}
 	}
-	wantLen := db.LenExact()
+	wantLen := db.sess().LenExact()
 	panicOn(db.flushMemWal())
 
 	crashed := fs.CrashClone(vfs.CrashCloneCfg{UnsyncedDataPercent: 100, RNG: rand.New(rand.NewPCG(1, 2))})
@@ -100,13 +100,13 @@ func TestSharedWAL_ReplayMatchesMemtable(t *testing.T) {
 	}
 	db2.AllowReads()
 	for i, k := range keys {
-		v, found, _, _, err := db2.Get(k)
+		v, found, _, _, err := db2.sess().Get(k)
 		panicOn(err)
 		if found != want[i].found || string(v) != want[i].val {
 			t.Fatalf("key %s: replay gave (%q, %v), the memtable had (%q, %v)", k, v, found, want[i].val, want[i].found)
 		}
 	}
-	if got := db2.LenExact(); got != wantLen {
+	if got := db2.sess().LenExact(); got != wantLen {
 		t.Fatalf("Len after replay = %d, want %d", got, wantLen)
 	}
 	db2.Close()

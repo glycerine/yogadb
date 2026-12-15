@@ -104,21 +104,21 @@ func openTestDBAt(fs vfs.FS, t *testing.T, dir string, cfg *Config) *FlexDB {
 
 func mustPut(t *testing.T, db *FlexDB, key, value string) {
 	t.Helper()
-	if _, err := db.Put(key, []byte(value), 0); err != nil {
+	if _, err := db.sess().Put(key, []byte(value), 0); err != nil {
 		t.Fatalf("Put(%q, %q): %v", key, value, err)
 	}
 }
 
 func mustPutVtyp(t *testing.T, db *FlexDB, key, value string, vtyp uint64) {
 	t.Helper()
-	if _, err := db.Put(key, []byte(value), vtyp); err != nil {
+	if _, err := db.sess().Put(key, []byte(value), vtyp); err != nil {
 		t.Fatalf("Put(%q, %q, %v): %v", key, value, vtyp, err)
 	}
 }
 
 func mustDelete(t *testing.T, db *FlexDB, key string) {
 	t.Helper()
-	if err := db.Delete(key); err != nil {
+	if err := db.sess().Delete(key); err != nil {
 		t.Fatalf("Delete(%q): %v", key, err)
 	}
 }
@@ -126,7 +126,7 @@ func mustDelete(t *testing.T, db *FlexDB, key string) {
 func mustGet(t *testing.T, db *FlexDB, key, wantValue string) {
 	t.Helper()
 	db.AllowReads()
-	val, ok, _, _, err := db.Get(key)
+	val, ok, _, _, err := db.sess().Get(key)
 	if err != nil {
 		t.Fatalf("Get(%q): %v", key, err)
 	}
@@ -141,7 +141,7 @@ func mustGet(t *testing.T, db *FlexDB, key, wantValue string) {
 func mustNotGet(t *testing.T, db *FlexDB, key string) {
 	t.Helper()
 	db.AllowReads()
-	val, ok, _, _, err := db.Get(key)
+	val, ok, _, _, err := db.sess().Get(key)
 	if err != nil {
 		t.Fatalf("Get(%q): %v", key, err)
 	}
@@ -153,7 +153,7 @@ func mustNotGet(t *testing.T, db *FlexDB, key string) {
 func mustMiss(t *testing.T, db *FlexDB, key string) {
 	t.Helper()
 	db.AllowReads()
-	val, ok, vtyp, _, err := db.Get(key)
+	val, ok, vtyp, _, err := db.sess().Get(key)
 	_ = vtyp
 	if err != nil {
 		t.Fatalf("Get(%q): %v", key, err)
@@ -247,30 +247,30 @@ func TestFlexDB_WriteValidationRejectsEmptyKeysEverywhere(t *testing.T) {
 
 	t.Run("direct put", func(t *testing.T) {
 		db, _ := openTestDB(t, nil)
-		_, err := db.Put("", []byte("value"), 0)
+		_, err := db.sess().Put("", []byte("value"), 0)
 		wantErr(t, "Put", err)
 	})
 
 	t.Run("direct delete", func(t *testing.T) {
 		db, _ := openTestDB(t, nil)
-		wantErr(t, "Delete", db.Delete(""))
+		wantErr(t, "Delete", db.sess().Delete(""))
 	})
 
 	t.Run("batch set", func(t *testing.T) {
 		db, _ := openTestDB(t, nil)
-		batch := db.NewBatch()
+		batch := db.sess().NewBatch()
 		wantErr(t, "Batch.Set", batch.Set("", []byte("value"), 0))
 	})
 
 	t.Run("batch set bytes", func(t *testing.T) {
 		db, _ := openTestDB(t, nil)
-		batch := db.NewBatch()
+		batch := db.sess().NewBatch()
 		wantErr(t, "Batch.SetBytes", batch.SetBytes(nil, []byte("value"), 0))
 	})
 
 	t.Run("batch delete", func(t *testing.T) {
 		db, _ := openTestDB(t, nil)
-		batch := db.NewBatch()
+		batch := db.sess().NewBatch()
 		batch.Delete("")
 		_, err := batch.Commit(false)
 		wantErr(t, "Batch.Delete Commit", err)
@@ -278,7 +278,7 @@ func TestFlexDB_WriteValidationRejectsEmptyKeysEverywhere(t *testing.T) {
 
 	t.Run("write tx put", func(t *testing.T) {
 		db, _ := openTestDB(t, nil)
-		err := db.Update(func(tx *WriteTx) error {
+		err := db.sess().Update(func(tx *WriteTx) error {
 			_, err := tx.Put("", []byte("value"), 0)
 			return err
 		})
@@ -287,7 +287,7 @@ func TestFlexDB_WriteValidationRejectsEmptyKeysEverywhere(t *testing.T) {
 
 	t.Run("write tx delete", func(t *testing.T) {
 		db, _ := openTestDB(t, nil)
-		err := db.Update(func(tx *WriteTx) error {
+		err := db.sess().Update(func(tx *WriteTx) error {
 			return tx.Delete("")
 		})
 		wantErr(t, "WriteTx.Delete", err)
@@ -296,7 +296,7 @@ func TestFlexDB_WriteValidationRejectsEmptyKeysEverywhere(t *testing.T) {
 	t.Run("merge", func(t *testing.T) {
 		db, _ := openTestDB(t, nil)
 		called := false
-		err := db.Merge("", func(oldVal []byte, exists bool, oldVtyp uint64) ([]byte, bool, bool, uint64) {
+		err := db.sess().Merge("", func(oldVal []byte, exists bool, oldVtyp uint64) ([]byte, bool, bool, uint64) {
 			called = true
 			return []byte("value"), true, false, oldVtyp
 		})
@@ -348,7 +348,7 @@ func TestFlexDB_SyncAndGet(t *testing.T) {
 
 	mustPut(t, db, "key1", "val1")
 	mustPut(t, db, "key2", "val2")
-	db.Sync()
+	db.sess().Sync()
 
 	mustGet(t, db, "key1", "val1")
 	mustGet(t, db, "key2", "val2")
@@ -363,7 +363,7 @@ func TestFlexDB_Persistence(t *testing.T) {
 	mustPut(t, db, "key1", "val1")
 	mustPut(t, db, "key2", "val2")
 	mustPut(t, db, "key3", "val3")
-	db.Sync()
+	db.sess().Sync()
 	db.Close()
 
 	db2 := openTestDBAt(fs, t, dir, nil)
@@ -401,10 +401,10 @@ func TestFlexDB_DeletePersistence(t *testing.T) {
 	db := openTestDBAt(fs, t, dir, nil)
 	mustPut(t, db, "k1", "v1")
 	mustPut(t, db, "k2", "v2")
-	db.Sync()
+	db.sess().Sync()
 
 	mustDelete(t, db, "k1")
-	db.Sync()
+	db.sess().Sync()
 	db.Close()
 
 	db2 := openTestDBAt(fs, t, dir, nil)
@@ -424,7 +424,7 @@ func TestFlexDB_ManyKeys(t *testing.T) {
 		keys[i] = fmt.Sprintf("key%06d", i)
 		mustPut(t, db, keys[i], fmt.Sprintf("val%06d", i))
 	}
-	db.Sync()
+	db.sess().Sync()
 
 	for i, k := range keys {
 		mustGet(t, db, k, fmt.Sprintf("val%06d", i))
@@ -443,7 +443,7 @@ func TestFlexDB_ManyKeysPersistence(t *testing.T) {
 		keys[i] = fmt.Sprintf("key%06d", i)
 		mustPut(t, db, keys[i], fmt.Sprintf("val%06d", i))
 	}
-	db.Sync()
+	db.sess().Sync()
 	db.Close()
 
 	db2 := openTestDBAt(fs, t, dir, nil)
@@ -460,13 +460,13 @@ func TestFlexDB_UpdateAfterSync(t *testing.T) {
 	for i := 0; i < 50; i++ {
 		mustPut(t, db, fmt.Sprintf("key%03d", i), fmt.Sprintf("original%03d", i))
 	}
-	db.Sync()
+	db.sess().Sync()
 
 	// Update every other key
 	for i := 0; i < 50; i += 2 {
 		mustPut(t, db, fmt.Sprintf("key%03d", i), fmt.Sprintf("updated%03d", i))
 	}
-	db.Sync()
+	db.sess().Sync()
 
 	for i := 0; i < 50; i++ {
 		k := fmt.Sprintf("key%03d", i)
@@ -485,13 +485,13 @@ func TestFlexDB_DeleteAfterSync(t *testing.T) {
 	for i := 0; i < 50; i++ {
 		mustPut(t, db, fmt.Sprintf("k%03d", i), fmt.Sprintf("v%03d", i))
 	}
-	db.Sync()
+	db.sess().Sync()
 
 	// Delete every third key
 	for i := 0; i < 50; i += 3 {
 		mustDelete(t, db, fmt.Sprintf("k%03d", i))
 	}
-	db.Sync()
+	db.sess().Sync()
 
 	for i := 0; i < 50; i++ {
 		k := fmt.Sprintf("k%03d", i)
@@ -568,11 +568,11 @@ func TestFlexDB_GetKVReportsAccurateVptrLength(t *testing.T) {
 	db := openTestDBAt(fs, t, dir, cfg)
 
 	smallDirect := []byte("small-direct")
-	if _, err := db.Put("small-direct", smallDirect, 0); err != nil {
+	if _, err := db.sess().Put("small-direct", smallDirect, 0); err != nil {
 		t.Fatal(err)
 	}
 	db.AllowReads()
-	kv, err := db.GetKV("small-direct")
+	kv, err := db.sess().GetKV("small-direct")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -587,7 +587,7 @@ func TestFlexDB_GetKVReportsAccurateVptrLength(t *testing.T) {
 	}
 	kv.Close()
 
-	batch := db.NewBatch()
+	batch := db.sess().NewBatch()
 	smallBatch := []byte("small-batch")
 	if err := batch.Set("small-batch", smallBatch, 0); err != nil {
 		t.Fatal(err)
@@ -595,7 +595,7 @@ func TestFlexDB_GetKVReportsAccurateVptrLength(t *testing.T) {
 	if _, err := batch.Commit(false); err != nil {
 		t.Fatal(err)
 	}
-	kv, err = db.GetKV("small-batch")
+	kv, err = db.sess().GetKV("small-batch")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -612,7 +612,7 @@ func TestFlexDB_GetKVReportsAccurateVptrLength(t *testing.T) {
 
 	byteKey := []byte("bytes-batch")
 	byteVal := []byte("bytes-value")
-	batch = db.NewBatch()
+	batch = db.sess().NewBatch()
 	if err := batch.SetBytes(byteKey, byteVal, 0); err != nil {
 		t.Fatal(err)
 	}
@@ -621,7 +621,7 @@ func TestFlexDB_GetKVReportsAccurateVptrLength(t *testing.T) {
 	if _, err := batch.Commit(false); err != nil {
 		t.Fatal(err)
 	}
-	got, ok, _, _, err := db.Get("bytes-batch")
+	got, ok, _, _, err := db.sess().Get("bytes-batch")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -632,14 +632,14 @@ func TestFlexDB_GetKVReportsAccurateVptrLength(t *testing.T) {
 		t.Fatalf("SetBytes did not copy caller buffers: got %q", got)
 	}
 
-	if _, err := db.Put("nil-value", nil, 0); err != nil {
+	if _, err := db.sess().Put("nil-value", nil, 0); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Put("empty-value", []byte{}, 0); err != nil {
+	if _, err := db.sess().Put("empty-value", []byte{}, 0); err != nil {
 		t.Fatal(err)
 	}
 	for _, key := range []string{"nil-value", "empty-value"} {
-		kv, err = db.GetKV(key)
+		kv, err = db.sess().GetKV(key)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -656,10 +656,10 @@ func TestFlexDB_GetKVReportsAccurateVptrLength(t *testing.T) {
 	}
 
 	large := bytes.Repeat([]byte("x"), vlogInlineThreshold+17)
-	if _, err := db.Put("large-direct", large, 0); err != nil {
+	if _, err := db.sess().Put("large-direct", large, 0); err != nil {
 		t.Fatal(err)
 	}
-	kv, err = db.GetKV("large-direct")
+	kv, err = db.sess().GetKV("large-direct")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -674,10 +674,10 @@ func TestFlexDB_GetKVReportsAccurateVptrLength(t *testing.T) {
 	}
 	kv.Close()
 
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatal(err)
 	}
-	kv, err = db.GetKV("small-direct")
+	kv, err = db.sess().GetKV("small-direct")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -694,7 +694,7 @@ func TestFlexDB_GetKVReportsAccurateVptrLength(t *testing.T) {
 	defer db.Close()
 	db.AllowReads()
 
-	kv, err = db.GetKV("small-direct")
+	kv, err = db.sess().GetKV("small-direct")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -805,19 +805,19 @@ func TestFlexDB_FullRoundtrip(t *testing.T) {
 	for i := 0; i < N; i++ {
 		mustPut(t, db, fmt.Sprintf("key%05d", i), fmt.Sprintf("val%05d", i))
 	}
-	db.Sync()
+	db.sess().Sync()
 
 	// Phase 2: update half
 	for i := 0; i < N; i += 2 {
 		mustPut(t, db, fmt.Sprintf("key%05d", i), fmt.Sprintf("new%05d", i))
 	}
-	db.Sync()
+	db.sess().Sync()
 
 	// Phase 3: delete some
 	for i := 0; i < N; i += 5 {
 		mustDelete(t, db, fmt.Sprintf("key%05d", i))
 	}
-	db.Sync()
+	db.sess().Sync()
 	db.Close()
 
 	// Phase 4: reopen and verify
@@ -845,7 +845,7 @@ func TestFlexDB_MultipleSync(t *testing.T) {
 			k := fmt.Sprintf("r%d_k%03d", round, i)
 			mustPut(t, db, k, fmt.Sprintf("v%d_%03d", round, i))
 		}
-		db.Sync()
+		db.sess().Sync()
 	}
 
 	for round := 0; round < 5; round++ {
@@ -862,7 +862,7 @@ func TestFlexDB_EmptyDB(t *testing.T) {
 
 	mustMiss(t, db, "anything")
 
-	db.View(func(roDB *ReadOnlyTx) error {
+	db.sess().View(func(roDB *ReadOnlyTx) error {
 		it := roDB.NewIter()
 		it.SeekFirst()
 		if it.Valid() {
@@ -889,10 +889,10 @@ func TestFlexDB_OverwriteLoop(t *testing.T) {
 			mustPut(t, db, k, fmt.Sprintf("v%d_r%d", i, r))
 		}
 		if r%3 == 0 {
-			db.Sync()
+			db.sess().Sync()
 		}
 	}
-	db.Sync()
+	db.sess().Sync()
 
 	for i, k := range keys {
 		mustGet(t, db, k, fmt.Sprintf("v%d_r%d", i, Rounds-1))
@@ -910,7 +910,7 @@ func TestFlexDB_LargeValues(t *testing.T) {
 	}
 
 	mustPut(t, db, "big", string(largeVal))
-	db.Sync()
+	db.sess().Sync()
 	mustGet(t, db, "big", string(largeVal))
 }
 
@@ -920,7 +920,7 @@ func TestFlexDB_LargeValues(t *testing.T) {
 func TestFlexDB_MergeNewKey(t *testing.T) {
 	db, _ := openTestDB(t, nil)
 
-	err := db.Merge("counter", func(old []byte, exists bool, oldVtyp uint64) (newValue []byte, doWrite bool, doDelete bool, newVtyp uint64) {
+	err := db.sess().Merge("counter", func(old []byte, exists bool, oldVtyp uint64) (newValue []byte, doWrite bool, doDelete bool, newVtyp uint64) {
 		if exists {
 			t.Fatal("expected key to not exist")
 		}
@@ -940,7 +940,7 @@ func TestFlexDB_MergeExistingMemtable(t *testing.T) {
 
 	mustPut(t, db, "counter", "5")
 
-	err := db.Merge("counter", func(old []byte, exists bool, oldVtyp uint64) (newValue []byte, doWrite bool, doDelete bool, newVtyp uint64) {
+	err := db.sess().Merge("counter", func(old []byte, exists bool, oldVtyp uint64) (newValue []byte, doWrite bool, doDelete bool, newVtyp uint64) {
 		if !exists {
 			t.Fatal("expected key to exist")
 		}
@@ -962,9 +962,9 @@ func TestFlexDB_MergeExistingFlexSpace(t *testing.T) {
 	db, _ := openTestDB(t, nil)
 
 	mustPut(t, db, "counter", "10")
-	db.Sync()
+	db.sess().Sync()
 
-	err := db.Merge("counter", func(old []byte, exists bool, oldVtyp uint64) (newValue []byte, doWrite bool, doDelete bool, newVtyp uint64) {
+	err := db.sess().Merge("counter", func(old []byte, exists bool, oldVtyp uint64) (newValue []byte, doWrite bool, doDelete bool, newVtyp uint64) {
 		if !exists {
 			t.Fatal("expected key to exist in FlexSpace")
 		}
@@ -987,7 +987,7 @@ func TestFlexDB_MergeNoWrite(t *testing.T) {
 
 	mustPut(t, db, "key", "val")
 
-	err := db.Merge("key", func(old []byte, exists bool, oldVtyp uint64) (newValue []byte, doWrite bool, doDelete bool, newVtyp uint64) {
+	err := db.sess().Merge("key", func(old []byte, exists bool, oldVtyp uint64) (newValue []byte, doWrite bool, doDelete bool, newVtyp uint64) {
 		return // no-op: all zero values
 	})
 	if err != nil {
@@ -1002,7 +1002,7 @@ func TestFlexDB_MergeDelete(t *testing.T) {
 
 	mustPut(t, db, "key", "val")
 
-	err := db.Merge("key", func(old []byte, exists bool, oldVtyp uint64) (newValue []byte, doWrite bool, doDelete bool, newVtyp uint64) {
+	err := db.sess().Merge("key", func(old []byte, exists bool, oldVtyp uint64) (newValue []byte, doWrite bool, doDelete bool, newVtyp uint64) {
 		doDelete = true
 		return
 	})
@@ -1019,7 +1019,7 @@ func TestFlexDB_MergeWriteAndDeleteError(t *testing.T) {
 
 	mustPut(t, db, "key", "val")
 
-	err := db.Merge("key", func(old []byte, exists bool, oldVtyp uint64) (newValue []byte, doWrite bool, doDelete bool, newVtyp uint64) {
+	err := db.sess().Merge("key", func(old []byte, exists bool, oldVtyp uint64) (newValue []byte, doWrite bool, doDelete bool, newVtyp uint64) {
 		newValue = []byte("conflict")
 		doWrite = true
 		doDelete = true
@@ -1048,14 +1048,14 @@ func TestFlexDB_MergeIncrement(t *testing.T) {
 	}
 
 	for i := 0; i < 10; i++ {
-		err := db.Merge("ctr", increment)
+		err := db.sess().Merge("ctr", increment)
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
 
 	db.AllowReads()
-	val, ok, _, _, err := db.Get("ctr")
+	val, ok, _, _, err := db.sess().Get("ctr")
 	panicOn(err)
 	if !ok || val[0] != 10 {
 		t.Fatalf("expected counter=10, got %v ok=%v", val, ok)
@@ -1069,7 +1069,7 @@ func TestFlexDB_MergeAfterDelete(t *testing.T) {
 	mustPut(t, db, "key", "original")
 	mustDelete(t, db, "key")
 
-	err := db.Merge("key", func(old []byte, exists bool, oldVtyp uint64) (newValue []byte, doWrite bool, doDelete bool, newVtyp uint64) {
+	err := db.sess().Merge("key", func(old []byte, exists bool, oldVtyp uint64) (newValue []byte, doWrite bool, doDelete bool, newVtyp uint64) {
 		if exists {
 			t.Fatal("expected key to not exist after delete")
 		}
@@ -1089,9 +1089,9 @@ func TestFlexDB_MergePersistence(t *testing.T) {
 
 	db := openTestDBAt(fs, t, dir, nil)
 	mustPut(t, db, "k1", "v1")
-	db.Sync()
+	db.sess().Sync()
 
-	err := db.Merge("k1", func(old []byte, exists bool, oldVtyp uint64) (newValue []byte, doWrite bool, doDelete bool, newVtyp uint64) {
+	err := db.sess().Merge("k1", func(old []byte, exists bool, oldVtyp uint64) (newValue []byte, doWrite bool, doDelete bool, newVtyp uint64) {
 		newValue = []byte(string(old) + "+merged")
 		doWrite = true
 		return
@@ -1099,7 +1099,7 @@ func TestFlexDB_MergePersistence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	db.Sync()
+	db.sess().Sync()
 	db.Close()
 
 	db2 := openTestDBAt(fs, t, dir, nil)
@@ -1115,12 +1115,12 @@ func TestFlexDB_MergeManyKeys(t *testing.T) {
 	for i := 0; i < 100; i++ {
 		mustPut(t, db, fmt.Sprintf("key%03d", i), fmt.Sprintf("%d", i))
 	}
-	db.Sync()
+	db.sess().Sync()
 
 	// Merge all keys: append suffix.
 	for i := 0; i < 100; i++ {
 		k := fmt.Sprintf("key%03d", i)
-		err := db.Merge(k, func(old []byte, exists bool, oldVtyp uint64) (newValue []byte, doWrite bool, doDelete bool, newVtyp uint64) {
+		err := db.sess().Merge(k, func(old []byte, exists bool, oldVtyp uint64) (newValue []byte, doWrite bool, doDelete bool, newVtyp uint64) {
 			if !exists {
 				t.Fatalf("key %s should exist", k)
 			}
@@ -1148,7 +1148,7 @@ func populateDB(t *testing.T, db *FlexDB, doSync bool) {
 		mustPut(t, db, k, "v:"+k)
 	}
 	if doSync {
-		db.Sync()
+		db.sess().Sync()
 	}
 }
 
@@ -1156,7 +1156,7 @@ func populateDB(t *testing.T, db *FlexDB, doSync bool) {
 func collectAscend(db *FlexDB, pivot string) []string {
 	db.AllowReads()
 	var keys []string
-	db.View(func(roDB *ReadOnlyTx) error {
+	db.sess().View(func(roDB *ReadOnlyTx) error {
 		roDB.Ascend(pivot, func(key string, value []byte, vtyp uint64, hlc HLC) bool {
 			keys = append(keys, key)
 			return true
@@ -1170,7 +1170,7 @@ func collectAscend(db *FlexDB, pivot string) []string {
 func collectDescend(db *FlexDB, pivot string) []string {
 	db.AllowReads()
 	var keys []string
-	db.View(func(roDB *ReadOnlyTx) error {
+	db.sess().View(func(roDB *ReadOnlyTx) error {
 		roDB.Descend(pivot, func(key string, value []byte, vtyp uint64, hlc HLC) bool {
 			keys = append(keys, key)
 			return true
@@ -1235,7 +1235,7 @@ func TestFlexDB_AscendEarlyStop(t *testing.T) {
 
 	var keys []string
 	db.AllowReads()
-	db.View(func(roDB *ReadOnlyTx) error {
+	db.sess().View(func(roDB *ReadOnlyTx) error {
 		roDB.Ascend("", func(key string, value []byte, vtyp uint64, hlc HLC) bool {
 			keys = append(keys, key)
 			return len(keys) < 3 // stop after 3
@@ -1260,12 +1260,12 @@ func TestFlexDB_DescendAll_big(t *testing.T) {
 	keys := generateBenchKeys()
 
 	// Insert all keys
-	batch := db.NewBatch()
+	batch := db.sess().NewBatch()
 	for i, k := range keys {
 		batch.Set(string(k), k, 0)
 		if (i+1)%10000 == 0 {
 			batch.Commit(false)
-			batch = db.NewBatch()
+			batch = db.sess().NewBatch()
 		}
 	}
 	batch.Commit(false)
@@ -1276,7 +1276,7 @@ func TestFlexDB_DescendAll_big(t *testing.T) {
 	slices.Reverse(keys) // compare to Descending
 
 	db.AllowReads()
-	db.View(func(roDB *ReadOnlyTx) error {
+	db.sess().View(func(roDB *ReadOnlyTx) error {
 		it := roDB.NewIter()
 		it.SeekLast()
 		count := 0
@@ -1329,7 +1329,7 @@ func TestFlexDB_DescendEarlyStop(t *testing.T) {
 
 	var keys []string
 	db.AllowReads()
-	db.View(func(roDB *ReadOnlyTx) error {
+	db.sess().View(func(roDB *ReadOnlyTx) error {
 		roDB.Descend("", func(key string, value []byte, vtyp uint64, hlc HLC) bool {
 			keys = append(keys, key)
 			return len(keys) < 2
@@ -1351,7 +1351,7 @@ func TestFlexDB_CheckIntegrity_Clean(t *testing.T) {
 		key := fmt.Sprintf("ikey%04d", i)
 		mustPut(t, db, key, makeTestValue(30))
 	}
-	db.Sync()
+	db.sess().Sync()
 	mustCheckIntegrity(t, db)
 
 	// Overwrite some keys and delete others.
@@ -1363,7 +1363,7 @@ func TestFlexDB_CheckIntegrity_Clean(t *testing.T) {
 		key := fmt.Sprintf("ikey%04d", i)
 		mustDelete(t, db, key)
 	}
-	db.Sync()
+	db.sess().Sync()
 	mustCheckIntegrity(t, db)
 
 	db.Close()
@@ -1399,7 +1399,7 @@ func TestFlexDB_CheckIntegrity_VLOGValues(t *testing.T) {
 		key := fmt.Sprintf("vlog_b3_%04d", i)
 		mustPut(t, db, key, makeTestValue(200+i))
 	}
-	db.Sync()
+	db.sess().Sync()
 	mustCheckIntegrity(t, db)
 
 	// Overwrite half with same values and half with new values.
@@ -1411,7 +1411,7 @@ func TestFlexDB_CheckIntegrity_VLOGValues(t *testing.T) {
 		key := fmt.Sprintf("vlog_b3_%04d", i)
 		mustPut(t, db, key, makeTestValue(300+i)) // different value
 	}
-	db.Sync()
+	db.sess().Sync()
 	mustCheckIntegrity(t, db)
 
 	// Close, reopen, verify integrity and data.
@@ -1442,7 +1442,7 @@ func TestFlexDB_CheckIntegrity_AfterVacuumAndReopen(t *testing.T) {
 		key := fmt.Sprintf("vk%04d", i)
 		mustPut(t, db, key, makeTestValue(40))
 	}
-	db.Sync()
+	db.sess().Sync()
 	mustCheckIntegrity(t, db)
 
 	// Phase 2: Close, reopen, overwrite half, delete a quarter.
@@ -1458,11 +1458,11 @@ func TestFlexDB_CheckIntegrity_AfterVacuumAndReopen(t *testing.T) {
 		key := fmt.Sprintf("vk%04d", i)
 		mustDelete(t, db, key)
 	}
-	db.Sync()
+	db.sess().Sync()
 	mustCheckIntegrity(t, db)
 
 	// Phase 3: Vacuum.
-	stats, err := db.VacuumKV()
+	stats, err := db.sess().VacuumKV()
 	if err != nil {
 		t.Fatalf("VacuumKV: %v", err)
 	}
@@ -1501,7 +1501,7 @@ func TestFlexDB_WA_Counters_are_persisted(t *testing.T) {
 	for i := 0; i < 50; i++ {
 		mustPut(t, db, fmt.Sprintf("key%04d", i), fmt.Sprintf("value%04d", i))
 	}
-	db.Sync()
+	db.sess().Sync()
 
 	logical1 := db.totalLogicalBytesWrit()
 	physical1 := db.totalPhysicalBytesWrit()
@@ -1516,7 +1516,7 @@ func TestFlexDB_WA_Counters_are_persisted(t *testing.T) {
 		t.Fatalf("session 1: physical (%d) < logical (%d), impossible", physical1, logical1)
 	}
 
-	m1 := db.SessionMetrics()
+	m1 := db.sess().MetricsSinceOpen()
 	vv("m1 = %v", m1)
 	if m1.totalLogicalBytesWrit != logical1 {
 		t.Fatalf("session 1 metrics: totalLogicalBytesWrit = %d, want %d", m1.totalLogicalBytesWrit, logical1)
@@ -1562,7 +1562,7 @@ func TestFlexDB_WA_Counters_are_persisted(t *testing.T) {
 	for i := 50; i < 100; i++ {
 		mustPut(t, db2, fmt.Sprintf("key%04d", i), fmt.Sprintf("value%04d", i))
 	}
-	db2.Sync()
+	db2.sess().Sync()
 
 	logical2b := db2.totalLogicalBytesWrit()
 	physical2b := db2.totalPhysicalBytesWrit()
@@ -1602,7 +1602,7 @@ func TestFlexDB_WA_Counters_are_persisted(t *testing.T) {
 	}
 
 	// Verify CumulativeMetrics also reports correctly.
-	m3 := db3.CumulativeMetrics()
+	m3 := db3.sess().CumulativeMetrics()
 	if m3.totalLogicalBytesWrit != logical3 {
 		t.Fatalf("session 3 cumulative metrics: totalLogicalBytesWrit = %d, want %d", m3.totalLogicalBytesWrit, logical3)
 	}
@@ -1627,7 +1627,7 @@ func TestFlexDB_HLC_UpdatedOnReload(t *testing.T) {
 	}
 	db1.AllowReads()
 	for _, k := range keys {
-		if _, err := db1.Put(k, []byte("val-"+k), 0); err != nil {
+		if _, err := db1.sess().Put(k, []byte("val-"+k), 0); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1658,7 +1658,7 @@ func TestFlexDB_HLC_UpdatedOnReload(t *testing.T) {
 
 	// Re-put the same keys (new HLCs will be assigned).
 	for _, k := range keys {
-		if _, err := db2.Put(k, []byte("val-"+k), 0); err != nil {
+		if _, err := db2.sess().Put(k, []byte("val-"+k), 0); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1697,7 +1697,7 @@ func TestDeleteRange_Basic(t *testing.T) {
 	}
 
 	// Delete range [c, f] - both inclusive
-	n, _, err := db.DeleteRange(true, "c", "f", true, true)
+	n, _, err := db.sess().DeleteRange(true, "c", "f", true, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1725,7 +1725,7 @@ func TestDeleteRange_EmptyRange(t *testing.T) {
 	mustPut(t, db, "z", "2")
 
 	// Delete range with no keys in it
-	n, _, err := db.DeleteRange(true, "m", "n", true, true)
+	n, _, err := db.sess().DeleteRange(true, "m", "n", true, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1743,7 +1743,7 @@ func TestDeleteRange_EmptyStringBoundsAreOpen(t *testing.T) {
 		mustPut(t, db, "a", "1")
 		mustPut(t, db, "z", "2")
 
-		n, allGone, err := db.DeleteRange(true, "", "", false, true)
+		n, allGone, err := db.sess().DeleteRange(true, "", "", false, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1760,7 +1760,7 @@ func TestDeleteRange_EmptyStringBoundsAreOpen(t *testing.T) {
 		mustPut(t, db, "b", "2")
 		mustPut(t, db, "z", "3")
 
-		n, allGone, err := db.DeleteRange(true, "", "b", false, false)
+		n, allGone, err := db.sess().DeleteRange(true, "", "b", false, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1778,7 +1778,7 @@ func TestDeleteRange_EmptyStringBoundsAreOpen(t *testing.T) {
 		mustPut(t, db, "b", "2")
 		mustPut(t, db, "z", "3")
 
-		n, allGone, err := db.DeleteRange(true, "b", "", false, false)
+		n, allGone, err := db.sess().DeleteRange(true, "b", "", false, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1796,7 +1796,7 @@ func TestDeleteRange_SingleKey(t *testing.T) {
 
 	mustPut(t, db, "x", "val")
 
-	n, allGone, err := db.DeleteRange(true, "x", "x", true, true)
+	n, allGone, err := db.sess().DeleteRange(true, "x", "x", true, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1817,7 +1817,7 @@ func TestDeleteRange_Idempotent(t *testing.T) {
 		mustPut(t, db, string([]byte{c}), "v")
 	}
 
-	n1, _, err := db.DeleteRange(true, "b", "d", true, true)
+	n1, _, err := db.sess().DeleteRange(true, "b", "d", true, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1826,7 +1826,7 @@ func TestDeleteRange_Idempotent(t *testing.T) {
 	}
 
 	// Second call on same range should find 0 non-tombstone keys
-	n2, _, err := db.DeleteRange(true, "b", "d", true, true)
+	n2, _, err := db.sess().DeleteRange(true, "b", "d", true, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1842,7 +1842,7 @@ func TestDeleteRange_FullRange(t *testing.T) {
 		mustPut(t, db, fmt.Sprintf("key%03d", i), fmt.Sprintf("val%03d", i))
 	}
 
-	n, allGone, err := db.DeleteRange(true, "key000", "key999", true, true)
+	n, allGone, err := db.sess().DeleteRange(true, "key000", "key999", true, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1862,7 +1862,7 @@ func TestDeleteRange_FullRange(t *testing.T) {
 func TestDeleteRange_InvalidRange(t *testing.T) {
 	db, _ := openTestDB(t, nil)
 
-	_, _, err := db.DeleteRange(true, "z", "a", true, true)
+	_, _, err := db.sess().DeleteRange(true, "z", "a", true, true)
 	if err == nil {
 		t.Fatal("expected error for begKey > endKey")
 	}
@@ -1879,12 +1879,12 @@ func TestDeleteRange_Persistence(t *testing.T) {
 	db.AllowReads()
 
 	for c := byte('a'); c <= 'j'; c++ {
-		if _, err := db.Put(string([]byte{c}), []byte{c}, 0); err != nil {
+		if _, err := db.sess().Put(string([]byte{c}), []byte{c}, 0); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	n, _, err := db.DeleteRange(true, "c", "g", true, true)
+	n, _, err := db.sess().DeleteRange(true, "c", "g", true, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1918,12 +1918,12 @@ func TestDeleteRange_LargeFlushToFlexSpace(t *testing.T) {
 		mustPut(t, db, fmt.Sprintf("k%05d", i), fmt.Sprintf("v%05d", i))
 	}
 	// Force flush to FlexSpace
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatal(err)
 	}
 
 	// Delete middle 5K [k02500, k07499] both inclusive
-	n, _, err := db.DeleteRange(true, "k02500", "k07499", true, true)
+	n, _, err := db.sess().DeleteRange(true, "k02500", "k07499", true, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1966,7 +1966,7 @@ func TestDeleteRange_Bounds(t *testing.T) {
 
 	t.Run("both_inclusive", func(t *testing.T) {
 		db := setup(t)
-		n, _, err := db.DeleteRange(true, "b", "d", true, true)
+		n, _, err := db.sess().DeleteRange(true, "b", "d", true, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1983,7 +1983,7 @@ func TestDeleteRange_Bounds(t *testing.T) {
 	t.Run("beg_inclusive_end_exclusive", func(t *testing.T) {
 		db := setup(t)
 		// [b, d) => deletes b, c
-		n, _, err := db.DeleteRange(true, "b", "d", true, false)
+		n, _, err := db.sess().DeleteRange(true, "b", "d", true, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2000,7 +2000,7 @@ func TestDeleteRange_Bounds(t *testing.T) {
 	t.Run("beg_exclusive_end_inclusive", func(t *testing.T) {
 		db := setup(t)
 		// (b, d] => deletes c, d
-		n, _, err := db.DeleteRange(true, "b", "d", false, true)
+		n, _, err := db.sess().DeleteRange(true, "b", "d", false, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2017,7 +2017,7 @@ func TestDeleteRange_Bounds(t *testing.T) {
 	t.Run("both_exclusive", func(t *testing.T) {
 		db := setup(t)
 		// (b, d) => deletes c only
-		n, _, err := db.DeleteRange(true, "b", "d", false, false)
+		n, _, err := db.sess().DeleteRange(true, "b", "d", false, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2034,7 +2034,7 @@ func TestDeleteRange_Bounds(t *testing.T) {
 	t.Run("equal_keys_both_inclusive", func(t *testing.T) {
 		db := setup(t)
 		// [c, c] => deletes c
-		n, _, err := db.DeleteRange(true, "c", "c", true, true)
+		n, _, err := db.sess().DeleteRange(true, "c", "c", true, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2049,7 +2049,7 @@ func TestDeleteRange_Bounds(t *testing.T) {
 	t.Run("equal_keys_beg_exclusive", func(t *testing.T) {
 		db := setup(t)
 		// (c, c] => empty range
-		n, _, err := db.DeleteRange(true, "c", "c", false, true)
+		n, _, err := db.sess().DeleteRange(true, "c", "c", false, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2062,7 +2062,7 @@ func TestDeleteRange_Bounds(t *testing.T) {
 	t.Run("equal_keys_end_exclusive", func(t *testing.T) {
 		db := setup(t)
 		// [c, c) => empty range
-		n, _, err := db.DeleteRange(true, "c", "c", true, false)
+		n, _, err := db.sess().DeleteRange(true, "c", "c", true, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2075,7 +2075,7 @@ func TestDeleteRange_Bounds(t *testing.T) {
 	t.Run("equal_keys_both_exclusive", func(t *testing.T) {
 		db := setup(t)
 		// (c, c) => empty range
-		n, _, err := db.DeleteRange(true, "c", "c", false, false)
+		n, _, err := db.sess().DeleteRange(true, "c", "c", false, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2094,7 +2094,7 @@ func TestDeleteRange_BoundsFlexSpace(t *testing.T) {
 		for c := byte('a'); c <= 'e'; c++ {
 			mustPut(t, db, string([]byte{c}), string([]byte{c}))
 		}
-		if err := db.Sync(); err != nil {
+		if err := db.sess().Sync(); err != nil {
 			t.Fatal(err)
 		}
 		return db
@@ -2102,7 +2102,7 @@ func TestDeleteRange_BoundsFlexSpace(t *testing.T) {
 
 	t.Run("both_inclusive", func(t *testing.T) {
 		db := setup(t)
-		n, _, err := db.DeleteRange(true, "b", "d", true, true)
+		n, _, err := db.sess().DeleteRange(true, "b", "d", true, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2118,7 +2118,7 @@ func TestDeleteRange_BoundsFlexSpace(t *testing.T) {
 
 	t.Run("beg_inclusive_end_exclusive", func(t *testing.T) {
 		db := setup(t)
-		n, _, err := db.DeleteRange(true, "b", "d", true, false)
+		n, _, err := db.sess().DeleteRange(true, "b", "d", true, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2134,7 +2134,7 @@ func TestDeleteRange_BoundsFlexSpace(t *testing.T) {
 
 	t.Run("beg_exclusive_end_inclusive", func(t *testing.T) {
 		db := setup(t)
-		n, _, err := db.DeleteRange(true, "b", "d", false, true)
+		n, _, err := db.sess().DeleteRange(true, "b", "d", false, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2150,7 +2150,7 @@ func TestDeleteRange_BoundsFlexSpace(t *testing.T) {
 
 	t.Run("both_exclusive", func(t *testing.T) {
 		db := setup(t)
-		n, _, err := db.DeleteRange(true, "b", "d", false, false)
+		n, _, err := db.sess().DeleteRange(true, "b", "d", false, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2174,7 +2174,7 @@ func TestDeleteRange_AllGone(t *testing.T) {
 		for c := byte('a'); c <= 'z'; c++ {
 			mustPut(t, db, string([]byte{c}), string([]byte{c}))
 		}
-		_, allGone, err := db.DeleteRange(true, "a", "z", true, true)
+		_, allGone, err := db.sess().DeleteRange(true, "a", "z", true, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2195,10 +2195,10 @@ func TestDeleteRange_AllGone(t *testing.T) {
 		for i := 0; i < 500; i++ {
 			mustPut(t, db, fmt.Sprintf("k%04d", i), fmt.Sprintf("v%04d", i))
 		}
-		if err := db.Sync(); err != nil {
+		if err := db.sess().Sync(); err != nil {
 			t.Fatal(err)
 		}
-		_, allGone, err := db.DeleteRange(true, "k0000", "k9999", true, true)
+		_, allGone, err := db.sess().DeleteRange(true, "k0000", "k9999", true, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2217,7 +2217,7 @@ func TestDeleteRange_AllGone(t *testing.T) {
 		db, _ := openTestDB(t, nil)
 		mustPut(t, db, "m", "1")
 		mustPut(t, db, "n", "2")
-		_, allGone, err := db.DeleteRange(true, "a", "z", true, true)
+		_, allGone, err := db.sess().DeleteRange(true, "a", "z", true, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2234,7 +2234,7 @@ func TestDeleteRange_AllGone(t *testing.T) {
 		mustPut(t, db, "a", "1")
 		mustPut(t, db, "b", "2")
 		mustPut(t, db, "c", "3")
-		n, allGone, err := db.DeleteRange(true, "b", "b", true, true)
+		n, allGone, err := db.sess().DeleteRange(true, "b", "b", true, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2252,7 +2252,7 @@ func TestDeleteRange_AllGone(t *testing.T) {
 	t.Run("empty_db", func(t *testing.T) {
 		// Deleting range from empty DB should be allGone (no-op reinit).
 		db, _ := openTestDB(t, nil)
-		_, allGone, err := db.DeleteRange(true, "a", "z", true, true)
+		_, allGone, err := db.sess().DeleteRange(true, "a", "z", true, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2271,14 +2271,14 @@ func TestDeleteRange_AllGone(t *testing.T) {
 		}
 		db.AllowReads()
 		for c := byte('a'); c <= 'e'; c++ {
-			if _, err := db.Put(string([]byte{c}), []byte{c}, 0); err != nil {
+			if _, err := db.sess().Put(string([]byte{c}), []byte{c}, 0); err != nil {
 				t.Fatal(err)
 			}
 		}
-		if err := db.Sync(); err != nil {
+		if err := db.sess().Sync(); err != nil {
 			t.Fatal(err)
 		}
-		_, allGone, err := db.DeleteRange(true, "a", "e", true, true)
+		_, allGone, err := db.sess().DeleteRange(true, "a", "e", true, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2286,7 +2286,7 @@ func TestDeleteRange_AllGone(t *testing.T) {
 			t.Fatal("expected allGone=true")
 		}
 		// Write new data post-wipe.
-		if _, err := db.Put("fresh", []byte("start"), 0); err != nil {
+		if _, err := db.sess().Put("fresh", []byte("start"), 0); err != nil {
 			t.Fatal(err)
 		}
 		db.Close()
@@ -2306,11 +2306,11 @@ func TestDeleteRange_AllGoneFastPathChecksSentinelIntervalMinimum(t *testing.T) 
 	mustPut(t, db, "a", "1")
 	mustPut(t, db, "b", "2")
 	mustPut(t, db, "c", "3")
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatal(err)
 	}
 
-	n, allGone, err := db.DeleteRange(true, "c", "c", true, true)
+	n, allGone, err := db.sess().DeleteRange(true, "c", "c", true, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2330,12 +2330,12 @@ func TestDeleteRange_ReturnsFlexSpaceDecodeError(t *testing.T) {
 	mustPut(t, db, "a", "1")
 	mustPut(t, db, "b", "2")
 	mustPut(t, db, "c", "3")
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatal(err)
 	}
 	corruptFirstFlexSpaceIntervalCRC(t, db)
 
-	n, allGone, err := db.DeleteRange(true, "a", "c", true, true)
+	n, allGone, err := db.sess().DeleteRange(true, "a", "c", true, true)
 	if err == nil {
 		t.Fatalf("DeleteRange returned nil error after corrupted FlexSpace interval; n=%d allGone=%v", n, allGone)
 	}
@@ -2348,13 +2348,13 @@ func TestFlexDB_GetReportsCorruptedSlottedInterval(t *testing.T) {
 	db, _ := openTestDB(t, &Config{DisableBackgroundFlush: true})
 	mustPut(t, db, "a", "1")
 	mustPut(t, db, "b", "2")
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatal(err)
 	}
 	corruptFirstFlexSpaceIntervalCRC(t, db)
 
 	db.AllowReads()
-	val, found, _, _, err := db.Get("a")
+	val, found, _, _, err := db.sess().Get("a")
 	if err == nil {
 		t.Fatalf("Get returned nil error after corrupted FlexSpace interval; found=%v val=%q", found, val)
 	}
@@ -2364,7 +2364,7 @@ func TestFlexDB_GetLoadErrorReleasesCacheEntry(t *testing.T) {
 	db, _ := openTestDB(t, &Config{DisableBackgroundFlush: true})
 	mustPut(t, db, "a", "1")
 	mustPut(t, db, "b", "2")
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatal(err)
 	}
 
@@ -2378,7 +2378,7 @@ func TestFlexDB_GetLoadErrorReleasesCacheEntry(t *testing.T) {
 	}()
 
 	db.AllowReads()
-	_, found, _, _, err := db.Get("a")
+	_, found, _, _, err := db.sess().Get("a")
 	if err == nil {
 		t.Fatalf("Get returned nil error after oversized anchor psize; found=%v", found)
 	}
@@ -2399,11 +2399,11 @@ func TestFlexDB_IteratorReportsCachedLoadErrorOnForwardAdvance(t *testing.T) {
 	val := bytes.Repeat([]byte("v"), int(vlogInlineThreshold))
 	for i := 0; i < 300; i++ {
 		key := fmt.Sprintf("k%04d", i)
-		if _, err := db.Put(key, val, 0); err != nil {
+		if _, err := db.sess().Put(key, val, 0); err != nil {
 			t.Fatalf("Put(%q): %v", key, err)
 		}
 	}
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatal(err)
 	}
 
@@ -2422,7 +2422,7 @@ func TestFlexDB_IteratorReportsCachedLoadErrorOnForwardAdvance(t *testing.T) {
 	defer discardAllIntervalCacheForTest(db)
 
 	db.AllowReads()
-	err := db.View(func(ro *ReadOnlyTx) error {
+	err := db.sess().View(func(ro *ReadOnlyTx) error {
 		it := ro.NewIter()
 		it.SeekFirst()
 		for it.Valid() {
@@ -2461,7 +2461,7 @@ func TestFlexDB_SyncReturnsErrorWhenInitialFlexSpaceInsertBorks(t *testing.T) {
 	}()
 
 	db.AllowReads()
-	if _, err := db.Put("a", []byte("value"), 0); err != nil {
+	if _, err := db.sess().Put("a", []byte("value"), 0); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
 
@@ -2473,7 +2473,7 @@ func TestFlexDB_SyncReturnsErrorWhenInitialFlexSpaceInsertBorks(t *testing.T) {
 				panicked = true
 			}
 		}()
-		err = db.Sync()
+		err = db.sess().Sync()
 		return err, false
 	}()
 	if panicked {
@@ -2512,10 +2512,10 @@ func TestFlexDB_VacuumVLOGReturnsFlexSpaceUpdateError(t *testing.T) {
 	// returns early (no rewrite) when there is no garbage to reclaim.
 	for _, b := range []byte("xy") {
 		largeVal := bytes.Repeat([]byte{b}, int(vlogInlineThreshold)+1)
-		if _, err := db.Put("big", largeVal, 0); err != nil {
+		if _, err := db.sess().Put("big", largeVal, 0); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
-		if err := db.Sync(); err != nil {
+		if err := db.sess().Sync(); err != nil {
 			t.Fatalf("Sync: %v", err)
 		}
 	}
@@ -2535,7 +2535,7 @@ func TestFlexDB_VacuumVLOGReturnsFlexSpaceUpdateError(t *testing.T) {
 	}()
 
 	anchor.psize = origPSize + 1 // cached load succeeds, but ff.Update is out of range.
-	stats, err := db.VacuumVLOG()
+	stats, err := db.sess().VacuumVLOG()
 	if err == nil {
 		t.Fatalf("VacuumVLOG returned nil after FlexSpace Update failed; stats=%v", stats)
 	}
@@ -2567,7 +2567,7 @@ func TestDeleteRange_SkipLargeValues(t *testing.T) {
 		mustPut(t, db, "e", smallVal)
 
 		// Delete range [a, e], skip large values.
-		n, allGone, err := db.DeleteRange(false, "a", "e", true, true)
+		n, allGone, err := db.sess().DeleteRange(false, "a", "e", true, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2582,7 +2582,7 @@ func TestDeleteRange_SkipLargeValues(t *testing.T) {
 		mustMiss(t, db, "c")
 		mustMiss(t, db, "e")
 		// Large keys survive.
-		val, ok, _, _, err := db.Get("b")
+		val, ok, _, _, err := db.sess().Get("b")
 		panicOn(err)
 		if !ok {
 			t.Fatal("large key 'b' should survive")
@@ -2590,7 +2590,7 @@ func TestDeleteRange_SkipLargeValues(t *testing.T) {
 		if string(val) != bigVal {
 			t.Fatalf("large key 'b' wrong value: got %d bytes", len(val))
 		}
-		val, ok, _, _, err = db.Get("d")
+		val, ok, _, _, err = db.sess().Get("d")
 		panicOn(err)
 		if !ok {
 			t.Fatal("large key 'd' should survive")
@@ -2605,11 +2605,11 @@ func TestDeleteRange_SkipLargeValues(t *testing.T) {
 		mustPut(t, db, "k1", smallVal)
 		mustPut(t, db, "k2", bigVal)
 		mustPut(t, db, "k3", smallVal)
-		if err := db.Sync(); err != nil {
+		if err := db.sess().Sync(); err != nil {
 			t.Fatal(err)
 		}
 
-		n, _, err := db.DeleteRange(false, "k1", "k3", true, true)
+		n, _, err := db.sess().DeleteRange(false, "k1", "k3", true, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2618,7 +2618,7 @@ func TestDeleteRange_SkipLargeValues(t *testing.T) {
 		}
 		mustMiss(t, db, "k1")
 		mustMiss(t, db, "k3")
-		val, ok, _, _, err := db.Get("k2")
+		val, ok, _, _, err := db.sess().Get("k2")
 		panicOn(err)
 		if !ok {
 			t.Fatal("large key 'k2' should survive")
@@ -2633,7 +2633,7 @@ func TestDeleteRange_SkipLargeValues(t *testing.T) {
 		mustPut(t, db, "x", bigVal)
 		mustPut(t, db, "y", smallVal)
 
-		_, allGone, err := db.DeleteRange(true, "x", "y", true, true)
+		_, allGone, err := db.sess().DeleteRange(true, "x", "y", true, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2649,7 +2649,7 @@ func TestDeleteRange_SkipLargeValues(t *testing.T) {
 		mustPut(t, db, "a", bigVal)
 		mustPut(t, db, "b", bigVal)
 
-		n, allGone, err := db.DeleteRange(false, "a", "b", true, true)
+		n, allGone, err := db.sess().DeleteRange(false, "a", "b", true, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2661,12 +2661,12 @@ func TestDeleteRange_SkipLargeValues(t *testing.T) {
 		}
 		// Both keys survive.
 		db.AllowReads()
-		_, ok, _, _, err := db.Get("a")
+		_, ok, _, _, err := db.sess().Get("a")
 		panicOn(err)
 		if !ok {
 			t.Fatal("key 'a' should survive")
 		}
-		_, ok, _, _, err = db.Get("b")
+		_, ok, _, _, err = db.sess().Get("b")
 		panicOn(err)
 		if !ok {
 			t.Fatal("key 'b' should survive")
@@ -2683,7 +2683,7 @@ func TestClear(t *testing.T) {
 		for i := 0; i < 50; i++ {
 			mustPut(t, db, fmt.Sprintf("k%03d", i), fmt.Sprintf("v%03d", i))
 		}
-		allGone, err := db.Clear(true)
+		allGone, err := db.sess().Clear(true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2703,10 +2703,10 @@ func TestClear(t *testing.T) {
 		for i := 0; i < 50; i++ {
 			mustPut(t, db, fmt.Sprintf("k%03d", i), fmt.Sprintf("v%03d", i))
 		}
-		if err := db.Sync(); err != nil {
+		if err := db.sess().Sync(); err != nil {
 			t.Fatal(err)
 		}
-		allGone, err := db.Clear(true)
+		allGone, err := db.sess().Clear(true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2726,7 +2726,7 @@ func TestClear(t *testing.T) {
 		mustPut(t, db, "c", "small2")
 		mustPut(t, db, "d", bigVal)
 
-		allGone, err := db.Clear(false)
+		allGone, err := db.sess().Clear(false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2735,7 +2735,7 @@ func TestClear(t *testing.T) {
 		}
 		mustMiss(t, db, "a")
 		mustMiss(t, db, "c")
-		val, ok, _, _, err := db.Get("b")
+		val, ok, _, _, err := db.sess().Get("b")
 		panicOn(err)
 		if !ok {
 			t.Fatal("large key 'b' should survive")
@@ -2743,7 +2743,7 @@ func TestClear(t *testing.T) {
 		if string(val) != bigVal {
 			t.Fatalf("wrong value for 'b'")
 		}
-		val, ok, _, _, err = db.Get("d")
+		val, ok, _, _, err = db.sess().Get("d")
 		panicOn(err)
 		if !ok {
 			t.Fatal("large key 'd' should survive")
@@ -2758,10 +2758,10 @@ func TestClear(t *testing.T) {
 		db, _ := openTestDB(t, nil)
 		mustPut(t, db, "x", "tiny")
 		mustPut(t, db, "y", bigVal)
-		if err := db.Sync(); err != nil {
+		if err := db.sess().Sync(); err != nil {
 			t.Fatal(err)
 		}
-		allGone, err := db.Clear(false)
+		allGone, err := db.sess().Clear(false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2769,7 +2769,7 @@ func TestClear(t *testing.T) {
 			t.Fatal("expected allGone=false")
 		}
 		mustMiss(t, db, "x")
-		val, ok, _, _, err := db.Get("y")
+		val, ok, _, _, err := db.sess().Get("y")
 		panicOn(err)
 		if !ok {
 			t.Fatal("large key 'y' should survive")
@@ -2783,12 +2783,12 @@ func TestClear(t *testing.T) {
 		db, _ := openTestDB(t, &Config{DisableBackgroundFlush: true})
 		mustPut(t, db, "a", "small1")
 		mustPut(t, db, "b", "small2")
-		if err := db.Sync(); err != nil {
+		if err := db.sess().Sync(); err != nil {
 			t.Fatal(err)
 		}
 		corruptFirstFlexSpaceIntervalCRC(t, db)
 
-		allGone, err := db.Clear(false)
+		allGone, err := db.sess().Clear(false)
 		if err == nil {
 			t.Fatalf("Clear(false) returned nil error after corrupted FlexSpace interval; allGone=%v", allGone)
 		}
@@ -2799,7 +2799,7 @@ func TestClear(t *testing.T) {
 
 	t.Run("clear_empty_db", func(t *testing.T) {
 		db, _ := openTestDB(t, nil)
-		allGone, err := db.Clear(true)
+		allGone, err := db.sess().Clear(true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2818,18 +2818,18 @@ func TestClear(t *testing.T) {
 		}
 		db.AllowReads()
 		for i := 0; i < 20; i++ {
-			if _, err := db.Put(fmt.Sprintf("k%02d", i), []byte(fmt.Sprintf("v%02d", i)), 0); err != nil {
+			if _, err := db.sess().Put(fmt.Sprintf("k%02d", i), []byte(fmt.Sprintf("v%02d", i)), 0); err != nil {
 				t.Fatal(err)
 			}
 		}
-		allGone, err := db.Clear(true)
+		allGone, err := db.sess().Clear(true)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if !allGone {
 			t.Fatal("expected allGone=true")
 		}
-		if _, err := db.Put("post", []byte("clear"), 0); err != nil {
+		if _, err := db.sess().Put("post", []byte("clear"), 0); err != nil {
 			t.Fatal(err)
 		}
 		db.Close()
@@ -2847,10 +2847,10 @@ func TestLen(t *testing.T) {
 	t.Run("empty", func(t *testing.T) {
 		db, _ := openTestDB(t, nil)
 		db.AllowReads()
-		if n := db.LenExact(); n != 0 {
+		if n := db.sess().LenExact(); n != 0 {
 			t.Fatalf("empty DB Len() = %d, want 0", n)
 		}
-		big, small := db.LenBigSmallExact()
+		big, small := db.sess().LenBigSmallExact()
 		if big != 0 || small != 0 {
 			t.Fatalf("empty DB LenBigSmall() = (%d,%d), want (0,0)", big, small)
 		}
@@ -2860,13 +2860,13 @@ func TestLen(t *testing.T) {
 		db, _ := openTestDB(t, nil)
 		N := 50
 		for i := 0; i < N; i++ {
-			db.Put(fmt.Sprintf("key%04d", i), []byte("val"), 0)
+			db.sess().Put(fmt.Sprintf("key%04d", i), []byte("val"), 0)
 		}
 		db.AllowReads()
-		if n := db.LenExact(); n != int64(N) {
+		if n := db.sess().LenExact(); n != int64(N) {
 			t.Fatalf("Len() = %d, want %d", n, N)
 		}
-		big, small := db.LenBigSmallExact()
+		big, small := db.sess().LenBigSmallExact()
 		if big != 0 || small != int64(N) {
 			t.Fatalf("LenBigSmall() = (%d,%d), want (0,%d)", big, small, N)
 		}
@@ -2880,13 +2880,13 @@ func TestLen(t *testing.T) {
 		}
 		N := 10
 		for i := 0; i < N; i++ {
-			db.Put(fmt.Sprintf("big%04d", i), largeVal, 0)
+			db.sess().Put(fmt.Sprintf("big%04d", i), largeVal, 0)
 		}
 		db.AllowReads()
-		if n := db.LenExact(); n != int64(N) {
+		if n := db.sess().LenExact(); n != int64(N) {
 			t.Fatalf("Len() = %d, want %d", n, N)
 		}
-		big, small := db.LenBigSmallExact()
+		big, small := db.sess().LenBigSmallExact()
 		if big != int64(N) || small != 0 {
 			t.Fatalf("LenBigSmall() = (%d,%d), want (%d,0)", big, small, N)
 		}
@@ -2895,17 +2895,17 @@ func TestLen(t *testing.T) {
 	t.Run("overwrite_small_to_big", func(t *testing.T) {
 		db, _ := openTestDB(t, nil)
 		key := "mykey"
-		db.Put(key, []byte("small"), 0)
+		db.sess().Put(key, []byte("small"), 0)
 		db.AllowReads()
-		if big, small := db.LenBigSmallExact(); big != 0 || small != 1 {
+		if big, small := db.sess().LenBigSmallExact(); big != 0 || small != 1 {
 			t.Fatalf("after small put: (%d,%d), want (0,1)", big, small)
 		}
 		largeVal := make([]byte, bigLen(128))
-		db.Put(key, largeVal, 0)
-		if n := db.LenExact(); n != 1 {
+		db.sess().Put(key, largeVal, 0)
+		if n := db.sess().LenExact(); n != 1 {
 			t.Fatalf("Len() = %d, want 1", n)
 		}
-		big, small := db.LenBigSmallExact()
+		big, small := db.sess().LenBigSmallExact()
 		if big != 1 || small != 0 {
 			t.Fatalf("after big overwrite: (%d,%d), want (1,0)", big, small)
 		}
@@ -2915,16 +2915,16 @@ func TestLen(t *testing.T) {
 		db, _ := openTestDB(t, nil)
 		key := "mykey"
 		largeVal := make([]byte, bigLen(128))
-		db.Put(key, largeVal, 0)
+		db.sess().Put(key, largeVal, 0)
 		db.AllowReads()
-		if big, small := db.LenBigSmallExact(); big != 1 || small != 0 {
+		if big, small := db.sess().LenBigSmallExact(); big != 1 || small != 0 {
 			t.Fatalf("after big put: (%d,%d), want (1,0)", big, small)
 		}
-		db.Put(key, []byte("small"), 0)
-		if n := db.LenExact(); n != 1 {
+		db.sess().Put(key, []byte("small"), 0)
+		if n := db.sess().LenExact(); n != 1 {
 			t.Fatalf("Len() = %d, want 1", n)
 		}
-		big, small := db.LenBigSmallExact()
+		big, small := db.sess().LenBigSmallExact()
 		if big != 0 || small != 1 {
 			t.Fatalf("after small overwrite: (%d,%d), want (0,1)", big, small)
 		}
@@ -2932,53 +2932,53 @@ func TestLen(t *testing.T) {
 
 	t.Run("delete_key", func(t *testing.T) {
 		db, _ := openTestDB(t, nil)
-		db.Put("a", []byte("1"), 0)
-		db.Put("b", []byte("2"), 0)
-		db.Put("c", []byte("3"), 0)
+		db.sess().Put("a", []byte("1"), 0)
+		db.sess().Put("b", []byte("2"), 0)
+		db.sess().Put("c", []byte("3"), 0)
 		db.AllowReads()
-		if n := db.LenExact(); n != 3 {
+		if n := db.sess().LenExact(); n != 3 {
 			t.Fatalf("Len() = %d, want 3", n)
 		}
-		db.Delete("b")
-		if n := db.LenExact(); n != 2 {
+		db.sess().Delete("b")
+		if n := db.sess().LenExact(); n != 2 {
 			t.Fatalf("after Del: Len() = %d, want 2", n)
 		}
 	})
 
 	t.Run("delete_nonexistent", func(t *testing.T) {
 		db, _ := openTestDB(t, nil)
-		db.Put("a", []byte("1"), 0)
-		db.Delete("nonexistent")
+		db.sess().Put("a", []byte("1"), 0)
+		db.sess().Delete("nonexistent")
 		db.AllowReads()
-		if n := db.LenExact(); n != 1 {
+		if n := db.sess().LenExact(); n != 1 {
 			t.Fatalf("Len() = %d, want 1", n)
 		}
 	})
 
 	t.Run("tombstone_overwrites_tombstone", func(t *testing.T) {
 		db, _ := openTestDB(t, nil)
-		db.Put("a", []byte("1"), 0)
-		db.Delete("a")
+		db.sess().Put("a", []byte("1"), 0)
+		db.sess().Delete("a")
 		db.AllowReads()
-		if n := db.LenExact(); n != 0 {
+		if n := db.sess().LenExact(); n != 0 {
 			t.Fatalf("after first Del: Len() = %d, want 0", n)
 		}
-		db.Delete("a") // delete again
-		if n := db.LenExact(); n != 0 {
+		db.sess().Delete("a") // delete again
+		if n := db.sess().LenExact(); n != 0 {
 			t.Fatalf("after second Del: Len() = %d, want 0", n)
 		}
 	})
 
 	t.Run("reinsert_after_delete", func(t *testing.T) {
 		db, _ := openTestDB(t, nil)
-		db.Put("a", []byte("1"), 0)
-		db.Delete("a")
+		db.sess().Put("a", []byte("1"), 0)
+		db.sess().Delete("a")
 		db.AllowReads()
-		if n := db.LenExact(); n != 0 {
+		if n := db.sess().LenExact(); n != 0 {
 			t.Fatalf("after Del: Len() = %d, want 0", n)
 		}
-		db.Put("a", []byte("2"), 0)
-		if n := db.LenExact(); n != 1 {
+		db.sess().Put("a", []byte("2"), 0)
+		if n := db.sess().LenExact(); n != 1 {
 			t.Fatalf("after re-Put: Len() = %d, want 1", n)
 		}
 	})
@@ -2986,17 +2986,17 @@ func TestLen(t *testing.T) {
 	t.Run("clear", func(t *testing.T) {
 		db, _ := openTestDB(t, nil)
 		for i := 0; i < 20; i++ {
-			db.Put(fmt.Sprintf("k%02d", i), []byte("v"), 0)
+			db.sess().Put(fmt.Sprintf("k%02d", i), []byte("v"), 0)
 		}
 		db.AllowReads()
-		if n := db.LenExact(); n != 20 {
+		if n := db.sess().LenExact(); n != 20 {
 			t.Fatalf("Len() = %d, want 20", n)
 		}
-		db.Clear(false)
-		if n := db.LenExact(); n != 0 {
+		db.sess().Clear(false)
+		if n := db.sess().LenExact(); n != 0 {
 			t.Fatalf("after Clear: Len() = %d, want 0", n)
 		}
-		big, small := db.LenBigSmallExact()
+		big, small := db.sess().LenBigSmallExact()
 		if big != 0 || small != 0 {
 			t.Fatalf("after Clear: LenBigSmall() = (%d,%d), want (0,0)", big, small)
 		}
@@ -3014,17 +3014,17 @@ func TestLen(t *testing.T) {
 		largeVal := make([]byte, bigLen(128))
 		for i := 0; i < N; i++ {
 			if i%3 == 0 {
-				db.Put(fmt.Sprintf("key%04d", i), largeVal, 0)
+				db.sess().Put(fmt.Sprintf("key%04d", i), largeVal, 0)
 			} else {
-				db.Put(fmt.Sprintf("key%04d", i), []byte("small"), 0)
+				db.sess().Put(fmt.Sprintf("key%04d", i), []byte("small"), 0)
 			}
 		}
 		// Delete a few
-		db.Delete("key0003")
-		db.Delete("key0006")
+		db.sess().Delete("key0003")
+		db.sess().Delete("key0006")
 
-		wantLen := db.LenExact()
-		wantBig, wantSmall := db.LenBigSmallExact()
+		wantLen := db.sess().LenExact()
+		wantBig, wantSmall := db.sess().LenBigSmallExact()
 		db.Close()
 
 		db2, err := OpenFlexDB(dir, cfg)
@@ -3033,10 +3033,10 @@ func TestLen(t *testing.T) {
 		}
 		defer db2.Close()
 		db2.AllowReads()
-		if n := db2.LenExact(); n != wantLen {
+		if n := db2.sess().LenExact(); n != wantLen {
 			t.Fatalf("after reopen: Len() = %d, want %d", n, wantLen)
 		}
-		big, small := db2.LenBigSmallExact()
+		big, small := db2.sess().LenBigSmallExact()
 		if big != wantBig || small != wantSmall {
 			t.Fatalf("after reopen: LenBigSmall() = (%d,%d), want (%d,%d)", big, small, wantBig, wantSmall)
 		}
@@ -3046,18 +3046,18 @@ func TestLen(t *testing.T) {
 		db, _ := openTestDB(t, nil)
 		N := 100
 		for i := 0; i < N; i++ {
-			db.Put(fmt.Sprintf("key%04d", i), []byte("val"), 0)
+			db.sess().Put(fmt.Sprintf("key%04d", i), []byte("val"), 0)
 		}
-		db.Sync()
+		db.sess().Sync()
 		db.AllowReads()
-		if n := db.LenExact(); n != int64(N) {
+		if n := db.sess().LenExact(); n != int64(N) {
 			t.Fatalf("after Sync: Len() = %d, want %d", n, N)
 		}
 		// Add more after flush
 		for i := N; i < N+20; i++ {
-			db.Put(fmt.Sprintf("key%04d", i), []byte("val"), 0)
+			db.sess().Put(fmt.Sprintf("key%04d", i), []byte("val"), 0)
 		}
-		if n := db.LenExact(); n != int64(N+20) {
+		if n := db.sess().LenExact(); n != int64(N+20) {
 			t.Fatalf("after more puts: Len() = %d, want %d", n, N+20)
 		}
 	})
@@ -3066,47 +3066,47 @@ func TestLen(t *testing.T) {
 		db, _ := openTestDB(t, nil)
 		// Put keys, flush to FlexSpace
 		for i := 0; i < 50; i++ {
-			db.Put(fmt.Sprintf("key%04d", i), []byte("val"), 0)
+			db.sess().Put(fmt.Sprintf("key%04d", i), []byte("val"), 0)
 		}
-		db.Sync()
+		db.sess().Sync()
 		// Overwrite some from memtable (shadow FlexSpace)
 		for i := 0; i < 10; i++ {
-			db.Put(fmt.Sprintf("key%04d", i), []byte("newval"), 0)
+			db.sess().Put(fmt.Sprintf("key%04d", i), []byte("newval"), 0)
 		}
 		// Delete some
 		for i := 10; i < 15; i++ {
-			db.Delete(fmt.Sprintf("key%04d", i))
+			db.sess().Delete(fmt.Sprintf("key%04d", i))
 		}
 		// Add new keys in memtable
 		for i := 50; i < 60; i++ {
-			db.Put(fmt.Sprintf("key%04d", i), []byte("val"), 0)
+			db.sess().Put(fmt.Sprintf("key%04d", i), []byte("val"), 0)
 		}
 		// Expected: 50 original - 5 deleted + 10 new = 55
 		db.AllowReads()
-		if n := db.LenExact(); n != 55 {
+		if n := db.sess().LenExact(); n != 55 {
 			t.Fatalf("mixed: Len() = %d, want 55", n)
 		}
 	})
 
 	t.Run("batch", func(t *testing.T) {
 		db, _ := openTestDB(t, nil)
-		b := db.NewBatch()
+		b := db.sess().NewBatch()
 		for i := 0; i < 25; i++ {
 			b.Set(fmt.Sprintf("bk%04d", i), []byte("bv"), 0)
 		}
 		b.Commit(false)
 		db.AllowReads()
-		if n := db.LenExact(); n != 25 {
+		if n := db.sess().LenExact(); n != 25 {
 			t.Fatalf("after batch: Len() = %d, want 25", n)
 		}
 
 		// Batch with overwrites
-		b2 := db.NewBatch()
+		b2 := db.sess().NewBatch()
 		for i := 0; i < 10; i++ {
 			b.Set(fmt.Sprintf("bk%04d", i), []byte("updated"), 0)
 		}
 		b2.Commit(false)
-		if n := db.LenExact(); n != 25 {
+		if n := db.sess().LenExact(); n != 25 {
 			t.Fatalf("after overwrite batch: Len() = %d, want 25", n)
 		}
 	})
@@ -3114,16 +3114,16 @@ func TestLen(t *testing.T) {
 	t.Run("delete_range", func(t *testing.T) {
 		db, _ := openTestDB(t, nil)
 		for i := 0; i < 20; i++ {
-			db.Put(fmt.Sprintf("key%04d", i), []byte("val"), 0)
+			db.sess().Put(fmt.Sprintf("key%04d", i), []byte("val"), 0)
 		}
 		db.AllowReads()
-		if n := db.LenExact(); n != 20 {
+		if n := db.sess().LenExact(); n != 20 {
 			t.Fatalf("Len() = %d, want 20", n)
 		}
 		// Delete range [key0005, key0014] - should delete 10 keys (0005..0014)
-		db.DeleteRange(false, "key0005", "key0014", true, true)
+		db.sess().DeleteRange(false, "key0005", "key0014", true, true)
 		want := int64(10) // 20 - 10 = 10
-		if n := db.LenExact(); n != want {
+		if n := db.sess().LenExact(); n != want {
 			t.Fatalf("after DeleteRange: Len() = %d, want %d", n, want)
 		}
 	})
@@ -3132,13 +3132,13 @@ func TestLen(t *testing.T) {
 func TestFlexDB_ZeroLengthValueEquivalence(t *testing.T) {
 	db, _ := openTestDB(t, nil)
 
-	_, err := db.Put("setkey", nil, 0)
+	_, err := db.sess().Put("setkey", nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	db.AllowReads()
-	val, found, _, _, err := db.Get("setkey")
+	val, found, _, _, err := db.sess().Get("setkey")
 	panicOn(err)
 	if !found {
 		t.Fatal("zero-length key should be found")
@@ -3150,35 +3150,35 @@ func TestFlexDB_ZeroLengthValueEquivalence(t *testing.T) {
 		t.Fatalf("expected canonical nil slice for zero-length value, got %#v", val)
 	}
 
-	if db.LenExact() != 1 {
-		t.Fatalf("expected Len=1, got %d", db.LenExact())
+	if db.sess().LenExact() != 1 {
+		t.Fatalf("expected Len=1, got %d", db.sess().LenExact())
 	}
 
 	// Now actually delete it
-	err = db.Delete("setkey")
+	err = db.sess().Delete("setkey")
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	_, found, _, _, err = db.Get("setkey")
+	_, found, _, _, err = db.sess().Get("setkey")
 	panicOn(err)
 	if found {
 		t.Fatal("deleted key should not be found")
 	}
-	if db.LenExact() != 0 {
-		t.Fatalf("expected Len=0, got %d", db.LenExact())
+	if db.sess().LenExact() != 0 {
+		t.Fatalf("expected Len=0, got %d", db.sess().LenExact())
 	}
 
-	_, err = db.Put("setkey2", nil, 0)
+	_, err = db.sess().Put("setkey2", nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = db.Sync()
+	err = db.sess().Sync()
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	val, found, _, _, err = db.Get("setkey2")
+	val, found, _, _, err = db.sess().Get("setkey2")
 	panicOn(err)
 	if !found {
 		t.Fatal("zero-length key should survive Sync")
@@ -3193,11 +3193,11 @@ func TestFlexDB_ZeroLengthValueEquivalence(t *testing.T) {
 	var vtyp0, vtyp1 uint64
 	vtyp0 = 123
 
-	_, err = db.Put("emptykey", []byte{}, vtyp0)
+	_, err = db.sess().Put("emptykey", []byte{}, vtyp0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	val, found, vtyp1, _, err = db.Get("emptykey")
+	val, found, vtyp1, _, err = db.sess().Get("emptykey")
 	panicOn(err)
 	if !found {
 		t.Fatal("empty-value key should be found")
@@ -3208,8 +3208,8 @@ func TestFlexDB_ZeroLengthValueEquivalence(t *testing.T) {
 	if val != nil {
 		t.Fatalf("expected []byte{} to read back as canonical nil, got %#v", val)
 	}
-	if db.LenExact() != 2 {
-		t.Fatalf("expected Len=2, got %d", db.LenExact())
+	if db.sess().LenExact() != 2 {
+		t.Fatalf("expected Len=2, got %d", db.sess().LenExact())
 	}
 	if vtyp1 != vtyp0 {
 		t.Fatalf("expected vtyp1(%v) to equal vtyp0(%v)", vtyp1, vtyp0)

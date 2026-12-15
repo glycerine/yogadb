@@ -27,11 +27,11 @@ func TestGetDoesNotReadRolledBackWrite(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			db, _ := openTestDB(t, &Config{DisableBackgroundFlush: true})
-			_, err := db.Put("k", []byte("old"), 0)
+			_, err := db.sess().Put("k", []byte("old"), 0)
 			panicOn(err)
-			panicOn(db.Sync())
+			panicOn(db.sess().Sync())
 
-			tx, err := db.BeginUpdate()
+			tx, err := db.sess().BeginUpdate()
 			panicOn(err)
 			if !tx.shared {
 				t.Fatalf("this test needs a transaction that runs with readers going on")
@@ -59,10 +59,10 @@ func TestGetDoesNotReadRolledBackWrite(t *testing.T) {
 			}
 			db.mvcc.unregister(stripe, e)
 
-			if v, ok, _, _, _ := db.Get("k"); !ok || string(v) != "old" {
+			if v, ok, _, _, _ := db.sess().Get("k"); !ok || string(v) != "old" {
 				t.Errorf("k after Rollback: %q %v, want old", v, ok)
 			}
-			if v, ok, _, _, _ := db.Get("k2"); ok {
+			if v, ok, _, _, _ := db.sess().Get("k2"); ok {
 				t.Errorf("k2 after Rollback: %q, want none", v)
 			}
 		})
@@ -84,11 +84,11 @@ func TestRolledBackMemtableNotReusedUnderView(t *testing.T) {
 	if e := db.mvcc.epoch.Load(); e != 0 {
 		t.Fatalf("epoch %d at open: this test needs a database with no grace period yet", e)
 	}
-	ro := db.BeginView()
+	ro := db.sess().BeginView()
 	defer ro.Close()
 	held := ro.memv.a
 	for i := 0; i < 2; i++ {
-		tx, err := db.BeginUpdate()
+		tx, err := db.sess().BeginUpdate()
 		panicOn(err)
 		if !tx.shared {
 			t.Fatalf("this test needs a transaction that runs with readers going on")

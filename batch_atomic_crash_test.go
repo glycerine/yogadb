@@ -27,7 +27,7 @@ func TestBatch_LargeIsAtomicAcrossCrash(t *testing.T) {
 		t.Fatal(err)
 	}
 	db.AllowReads()
-	b := db.NewBatch()
+	b := db.sess().NewBatch()
 	panicOn(b.Set("before", []byte("x"), 0))
 	_, err = b.Commit(true)
 	panicOn(err)
@@ -35,7 +35,7 @@ func TestBatch_LargeIsAtomicAcrossCrash(t *testing.T) {
 	// about 100 bytes a key, inline: some 15 MB of records
 	const n = 150000
 	pad := bytes.Repeat([]byte("v"), 48)
-	b = db.NewBatch()
+	b = db.sess().NewBatch()
 	for i := 0; i < n; i++ {
 		panicOn(b.Set(fmt.Sprintf("big%07d", i), pad, 0))
 	}
@@ -51,12 +51,12 @@ func TestBatch_LargeIsAtomicAcrossCrash(t *testing.T) {
 		t.Fatalf("OpenFlexDB after crash: %v", err)
 	}
 	db2.AllowReads()
-	if _, found, _, _, err := db2.Get("before"); err != nil || !found {
+	if _, found, _, _, err := db2.sess().Get("before"); err != nil || !found {
 		t.Fatalf("the synced key before the batch: found %v, %v", found, err)
 	}
 	have := 0
 	for i := 0; i < n; i++ {
-		if _, found, _, _, err := db2.Get(fmt.Sprintf("big%07d", i)); err != nil {
+		if _, found, _, _, err := db2.sess().Get(fmt.Sprintf("big%07d", i)); err != nil {
 			t.Fatal(err)
 		} else if found {
 			have++

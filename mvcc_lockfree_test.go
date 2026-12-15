@@ -20,7 +20,7 @@ func TestGetDoesNotTakeSubTableLock(t *testing.T) {
 	panicOn(err)
 	defer db.Close()
 	db.AllowReads()
-	_, err = db.Put("k", []byte("v1"), 0)
+	_, err = db.sess().Put("k", []byte("v1"), 0)
 	panicOn(err)
 
 	h := xxhash.Sum64String("k")
@@ -36,7 +36,7 @@ func TestGetDoesNotTakeSubTableLock(t *testing.T) {
 		}
 		done := make(chan string, 1)
 		go func() {
-			v, ok, _, _, err := db.Get("k")
+			v, ok, _, _, err := db.sess().Get("k")
 			panicOn(err)
 			if !ok {
 				done <- "<missing>"
@@ -82,13 +82,13 @@ func TestLockFreeGetsRaceOverwrites(t *testing.T) {
 			defer wg.Done()
 			for n := 1; !stop.Load(); n++ {
 				k := fmt.Sprintf("hot%d", (n+w)%hot)
-				if _, err := db.Put(k, []byte(fmt.Sprintf("%s:%d:%s", k, n*2+w, strings.Repeat("x", n%40))), 0); err != nil {
+				if _, err := db.sess().Put(k, []byte(fmt.Sprintf("%s:%d:%s", k, n*2+w, strings.Repeat("x", n%40))), 0); err != nil {
 					fail.Store(err.Error())
 					return
 				}
 				if n%16 == 0 {
 					nk := fmt.Sprintf("new%d-%d", w, n)
-					if _, err := db.Put(nk, []byte(nk+":0:"), 0); err != nil {
+					if _, err := db.sess().Put(nk, []byte(nk+":0:"), 0); err != nil {
 						fail.Store(err.Error())
 						return
 					}
@@ -103,7 +103,7 @@ func TestLockFreeGetsRaceOverwrites(t *testing.T) {
 			for i := 0; !stop.Load(); i++ {
 				j := i % hot
 				k := fmt.Sprintf("hot%d", j)
-				v, ok, _, _, err := db.Get(k)
+				v, ok, _, _, err := db.sess().Get(k)
 				if err != nil {
 					fail.Store(err.Error())
 					return

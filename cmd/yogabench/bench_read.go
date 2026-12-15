@@ -42,14 +42,14 @@ func runReadBench(args []string) {
 	if warmupOps < 10000 {
 		warmupOps = 10000
 	}
-	RunParallel("warmup", 1, warmupOps, func(workerID int, rng *rand.Rand, db *yogadb.FlexDB, ops int64) int64 {
+	RunParallel("warmup", 1, warmupOps, func(workerID int, rng *rand.Rand, s *yogadb.SessionPerGoro, ops int64) int64 {
 		zipf := NewZipfian(rng, 0, maxKey)
 		keyBuf := make([]byte, p.KeyLen)
 		val := makeValue(p.ValLen)
 		success := int64(0)
 		for i := int64(0); i < ops; i++ {
 			k := string(hexKeyBuf(keyBuf, zipf.Next(), p.KeyLen))
-			if _, err := db.Put(k, val, 0); err == nil {
+			if _, err := s.Put(k, val, 0); err == nil {
 				success++
 			}
 		}
@@ -58,13 +58,13 @@ func runReadBench(args []string) {
 
 	// Phase 3: Zipfian point reads (timed, 60s)
 	fmt.Println("--- Phase 3: Zipfian Point Read ---")
-	RunTimed("get-zipf", cf.Threads, cf.Duration, func(workerID int, rng *rand.Rand, db *yogadb.FlexDB, ops int64) int64 {
+	RunTimed("get-zipf", cf.Threads, cf.Duration, func(workerID int, rng *rand.Rand, s *yogadb.SessionPerGoro, ops int64) int64 {
 		zipf := NewZipfian(rng, 0, maxKey)
 		keyBuf := make([]byte, p.KeyLen)
 		success := int64(0)
 		for i := int64(0); i < ops; i++ {
 			k := string(hexKeyBuf(keyBuf, zipf.Next(), p.KeyLen))
-			if _, found, _, _, _ := db.Get(k); found {
+			if _, found, _, _, _ := s.Get(k); found {
 				success++
 			}
 		}
@@ -73,13 +73,13 @@ func runReadBench(args []string) {
 
 	// Phase 4: Clustered Zipfian point reads (timed, 60s)
 	fmt.Println("--- Phase 4: Clustered Zipfian Point Read ---")
-	RunTimed("get-czipf", cf.Threads, cf.Duration, func(workerID int, rng *rand.Rand, db *yogadb.FlexDB, ops int64) int64 {
+	RunTimed("get-czipf", cf.Threads, cf.Duration, func(workerID int, rng *rand.Rand, s *yogadb.SessionPerGoro, ops int64) int64 {
 		czipf := NewClusteredZipfian(rng, 0, maxKey, 1000)
 		keyBuf := make([]byte, p.KeyLen)
 		success := int64(0)
 		for i := int64(0); i < ops; i++ {
 			k := string(hexKeyBuf(keyBuf, czipf.Next(), p.KeyLen))
-			if _, found, _, _, _ := db.Get(k); found {
+			if _, found, _, _, _ := s.Get(k); found {
 				success++
 			}
 		}

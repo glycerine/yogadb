@@ -17,7 +17,7 @@ func TestFlexDB_IteratorBasic(t *testing.T) {
 		mustPutVtyp(t, db, k, "v:"+k, uint64(i))
 	}
 
-	db.View(func(roDB *ReadOnlyTx) error {
+	db.sess().View(func(roDB *ReadOnlyTx) error {
 		it := roDB.NewIter()
 		it.SeekFirst()
 		defer it.Close()
@@ -56,7 +56,7 @@ func TestFlexDB_IteratorSeek(t *testing.T) {
 		mustPut(t, db, k, k)
 	}
 
-	db.View(func(roDB *ReadOnlyTx) error {
+	db.sess().View(func(roDB *ReadOnlyTx) error {
 		it := roDB.NewIter()
 		defer it.Close()
 
@@ -85,9 +85,9 @@ func TestFlexDB_IteratorAfterSync(t *testing.T) {
 	for _, k := range keys {
 		mustPut(t, db, k, "v:"+k)
 	}
-	db.Sync()
+	db.sess().Sync()
 
-	db.View(func(roDB *ReadOnlyTx) error {
+	db.sess().View(func(roDB *ReadOnlyTx) error {
 		it := roDB.NewIter()
 		it.SeekFirst()
 		defer it.Close()
@@ -115,11 +115,11 @@ func TestFlexDB_IteratorDirectionChangeAfterReversePrefetch(t *testing.T) {
 	for _, k := range []string{"a", "b", "c", "d"} {
 		mustPut(t, db, k, "v:"+k)
 	}
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
 
-	if err := db.View(func(roDB *ReadOnlyTx) error {
+	if err := db.sess().View(func(roDB *ReadOnlyTx) error {
 		it := roDB.NewIter()
 		defer it.Close()
 
@@ -159,15 +159,15 @@ func TestFlexDB_IteratorGetAnySizeDoesNotPoisonInlineCache(t *testing.T) {
 		},
 	}
 	for _, rec := range records {
-		if err := db.Put(rec.key, rec.value, rec.vtyp); err != nil {
+		if err := db.sess().Put(rec.key, rec.value, rec.vtyp); err != nil {
 			t.Fatalf("Put(%q): %v", rec.key, err)
 		}
 	}
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
 
-	if err := db.View(func(roDB *ReadOnlyTx) error {
+	if err := db.sess().View(func(roDB *ReadOnlyTx) error {
 		it := roDB.NewIter()
 		defer it.Close()
 		for it.SeekFirst(); it.Valid(); it.Next() {
@@ -181,7 +181,7 @@ func TestFlexDB_IteratorGetAnySizeDoesNotPoisonInlineCache(t *testing.T) {
 	}
 
 	for _, rec := range records {
-		got, found, gotVtyp, err := db.Get(rec.key)
+		got, found, gotVtyp, err := db.sess().Get(rec.key)
 		if err != nil {
 			t.Fatalf("Get(%q): %v", rec.key, err)
 		}
@@ -207,9 +207,9 @@ func TestFlexDB_ManyKeysIterator(t *testing.T) {
 		keys[i] = fmt.Sprintf("key%06d", i)
 		mustPut(t, db, keys[i], fmt.Sprintf("val%06d", i))
 	}
-	db.Sync()
+	db.sess().Sync()
 
-	db.View(func(roDB *ReadOnlyTx) error {
+	db.sess().View(func(roDB *ReadOnlyTx) error {
 		it := roDB.NewIter()
 		it.SeekFirst()
 		defer it.Close()
@@ -236,7 +236,7 @@ func TestFlexDB_AscendRange(t *testing.T) {
 	db := openTestDB(t, nil)
 	populateDB(t, db, false)
 
-	db.View(func(roDB *ReadOnlyTx) error {
+	db.sess().View(func(roDB *ReadOnlyTx) error {
 		// [bbb, ddd) - should include bbb, ccc but NOT ddd
 		var keys []string
 		roDB.AscendRange("bbb", "ddd", func(key string, value []byte) bool {
@@ -277,7 +277,7 @@ func TestFlexDB_DescendRange(t *testing.T) {
 	db := openTestDB(t, nil)
 	populateDB(t, db, false)
 
-	db.View(func(roDB *ReadOnlyTx) error {
+	db.sess().View(func(roDB *ReadOnlyTx) error {
 		// (bbb, ddd] - should include ddd, ccc but NOT bbb
 		var keys []string
 		roDB.DescendRange("ddd", "bbb", func(key string, value []byte) bool {
@@ -318,7 +318,7 @@ func TestFlexDB_AscendRangeAfterSync(t *testing.T) {
 	db := openTestDB(t, nil)
 	populateDB(t, db, true)
 
-	db.View(func(roDB *ReadOnlyTx) error {
+	db.sess().View(func(roDB *ReadOnlyTx) error {
 		var keys []string
 		roDB.AscendRange("bbb", "eee", func(key string, value []byte) bool {
 			keys = append(keys, key)
@@ -334,7 +334,7 @@ func TestFlexDB_DescendRangeAfterSync(t *testing.T) {
 	db := openTestDB(t, nil)
 	populateDB(t, db, true)
 
-	db.View(func(roDB *ReadOnlyTx) error {
+	db.sess().View(func(roDB *ReadOnlyTx) error {
 		var keys []string
 		roDB.DescendRange("ddd", "aaa", func(key string, value []byte) bool {
 			keys = append(keys, key)
@@ -350,7 +350,7 @@ func TestFlexDB_AscendValues(t *testing.T) {
 	db := openTestDB(t, nil)
 	populateDB(t, db, false)
 
-	db.View(func(roDB *ReadOnlyTx) error {
+	db.sess().View(func(roDB *ReadOnlyTx) error {
 		var pairs []string
 		roDB.Ascend("bbb", func(key string, value []byte) bool {
 			pairs = append(pairs, key+"="+string(value))
@@ -367,7 +367,7 @@ func TestFlexDB_DescendValues(t *testing.T) {
 	db := openTestDB(t, nil)
 	populateDB(t, db, false)
 
-	db.View(func(roDB *ReadOnlyTx) error {
+	db.sess().View(func(roDB *ReadOnlyTx) error {
 		var pairs []string
 		roDB.Descend("ddd", func(key string, value []byte) bool {
 			pairs = append(pairs, key+"="+string(value))
@@ -384,7 +384,7 @@ func TestFlexDB_IteratorPrev(t *testing.T) {
 	db := openTestDB(t, nil)
 	populateDB(t, db, false)
 
-	db.View(func(roDB *ReadOnlyTx) error {
+	db.sess().View(func(roDB *ReadOnlyTx) error {
 		it := roDB.NewIter()
 		it.SeekLast()
 		defer it.Close()
@@ -404,7 +404,7 @@ func TestFlexDB_IteratorSeekThenPrev(t *testing.T) {
 	db := openTestDB(t, nil)
 	populateDB(t, db, false)
 
-	db.View(func(roDB *ReadOnlyTx) error {
+	db.sess().View(func(roDB *ReadOnlyTx) error {
 		it := roDB.NewIter()
 		defer it.Close()
 
@@ -440,10 +440,10 @@ func TestFlexDB_AscendManyKeys(t *testing.T) {
 		allKeys[i] = k
 		mustPut(t, db, k, fmt.Sprintf("v%06d", i))
 	}
-	db.Sync()
+	db.sess().Sync()
 	sort.Strings(allKeys)
 
-	db.View(func(roDB *ReadOnlyTx) error {
+	db.sess().View(func(roDB *ReadOnlyTx) error {
 		// Ascend from key000100
 		var keys []string
 		roDB.Ascend("key000100", func(key string, value []byte) bool {
@@ -487,7 +487,7 @@ func TestFlexDB_HLC_PutMonotonic(t *testing.T) {
 	keys := []string{"aaa", "bbb", "ccc"}
 	hlcs := make([]HLC, len(keys))
 	for i, k := range keys {
-		err := db.Put(k, []byte("v"), 0)
+		err := db.sess().Put(k, []byte("v"), 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -513,7 +513,7 @@ func TestFlexDB_HLC_BatchInterval(t *testing.T) {
 	db := openTestDB(t, nil)
 
 	// Batch with unique keys - single-tick interval.
-	batch := db.NewBatch()
+	batch := db.sess().NewBatch()
 	batch.Set("k1", []byte("v1"), 0)
 	batch.Set("k2", []byte("v2"), 0)
 	batch.Set("k3", []byte("v3"), 0)
@@ -529,7 +529,7 @@ func TestFlexDB_HLC_BatchInterval(t *testing.T) {
 	}
 
 	// Batch with a duplicate key - multi-tick interval.
-	batch2 := db.NewBatch()
+	batch2 := db.sess().NewBatch()
 	batch2.Set("x1", []byte("v1"), 0)
 	batch2.Set("x1", []byte("v2"), 0) // duplicate triggers new tick
 	batch2.Set("x2", []byte("v3"), 0)
@@ -584,7 +584,7 @@ func TestFlexDB_HLC_DedupByHLC(t *testing.T) {
 // mustCheckIntegrity runs CheckIntegrity and fails the test if any errors are found.
 func mustCheckIntegrity(t *testing.T, db *FlexDB) {
 	t.Helper()
-	errs := db.CheckIntegrity()
+	errs := db.sess().CheckIntegrity()
 	if len(errs) > 0 {
 		for _, e := range errs {
 			t.Errorf("integrity error: %v", e)
@@ -603,7 +603,7 @@ func TestFlexDB_IteratorDeleteDuringForward(t *testing.T) {
 		mustPut(t, db, k, "v:"+k)
 	}
 
-	db.Update(func(rwDB *WriteTx) error {
+	db.sess().Update(func(rwDB *WriteTx) error {
 		it := rwDB.NewIter()
 		defer it.Close()
 		it.SeekFirst()
@@ -631,7 +631,7 @@ func TestFlexDB_IteratorDeleteCurrentAndNext(t *testing.T) {
 		mustPut(t, db, k, "v:"+k)
 	}
 
-	db.Update(func(rwDB *WriteTx) error {
+	db.sess().Update(func(rwDB *WriteTx) error {
 		it := rwDB.NewIter()
 		defer it.Close()
 		it.SeekFirst()
@@ -662,7 +662,7 @@ func TestFlexDB_IteratorDeleteAllForward(t *testing.T) {
 		mustPut(t, db, k, "v:"+k)
 	}
 
-	db.Update(func(rwDB *WriteTx) error {
+	db.sess().Update(func(rwDB *WriteTx) error {
 		it := rwDB.NewIter()
 		it.SeekFirst()
 
@@ -682,7 +682,7 @@ func TestFlexDB_IteratorDeleteAllForward(t *testing.T) {
 	})
 
 	// DB should be empty
-	val, ok, _, gerr := db.Get("a")
+	val, ok, _, gerr := db.sess().Get("a")
 	panicOn(gerr)
 	if ok {
 		t.Fatalf("expected empty DB, got key 'a' val=%q", val)
@@ -696,7 +696,7 @@ func TestFlexDB_IteratorPutDuringForward(t *testing.T) {
 		mustPut(t, db, k, "v:"+k)
 	}
 
-	db.Update(func(rwDB *WriteTx) error {
+	db.sess().Update(func(rwDB *WriteTx) error {
 		it := rwDB.NewIter()
 		defer it.Close()
 		it.SeekFirst()
@@ -724,7 +724,7 @@ func TestFlexDB_IteratorDeleteDuringBackward(t *testing.T) {
 		mustPut(t, db, k, "v:"+k)
 	}
 
-	db.Update(func(rwDB *WriteTx) error {
+	db.sess().Update(func(rwDB *WriteTx) error {
 		it := rwDB.NewIter()
 		defer it.Close()
 		it.SeekLast()
@@ -754,7 +754,7 @@ func TestFlexDB_IteratorDeleteOldTimestamps(t *testing.T) {
 	mustPut(t, db, "2025-06-01:k4", "new2")
 
 	cutoff := "2025-"
-	db.Update(func(rwDB *WriteTx) error {
+	db.sess().Update(func(rwDB *WriteTx) error {
 		it := rwDB.NewIter()
 		it.SeekFirst()
 		for it.Valid() {
@@ -771,7 +771,7 @@ func TestFlexDB_IteratorDeleteOldTimestamps(t *testing.T) {
 	})
 
 	// Only new keys should remain
-	db.View(func(roDB *ReadOnlyTx) error {
+	db.sess().View(func(roDB *ReadOnlyTx) error {
 		var remaining []string
 		roDB.Ascend("", func(key string, value []byte) bool {
 			remaining = append(remaining, key)
@@ -788,10 +788,10 @@ func TestFlexDB_IteratorMutateAfterSync(t *testing.T) {
 	for _, k := range []string{"a", "b", "c", "d", "e"} {
 		mustPut(t, db, k, "v:"+k)
 	}
-	db.Sync()
+	db.sess().Sync()
 
 	// Delete "c" during forward iteration over FlexSpace data
-	db.Update(func(rwDB *WriteTx) error {
+	db.sess().Update(func(rwDB *WriteTx) error {
 		it := rwDB.NewIter()
 		defer it.Close()
 		it.SeekFirst()
@@ -816,7 +816,7 @@ func TestFlexDB_IteratorMutateAfterSync(t *testing.T) {
 func TestFlexDB_IteratorEmptyDB(t *testing.T) {
 	db := openTestDB(t, nil)
 
-	db.View(func(roDB *ReadOnlyTx) error {
+	db.sess().View(func(roDB *ReadOnlyTx) error {
 		it := roDB.NewIter()
 		defer it.Close()
 
@@ -843,7 +843,7 @@ func TestFlexDB_IteratorSingleKey(t *testing.T) {
 	db := openTestDB(t, nil)
 	mustPut(t, db, "only", "val")
 
-	db.Update(func(rwDB *WriteTx) error {
+	db.sess().Update(func(rwDB *WriteTx) error {
 		it := rwDB.NewIter()
 		defer it.Close()
 
@@ -870,7 +870,7 @@ func TestFlexDB_IteratorDeleteAllBackward(t *testing.T) {
 		mustPut(t, db, k, "v:"+k)
 	}
 
-	db.Update(func(rwDB *WriteTx) error {
+	db.sess().Update(func(rwDB *WriteTx) error {
 		it := rwDB.NewIter()
 		it.SeekLast()
 
@@ -890,7 +890,7 @@ func TestFlexDB_IteratorDeleteAllBackward(t *testing.T) {
 	})
 
 	// DB should be empty
-	val, ok, _, gerr := db.Get("c")
+	val, ok, _, gerr := db.sess().Get("c")
 	panicOn(gerr)
 	if ok {
 		t.Fatalf("expected empty DB, got key 'c' val=%q", val)
@@ -910,7 +910,7 @@ func TestFlexDB_IteratorHasInlineValue(t *testing.T) {
 	// Small (inline) empty value
 	mustPut(t, db, "zeeKeyToEmpty", "")
 
-	db.View(func(roDB *ReadOnlyTx) error {
+	db.sess().View(func(roDB *ReadOnlyTx) error {
 		it := roDB.NewIter()
 		defer it.Close()
 		it.SeekFirst()
@@ -957,7 +957,7 @@ func TestIterKV_ViewBasic(t *testing.T) {
 	db := openTestDB(t, nil)
 	populateDB(t, db, false) // aaa..eee
 
-	db.View(func(roDB *ReadOnlyTx) error {
+	db.sess().View(func(roDB *ReadOnlyTx) error {
 		it := roDB.NewIter()
 		defer it.Close()
 		it.SeekFirst()
@@ -991,7 +991,7 @@ func TestIterKV_UpdateMutate(t *testing.T) {
 	}
 
 	var got []string
-	db.Update(func(rwDB *WriteTx) error {
+	db.sess().Update(func(rwDB *WriteTx) error {
 		it := rwDB.NewIter()
 		defer it.Close()
 		it.SeekFirst()
@@ -1020,7 +1020,7 @@ func TestIterKV_UpdateMutate(t *testing.T) {
 func TestIterKV_NilOnInvalid(t *testing.T) {
 	db := openTestDB(t, nil)
 
-	db.View(func(roDB *ReadOnlyTx) error {
+	db.sess().View(func(roDB *ReadOnlyTx) error {
 		it := roDB.NewIter()
 		defer it.Close()
 
@@ -1043,7 +1043,7 @@ func TestIterKV_AfterSync(t *testing.T) {
 	db := openTestDB(t, nil)
 	populateDB(t, db, true) // flush to FlexSpace
 
-	db.View(func(roDB *ReadOnlyTx) error {
+	db.sess().View(func(roDB *ReadOnlyTx) error {
 		it := roDB.NewIter()
 		defer it.Close()
 		it.SeekFirst()

@@ -19,7 +19,7 @@ func mergeBenchKeys(n int) []string {
 func benchmarkLoadSetOnly(b testing.TB, db *FlexDB, keys []string, prefix string, every int) {
 	b.Helper()
 	const maxBatchCount = 1000
-	batch := db.NewBatch()
+	batch := db.sess().NewBatch()
 	defer batch.Close()
 	currentBatchCount := 0
 	for i, k := range keys {
@@ -68,7 +68,7 @@ func BenchmarkReloadExistingDBSecondBulkLoad(b *testing.B) {
 					b.Fatal(err)
 				}
 				benchmarkLoadSetOnly(b, db, keys, "first:", 1)
-				if err := db.Sync(); err != nil {
+				if err := db.sess().Sync(); err != nil {
 					b.Fatalf("first Sync: %v", err)
 				}
 				db.AllowReads()
@@ -81,7 +81,7 @@ func BenchmarkReloadExistingDBSecondBulkLoad(b *testing.B) {
 				b.StartTimer()
 				benchmarkLoadSetOnly(b, db, keys, "second:", tc.every)
 				db.AllowReads()
-				if err := db.Sync(); err != nil {
+				if err := db.sess().Sync(); err != nil {
 					b.Fatalf("second Sync: %v", err)
 				}
 				b.StopTimer()

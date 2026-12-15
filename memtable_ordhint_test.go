@@ -10,7 +10,7 @@ import (
 func memOrdHintScan(t *testing.T, db *FlexDB, n int, want func(i int) string, when string) {
 	t.Helper()
 	got := 0
-	panicOn(db.View(func(ro *ReadOnlyTx) error {
+	panicOn(db.sess().View(func(ro *ReadOnlyTx) error {
 		ro.Ascend("", func(key string, value []byte, vtyp uint64, hlc HLC) bool {
 			if w := want(got); key != memOrderKey(got) || string(value) != w {
 				t.Fatalf("%s: row %d is %s=%q, want %s=%q", when, got, key, value, memOrderKey(got), w)

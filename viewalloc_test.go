@@ -15,13 +15,13 @@ func TestViewIterAllocs(t *testing.T) {
 	defer db.Close()
 	db.AllowReads()
 	for i := 0; i < 5000; i++ {
-		_, err := db.Put(fmt.Sprintf("k%06d", i), []byte("v"), 0)
+		_, err := db.sess().Put(fmt.Sprintf("k%06d", i), []byte("v"), 0)
 		panicOn(err)
 	}
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	key := "k002500"
 	n := testing.AllocsPerRun(1000, func() {
-		tx := db.BeginView()
+		tx := db.sess().BeginView()
 		it := tx.NewIter()
 		it.Seek(key)
 		if !it.Valid() || it.Key() != key {

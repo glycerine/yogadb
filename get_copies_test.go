@@ -26,14 +26,14 @@ func TestGet_LargeValueAllocatedOnce(t *testing.T) {
 	big := bytes.Repeat([]byte("v"), n)
 	fs, dir := newTestFS(t)
 	db := openTestDBAt(fs, t, dir, nil)
-	if _, err := db.Put("big", big, 0); err != nil {
+	if _, err := db.sess().Put("big", big, 0); err != nil {
 		t.Fatal(err)
 	}
 	check := func(where string) {
 		var got []byte
 		alloc := allocDuring(func() {
 			var err error
-			if got, _, _, _, err = db.Get("big"); err != nil {
+			if got, _, _, _, err = db.sess().Get("big"); err != nil {
 				t.Fatal(err)
 			}
 		})
@@ -46,7 +46,7 @@ func TestGet_LargeValueAllocatedOnce(t *testing.T) {
 		}
 	}
 	check("memtable")
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatal(err)
 	}
 	db.Close()
@@ -63,7 +63,7 @@ func TestBatch_LargeValueCopies(t *testing.T) {
 	const n = 8 << 20
 	db, _ := openTestDB(t, nil)
 	// a first commit builds structures a database makes once
-	warm := db.NewBatch()
+	warm := db.sess().NewBatch()
 	warm.Set("warm", []byte("x"), 0)
 	if _, err := warm.Commit(false); err != nil {
 		t.Fatal(err)
@@ -75,7 +75,7 @@ func TestBatch_LargeValueCopies(t *testing.T) {
 			key = "owned"
 		}
 		alloc := allocDuring(func() {
-			b := db.NewBatch()
+			b := db.sess().NewBatch()
 			var err error
 			if owned {
 				err = b.SetOwned(key, big, 0)
@@ -104,7 +104,7 @@ func TestBatch_LargeValueCopies(t *testing.T) {
 		if !memFiles && alloc > limit {
 			t.Fatalf("owned=%v: committing a %d byte value allocated %d bytes", owned, n, alloc)
 		}
-		got, _, _, _, err := db.Get(key)
+		got, _, _, _, err := db.sess().Get(key)
 		if err != nil || !bytes.Equal(got, big) {
 			t.Fatalf("owned=%v: read back: %v", owned, err)
 		}
@@ -120,7 +120,7 @@ func TestBatch_LargeValueCopies(t *testing.T) {
 func TestBatch_SmallCommitAllocatesLittle(t *testing.T) {
 	db, _ := openTestDB(t, nil)
 	commit := func(k string) {
-		b := db.NewBatch()
+		b := db.sess().NewBatch()
 		if err := b.Set(k, []byte("v"), 0); err != nil {
 			t.Fatal(err)
 		}

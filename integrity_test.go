@@ -18,7 +18,7 @@ func TestCheckIntegrityReportsMissingAnchorTag(t *testing.T) {
 	db.AllowReads()
 
 	mustPut(t, db, "anchor-tag-key", "anchor-tag-value")
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		db.Close()
 		t.Fatalf("Sync: %v", err)
 	}
@@ -28,7 +28,7 @@ func TestCheckIntegrityReportsMissingAnchorTag(t *testing.T) {
 	}
 
 	db.AllowReads()
-	errs := db.CheckIntegrity()
+	errs := db.sess().CheckIntegrity()
 	restoreErr := db.ff.SetTag(0, flexdbTagGenerate(true, 0))
 	db.Close()
 	if restoreErr != nil {
@@ -56,7 +56,7 @@ func TestAnchorPageResizeRestampsMissingAnchorTag(t *testing.T) {
 	db.AllowReads()
 
 	mustPut(t, db, "anchor-tag-key", "small")
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		db.Close()
 		t.Fatalf("initial Sync: %v", err)
 	}
@@ -74,7 +74,7 @@ func TestAnchorPageResizeRestampsMissingAnchorTag(t *testing.T) {
 				t.Fatalf("Sync panicked before restamping the rewritten anchor page: %v", r)
 			}
 		}()
-		if err := db.Sync(); err != nil {
+		if err := db.sess().Sync(); err != nil {
 			db.Close()
 			t.Fatalf("rewrite Sync: %v", err)
 		}

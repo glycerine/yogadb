@@ -198,7 +198,7 @@ func TestFlexDB_VLOG_PutSyncGet(t *testing.T) {
 	db, _ := openTestDB(t, nil)
 	val := makeTestValue(256)
 	mustPut(t, db, "key1", val)
-	db.Sync()
+	db.sess().Sync()
 	mustGet(t, db, "key1", val)
 }
 
@@ -209,7 +209,7 @@ func TestFlexDB_VLOG_Persistence(t *testing.T) {
 
 	db := openTestDBAt(fs, t, dir, nil)
 	mustPut(t, db, "persist_key", val)
-	db.Sync()
+	db.sess().Sync()
 	db.Close()
 
 	db2 := openTestDBAt(fs, t, dir, nil)
@@ -244,7 +244,7 @@ func TestFlexDB_VLOG_MixedSizes(t *testing.T) {
 		val := makeTestValue(sz)
 		mustPut(t, db, key, val)
 	}
-	db.Sync()
+	db.sess().Sync()
 	for _, sz := range sizes {
 		key := fmt.Sprintf("k_%d", sz)
 		val := makeTestValue(sz)
@@ -258,9 +258,9 @@ func TestFlexDB_VLOG_Overwrite(t *testing.T) {
 	val1 := makeTestValue(128)
 	val2 := makeTestValue(256)
 	mustPut(t, db, "ow", val1)
-	db.Sync()
+	db.sess().Sync()
 	mustPut(t, db, "ow", val2)
-	db.Sync()
+	db.sess().Sync()
 	mustGet(t, db, "ow", val2)
 }
 
@@ -269,17 +269,17 @@ func TestFlexDB_VLOG_Delete(t *testing.T) {
 	db, _ := openTestDB(t, nil)
 	val := makeTestValue(128)
 	mustPut(t, db, "del", val)
-	db.Sync()
+	db.sess().Sync()
 	mustGet(t, db, "del", val)
 	mustDelete(t, db, "del")
-	db.Sync()
+	db.sess().Sync()
 	mustMiss(t, db, "del")
 }
 
 // TestFlexDB_VLOG_Batch tests Batch with mixed small/large values.
 func TestFlexDB_VLOG_Batch(t *testing.T) {
 	db, _ := openTestDB(t, nil)
-	b := db.NewBatch()
+	b := db.sess().NewBatch()
 	b.Set("small", []byte("tiny"), 0)
 	b.Set("big", []byte(makeTestValue(200)), 0)
 	if _, err := b.Commit(false); err != nil {
@@ -287,7 +287,7 @@ func TestFlexDB_VLOG_Batch(t *testing.T) {
 	}
 	mustGet(t, db, "small", "tiny")
 	mustGet(t, db, "big", makeTestValue(200))
-	db.Sync()
+	db.sess().Sync()
 	mustGet(t, db, "small", "tiny")
 	mustGet(t, db, "big", makeTestValue(200))
 }
@@ -303,11 +303,11 @@ func TestFlexDB_VLOG_Ascend(t *testing.T) {
 		vals[k] = v
 		mustPut(t, db, k, v)
 	}
-	db.Sync()
+	db.sess().Sync()
 
 	// Ascend and verify values
 	var gotKeys []string
-	db.View(func(roDB *ReadOnlyTx) error {
+	db.sess().View(func(roDB *ReadOnlyTx) error {
 		roDB.Ascend("", func(key string, value []byte, vtyp uint64, hlc HLC) bool {
 			k := string(key)
 			gotKeys = append(gotKeys, k)
@@ -325,7 +325,7 @@ func TestFlexDB_VLOG_Ascend(t *testing.T) {
 
 	// Descend
 	var descKeys []string
-	db.View(func(roDB *ReadOnlyTx) error {
+	db.sess().View(func(roDB *ReadOnlyTx) error {
 		roDB.Descend("", func(key string, value []byte, vtyp uint64, hlc HLC) bool {
 			k := string(key)
 			descKeys = append(descKeys, k)
@@ -349,11 +349,11 @@ func TestViewAscendReturnsErrorForCorruptVLOGValue(t *testing.T) {
 
 	val := makeTestValue(bigLen(256))
 	mustPut(t, db, "large-corrupt", val)
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
 
-	kvc, exact, err := db.Find(Exact|LAZY_LARGE, "large-corrupt")
+	kvc, exact, err := db.sess().Find(Exact|LAZY_LARGE, "large-corrupt")
 	if err != nil {
 		t.Fatalf("Find LAZY_LARGE: %v", err)
 	}
@@ -383,7 +383,7 @@ func TestViewAscendReturnsErrorForCorruptVLOGValue(t *testing.T) {
 				didPanic = true
 			}
 		}()
-		viewErr = db.View(func(ro *ReadOnlyTx) error {
+		viewErr = db.sess().View(func(ro *ReadOnlyTx) error {
 			ro.Ascend("", func(key string, value []byte, vtyp uint64, hlc HLC) bool {
 				return true
 			})
@@ -403,9 +403,9 @@ func TestFlexDB_VLOG_Merge(t *testing.T) {
 	db, _ := openTestDB(t, nil)
 	val := makeTestValue(128)
 	mustPut(t, db, "mkey", val)
-	db.Sync()
+	db.sess().Sync()
 
-	err := db.Merge("mkey", func(old []byte, exists bool, oldVtyp uint64) (newValue []byte, doWrite bool, doDelete bool, newVtyp uint64) {
+	err := db.sess().Merge("mkey", func(old []byte, exists bool, oldVtyp uint64) (newValue []byte, doWrite bool, doDelete bool, newVtyp uint64) {
 		if !exists {
 			t.Fatal("Merge: key should exist")
 		}
@@ -454,7 +454,7 @@ func TestFlexDB_VLOG_ThresholdBoundary(t *testing.T) {
 
 	mustPut(t, db, "below", below)
 	mustPut(t, db, "at", atThreshold)
-	db.Sync()
+	db.sess().Sync()
 	mustGet(t, db, "below", below)
 	mustGet(t, db, "at", atThreshold)
 	db.Close()
@@ -478,7 +478,7 @@ func TestFlexDB_VLOG_ManyKeysPersistence(t *testing.T) {
 		vals[key] = val
 		mustPut(t, db, key, val)
 	}
-	db.Sync()
+	db.sess().Sync()
 	db.Close()
 
 	db2 := openTestDBAt(fs, t, dir, nil)
@@ -498,23 +498,23 @@ func TestFlexDB_VLOG_VacuumBasic(t *testing.T) {
 		key := fmt.Sprintf("vk%02d", i)
 		mustPut(t, db, key, makeTestValue(bigLen(200+i)))
 	}
-	db.Sync()
+	db.sess().Sync()
 
 	// Overwrite 5 of them (old values become dead).
 	for i := 0; i < 5; i++ {
 		key := fmt.Sprintf("vk%02d", i)
 		mustPut(t, db, key, makeTestValue(bigLen(300+i)))
 	}
-	db.Sync()
+	db.sess().Sync()
 
 	// Delete 2 more (those values become dead too).
 	mustDelete(t, db, "vk05")
 	mustDelete(t, db, "vk06")
-	db.Sync()
+	db.sess().Sync()
 
 	sizeBeforeVacuum := db.vlog.size()
 
-	stats, err := db.VacuumVLOG()
+	stats, err := db.sess().VacuumVLOG()
 	if err != nil {
 		t.Fatalf("VacuumVLOG: %v", err)
 	}
@@ -565,11 +565,11 @@ func TestVacuumVLOGTruncatesStaleTempFile(t *testing.T) {
 
 	mustPut(t, db, "dead", makeTestValue(256))
 	mustPut(t, db, "live", makeTestValue(300))
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatalf("initial Sync: %v", err)
 	}
 	mustDelete(t, db, "dead")
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatalf("delete Sync: %v", err)
 	}
 
@@ -594,7 +594,7 @@ func TestVacuumVLOGTruncatesStaleTempFile(t *testing.T) {
 		t.Fatalf("close stale VLOG.new: %v", err)
 	}
 
-	stats, err := db.VacuumVLOG()
+	stats, err := db.sess().VacuumVLOG()
 	if err != nil {
 		t.Fatalf("VacuumVLOG: %v", err)
 	}
@@ -620,12 +620,12 @@ func TestFlexDB_VLOG_RewriteSameValueAppends(t *testing.T) {
 	for i := 0; i < numKeys; i++ {
 		mustPut(t, db, key(i), makeTestValue(bigLen(200+i)))
 	}
-	db.Sync()
+	db.sess().Sync()
 	first := db.vlog.size()
 
 	hlcAfterFirst := make([]HLC, numKeys)
 	for i := 0; i < numKeys; i++ {
-		kv, err := db.GetKV(key(i))
+		kv, err := db.sess().GetKV(key(i))
 		panicOn(err)
 		if kv == nil {
 			t.Fatalf("GetKV(%q) not found after first write", key(i))
@@ -645,14 +645,14 @@ func TestFlexDB_VLOG_RewriteSameValueAppends(t *testing.T) {
 	}
 
 	db.AllowReads()
-	vst, err := db.VacuumVLOG()
+	vst, err := db.sess().VacuumVLOG()
 	panicOn(err)
 	if vst.NewVLOGSize != first {
 		t.Fatalf("VacuumVLOG left %d bytes, want %d", vst.NewVLOGSize, first)
 	}
 	for i := 0; i < numKeys; i++ {
 		mustGet(t, db, key(i), makeTestValue(bigLen(200+i)))
-		kv, err := db.GetKV(key(i))
+		kv, err := db.sess().GetKV(key(i))
 		panicOn(err)
 		if kv.Hlc <= hlcAfterFirst[i] {
 			t.Fatalf("key %q: HLC did not advance on rewrite: first=%d, now=%d", key(i), hlcAfterFirst[i], kv.Hlc)
@@ -678,20 +678,20 @@ func TestFlexDB_VLOG_BatchRewriteSameValueAppends(t *testing.T) {
 	numKeys := 30
 	key := func(i int) string { return fmt.Sprintf("bsame_%04d", i) }
 	commit := func() {
-		b := db.NewBatch()
+		b := db.sess().NewBatch()
 		for i := 0; i < numKeys; i++ {
 			b.Set(key(i), []byte(makeTestValue(150+i)), 0)
 		}
 		if _, err := b.Commit(false); err != nil {
 			t.Fatal(err)
 		}
-		db.Sync()
+		db.sess().Sync()
 	}
 	commit()
 	first := db.vlog.size()
 	hlcAfterFirst := make([]HLC, numKeys)
 	for i := 0; i < numKeys; i++ {
-		kv, err := db.GetKV(key(i))
+		kv, err := db.sess().GetKV(key(i))
 		panicOn(err)
 		hlcAfterFirst[i] = kv.Hlc
 		kv.Close()
@@ -702,7 +702,7 @@ func TestFlexDB_VLOG_BatchRewriteSameValueAppends(t *testing.T) {
 	}
 	for i := 0; i < numKeys; i++ {
 		mustGet(t, db, key(i), makeTestValue(150+i))
-		kv, err := db.GetKV(key(i))
+		kv, err := db.sess().GetKV(key(i))
 		panicOn(err)
 		if kv.Hlc <= hlcAfterFirst[i] {
 			t.Fatalf("key %q: HLC did not advance: first=%d, now=%d", key(i), hlcAfterFirst[i], kv.Hlc)

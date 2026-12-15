@@ -29,7 +29,7 @@ func TestScanWithUnflushedWritesReadsAheadInParallel(t *testing.T) {
 		model[k] = v
 	}
 	del := func(k string) {
-		if err := db.Delete(k); err != nil {
+		if err := db.sess().Delete(k); err != nil {
 			t.Fatal(err)
 		}
 		delete(model, k)
@@ -64,7 +64,7 @@ func TestScanWithUnflushedWritesReadsAheadInParallel(t *testing.T) {
 	db.vlog.fd = cf
 	defer func() { db.vlog.fd = cf.File }()
 
-	db.View(func(ro *ReadOnlyTx) error {
+	db.sess().View(func(ro *ReadOnlyTx) error {
 		it := ro.NewIter()
 		defer it.Close()
 		i := 0
@@ -128,7 +128,7 @@ func TestScanReadsUnflushedVLOGValuesInBatches(t *testing.T) {
 	// New keys and overwrites, in random key order, in one batch each
 	// thousand: their VLOG entries are scattered in key order.
 	newKeys := generateBenchKeysNseed(unflushed, 77)
-	b := db.NewBatch()
+	b := db.sess().NewBatch()
 	for i, k := range newKeys {
 		key := string(k)
 		if i%4 == 0 {
@@ -141,13 +141,13 @@ func TestScanReadsUnflushedVLOGValuesInBatches(t *testing.T) {
 			if _, err := b.Commit(false); err != nil {
 				t.Fatal(err)
 			}
-			b = db.NewBatch()
+			b = db.sess().NewBatch()
 		}
 	}
 	if db.memEmpty() {
 		t.Fatal("precondition: the writes were flushed")
 	}
-	db.View(func(ro *ReadOnlyTx) error {
+	db.sess().View(func(ro *ReadOnlyTx) error {
 		it := ro.NewIter()
 		defer it.Close()
 		rows := 0

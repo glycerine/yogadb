@@ -57,10 +57,10 @@ func TestLockingConvoyTable(t *testing.T) {
 		panicOn(err)
 		db.AllowReads()
 		for _, k := range keys {
-			_, err := db.Put(k, val, 0)
+			_, err := db.sess().Put(k, val, 0)
 			panicOn(err)
 		}
-		panicOn(db.Sync())
+		panicOn(db.sess().Sync())
 
 		var stop atomic.Bool
 		var puts, gets atomic.Int64
@@ -71,7 +71,7 @@ func TestLockingConvoyTable(t *testing.T) {
 				defer wg.Done()
 				n := int64(0)
 				for i := w * 7919; !stop.Load(); i++ {
-					_, err := db.Put(keys[i%nkeys], val, 0)
+					_, err := db.sess().Put(keys[i%nkeys], val, 0)
 					panicOn(err)
 					n++
 				}
@@ -84,7 +84,7 @@ func TestLockingConvoyTable(t *testing.T) {
 				defer wg.Done()
 				n := int64(0)
 				for i := g * 104729; !stop.Load(); i++ {
-					_, _, _, _, err := db.Get(keys[i%nkeys])
+					_, _, _, _, err := db.sess().Get(keys[i%nkeys])
 					panicOn(err)
 					n++
 				}

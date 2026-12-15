@@ -70,6 +70,7 @@ func runYMergeInto(args []string, stderr io.Writer) int {
 	}
 	defer dst.Close()
 	dst.AllowReads()
+	ses := dst.NewSessionPerGoro() // this goroutine's session
 
 	src, err := yogadb.OpenFlexDB(parsed.srcPath, cfg)
 	if err != nil {
@@ -80,14 +81,14 @@ func runYMergeInto(args []string, stderr io.Writer) int {
 	src.AllowReads()
 
 	t0 := time.Now()
-	stats, err := dst.MergeFromWithOptions(src, yogadb.MergeOptions{
+	stats, err := ses.MergeFromWithOptions(src, yogadb.MergeOptions{
 		TiesToDestination: parsed.tiesToDestination,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "%s error: merge: %v\n", cmd, err)
 		return 1
 	}
-	if err := dst.Sync(); err != nil {
+	if err := ses.Sync(); err != nil {
 		fmt.Fprintf(stderr, "%s error: sync destination: %v\n", cmd, err)
 		return 1
 	}

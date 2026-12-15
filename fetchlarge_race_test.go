@@ -21,7 +21,7 @@ func TestFetchLargeDuringRotation(t *testing.T) {
 	key := func(i int) string { return fmt.Sprintf("k%04d", i) }
 	val := func(i, r int) []byte { return bytes.Repeat([]byte(fmt.Sprintf("%d.%d,", i, r)), 40) }
 	for i := 0; i < n; i++ {
-		_, err := db.Put(key(i), val(i, 0), 0)
+		_, err := db.sess().Put(key(i), val(i, 0), 0)
 		panicOn(err)
 	}
 	var stop atomic.Bool
@@ -31,7 +31,7 @@ func TestFetchLargeDuringRotation(t *testing.T) {
 		defer wg.Done()
 		for r := 1; !stop.Load(); r++ {
 			for i := 0; i < n; i += 7 {
-				_, err := db.Put(key(i), val(i, r), 0)
+				_, err := db.sess().Put(key(i), val(i, r), 0)
 				panicOn(err)
 			}
 		}
@@ -42,14 +42,14 @@ func TestFetchLargeDuringRotation(t *testing.T) {
 			defer wg.Done()
 			for j := 0; !stop.Load(); j++ {
 				k := key((j*13 + g) % n)
-				kvc, _, err := db.Find(GTE, k)
+				kvc, _, err := db.sess().Find(GTE, k)
 				panicOn(err)
 				if kvc == nil {
 					continue
 				}
 				kv := kvc.KV
 				if kv.HasVPtr() {
-					v, _, _, err := db.FetchLarge(&kv)
+					v, _, _, err := db.sess().FetchLarge(&kv)
 					panicOn(err)
 					if len(v) == 0 {
 						panic("empty large value")
@@ -65,7 +65,7 @@ func TestFetchLargeDuringRotation(t *testing.T) {
 		go func(g int) {
 			defer wg.Done()
 			for j := 0; !stop.Load(); j++ {
-				ro := db.BeginView()
+				ro := db.sess().BeginView()
 				for q := 0; q < 20; q++ {
 					kvc, _, err := ro.Find(GTE, key((j*17+q+g)%n))
 					panicOn(err)

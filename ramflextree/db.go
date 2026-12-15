@@ -47,8 +47,8 @@ type Batch struct {
 	err  error
 }
 
-// NewBatch returns an empty new Batch.
-func (db *FlexDB) NewBatch() (b *Batch) {
+// newBatch is the body of SessionPerGoro.NewBatch.
+func (db *FlexDB) newBatch() (b *Batch) {
 	b = &Batch{
 		db: db,
 	}
@@ -641,22 +641,16 @@ func (db *FlexDB) writeLockHeldKeyState(key string) keyState {
 	return kvToState(kv)
 }
 
-// Len returns the total number of live (non-tombstone) keys in the database.
-// O(1) - reads a pre-maintained counter.
-// Goroutine safe.
-func (db *FlexDB) Len() int64 {
+// len is the body of SessionPerGoro.Len.
+func (db *FlexDB) len() int64 {
 	db.topMutRW.RLock()
 	v := db.liveKeys
 	db.topMutRW.RUnlock()
 	return v
 }
 
-// LenBigSmall returns the live key count partitioned by storage location.
-// big: keys whose values are stored in the VLOG (> 64 bytes).
-// small: keys whose values are stored inline.
-// O(1) - reads pre-maintained counters.
-// Goroutine safe.
-func (db *FlexDB) LenBigSmall() (big int64, small int64) {
+// lenBigSmall is the body of SessionPerGoro.LenBigSmall.
+func (db *FlexDB) lenBigSmall() (big int64, small int64) {
 	db.topMutRW.RLock()
 	big = db.liveBigKeys
 	small = db.liveSmallKeys
@@ -837,8 +831,8 @@ func (z *Metrics) String() (r string) {
 	return
 }
 
-// SessionMetrics returns a snapshot of write-byte counters aggregated from all layers.
-func (db *FlexDB) SessionMetrics() *Metrics {
+// metricsSinceOpen is the body of SessionPerGoro.MetricsSinceOpen.
+func (db *FlexDB) metricsSinceOpen() *Metrics {
 	db.topMutRW.Lock()
 	defer db.topMutRW.Unlock()
 	return db.writeLockHeldSessionMetrics()
@@ -896,9 +890,8 @@ func (db *FlexDB) writeLockHeldFinalMetrics(kvFoot, vlogFoot int64) *Metrics {
 	return m
 }
 
-// CumulativeMetrics reports cumulative write metrics.
-// In RAM-only mode, this is equivalent to SessionMetrics.
-func (db *FlexDB) CumulativeMetrics() *Metrics {
+// cumulativeMetrics is the body of SessionPerGoro.CumulativeMetrics.
+func (db *FlexDB) cumulativeMetrics() *Metrics {
 	db.topMutRW.RLock()
 	defer db.topMutRW.RUnlock()
 
@@ -929,11 +922,8 @@ func (db *FlexDB) resolveVPtr(kv KV) (val []byte, vtyp uint64, err error) {
 	return kv.Value, kv.Vtyp(), nil
 }
 
-// FetchLarge retrieves the value bytes for a KV whose value
-// is stored in the VLOG (kv.Large() returns true). For inline
-// values, it simply returns kv.Value.
-// In RAM-only mode, returns kv.Value (no VLOG).
-func (db *FlexDB) FetchLarge(kv *KV) (val []byte, vtyp uint64, err error) {
+// fetchLarge is the body of SessionPerGoro.FetchLarge.
+func (db *FlexDB) fetchLarge(kv *KV) (val []byte, vtyp uint64, err error) {
 	if kv == nil {
 		return nil, 0, fmt.Errorf("flexdb: FetchLarge called with nil KV")
 	}
@@ -969,8 +959,8 @@ func (z *VacuumVLOGStats) String() (r string) {
 	return
 }
 
-// VacuumVLOG is a no-op in RAM-only mode.
-func (db *FlexDB) VacuumVLOG() (*VacuumVLOGStats, error) {
+// vacuumVLOG is the body of SessionPerGoro.VacuumVLOG.
+func (db *FlexDB) vacuumVLOG() (*VacuumVLOGStats, error) {
 	return &VacuumVLOGStats{}, nil
 }
 
@@ -994,8 +984,8 @@ func (z *VacuumKVStats) String() (r string) {
 	return
 }
 
-// VacuumKV is a no-op in RAM-only mode.
-func (db *FlexDB) VacuumKV() (*VacuumKVStats, error) {
+// vacuumKV is the body of SessionPerGoro.VacuumKV.
+func (db *FlexDB) vacuumKV() (*VacuumKVStats, error) {
 	return &VacuumKVStats{}, nil
 }
 
@@ -1010,16 +1000,8 @@ func (e IntegrityError) Error() string {
 	return fmt.Sprintf("[%s] %s", e.Check, e.Detail)
 }
 
-// CheckIntegrity performs a read-only consistency check of the in-memory FlexDB.
-// It flushes the memtable first, then checks:
-//  1. FlexTree leaf linked list: no cycles, prev/next consistency
-//  2. Extent validity
-//  3. Sparse index: every anchor interval is readable and decodable
-//  4. Sorted keys: keys within each decoded interval are in sorted order
-//  5. Anchor coverage: anchor loff+psize spans tile the FlexSpace without gaps/overlaps
-//
-// Returns nil if no errors found.
-func (db *FlexDB) CheckIntegrity() []IntegrityError {
+// checkIntegrity is the body of SessionPerGoro.CheckIntegrity.
+func (db *FlexDB) checkIntegrity() []IntegrityError {
 	db.topMutRW.Lock()
 	defer db.topMutRW.Unlock()
 
@@ -1208,9 +1190,8 @@ func (db *FlexDB) CheckIntegrity() []IntegrityError {
 	return errs
 }
 
-// Sync flushes all in-memory data in the active memtable to
-// the in-memory FlexSpace.
-func (db *FlexDB) Sync() error {
+// sync is the body of SessionPerGoro.Sync.
+func (db *FlexDB) sync() error {
 	db.topMutRW.Lock()
 	defer db.topMutRW.Unlock()
 
@@ -1275,14 +1256,8 @@ func recoverIterIOErr(errp *error) {
 	}
 }
 
-// Put writes key -> value. len(value) == 0 is fine, if desired.
-// Call Delete instead of Put to delete a key and any associated value.
-//
-// All values are stored inline in RAM-only mode.
-//
-// Puts are buffered in the memtable and flushed to the in-memory
-// FlexSpace on Sync() or Close().
-func (db *FlexDB) Put(key string, value []byte, vtyp uint64) error {
+// put is the body of SessionPerGoro.Put.
+func (db *FlexDB) put(key string, value []byte, vtyp uint64) error {
 	db.topMutRW.Lock()
 	defer db.topMutRW.Unlock()
 	return db.writeLockHeldPut(key, value, vtyp, false)
@@ -1427,19 +1402,8 @@ func findBuildKV(it *Iter) *KV {
 	return &out
 }
 
-// Find allows GTE, GT, LTE, LT, and Exact searches.
-//
-// The returned *KVcloser contains the found key and its value.
-//
-// The returned bool, 'exact', indicates an exact match to the query key.
-//
-// If the returned kvc *KVcloser is nil, this means that
-// the key was not found, or there was an I/O error.
-//
-// Warning: if kvc != nil, the user must call Close() on the
-// returned kvc *KVcloser when done copying any Value out, or
-// else memory and resource leaks will ensue.
-func (db *FlexDB) Find(smod SearchModifier, key string) (kvc *KVcloser, exact bool, err error) {
+// find is the body of SessionPerGoro.Find.
+func (db *FlexDB) find(smod SearchModifier, key string) (kvc *KVcloser, exact bool, err error) {
 	db.topMutRW.RLock()
 	defer db.topMutRW.RUnlock()
 	defer recoverIterIOErr(&err)
@@ -1540,7 +1504,7 @@ func (s *KVcloser) Fetch() error {
 	if !s.HasVPtr() {
 		return nil // inline value already present
 	}
-	val, vtyp, err := s.db.FetchLarge(&s.KV)
+	val, vtyp, err := s.db.fetchLarge(&s.KV)
 	if err != nil {
 		return err
 	}
@@ -1589,18 +1553,14 @@ func (db *FlexDB) findBuildKVZeroCopy(key string) (*KVcloser, error) {
 	return kvc, nil
 }
 
-// GetKV is like Get but allows lazy loading of Large values;
-// they are not fetched automatically. If the user sees kv.Large() true,
-// then db.FetchLarge(kv) will return the large value.
-// GetKV is equivalent to db.Find(Exact, key).
-func (db *FlexDB) GetKV(key string) (kv *KVcloser, err error) {
-	kv, _, err = db.Find(Exact, key)
+// getKV is the body of SessionPerGoro.GetKV.
+func (db *FlexDB) getKV(key string) (kv *KVcloser, err error) {
+	kv, _, err = db.find(Exact, key)
 	return
 }
 
-// Get retrieves the value for key. Returns nil, false if not found.
-// Get can return nil, true if a nil value was stored with the key.
-func (db *FlexDB) Get(key string) (value []byte, found bool, vtyp uint64, err error) {
+// get is the body of SessionPerGoro.Get.
+func (db *FlexDB) get(key string) (value []byte, found bool, vtyp uint64, err error) {
 	db.topMutRW.RLock()
 	defer db.topMutRW.RUnlock()
 	defer recoverIterIOErr(&err)
@@ -1658,26 +1618,15 @@ func (db *FlexDB) someLockHeldGet(key string) (val []byte, found bool, vtyp uint
 	return db.getPassthrough(key)
 }
 
-// Delete removes key from the store.
-func (db *FlexDB) Delete(key string) error {
+// delete is the body of SessionPerGoro.Delete.
+func (db *FlexDB) delete(key string) error {
 	db.topMutRW.Lock()
 	defer db.topMutRW.Unlock()
 	return db.writeLockHeldPut(key, nil, 0, true)
 }
 
-// DeleteRange deletes all keys in the range [begKey, endKey] with
-// configurable inclusivity on each bound.
-//
-// Returns:
-//   - n: number of tombstones written (0 when allGone is true)
-//   - allGone: true if the entire database was wiped and re-initialized.
-//     When true, ALL previously held iterators, cursors, and pointers
-//     into the database are invalid and must be re-acquired.
-//   - err: non-nil on failure
-//
-// When includeLarge is false, keys whose values are stored in the VLOG
-// (large values, > 64 bytes) are skipped and survive the deletion.
-func (db *FlexDB) DeleteRange(includeLarge bool, begKey, endKey string, begInclusive, endInclusive bool) (n int64, allGone bool, err error) {
+// deleteRange is the body of SessionPerGoro.DeleteRange.
+func (db *FlexDB) deleteRange(includeLarge bool, begKey, endKey string, begInclusive, endInclusive bool) (n int64, allGone bool, err error) {
 	db.topMutRW.Lock()
 	defer db.topMutRW.Unlock()
 	return db.writeLockHeldDeleteRange(includeLarge, begKey, endKey, begInclusive, endInclusive)
@@ -1734,14 +1683,8 @@ func (db *FlexDB) writeLockHeldDeleteRange(includeLarge bool, begKey, endKey str
 	return n, false, err
 }
 
-// Clear deletes all keys in the database.
-//
-// When includeLarge is true, the entire database is wiped and
-// re-initialized (fast path). When false, only keys with inline
-// (small) values are deleted; keys with large values survive.
-//
-// Returns allGone=true when the database was re-initialized.
-func (db *FlexDB) Clear(includeLarge bool) (allGone bool, err error) {
+// clear is the body of SessionPerGoro.Clear.
+func (db *FlexDB) clear(includeLarge bool) (allGone bool, err error) {
 	db.topMutRW.Lock()
 	defer db.topMutRW.Unlock()
 	return db.writeLockHeldClear(includeLarge)
@@ -2192,8 +2135,8 @@ func deleteRangeDedup(kvs []KV) []KV {
 	return out
 }
 
-// Merge performs an atomic read-modify-write on key.
-func (db *FlexDB) Merge(key string, fn func(oldVal []byte, exists bool, oldVtyp uint64) (newVal []byte, write bool, doDelete bool, newVtyp uint64)) error {
+// merge is the body of SessionPerGoro.Merge.
+func (db *FlexDB) merge(key string, fn func(oldVal []byte, exists bool, oldVtyp uint64) (newVal []byte, write bool, doDelete bool, newVtyp uint64)) error {
 	db.topMutRW.Lock()
 	defer db.topMutRW.Unlock()
 	return db.writeLockHeldMerge(key, fn)

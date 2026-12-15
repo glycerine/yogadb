@@ -56,21 +56,21 @@ func TestIntervalViewsFollowRows(t *testing.T) {
 		for i := 0; i < n; i++ {
 			k := fmt.Sprintf("k%06d", rng.Intn(20000))
 			if rng.Intn(5) == 0 {
-				panicOn(db.Delete(k))
+				panicOn(db.sess().Delete(k))
 				delete(model, k)
 				continue
 			}
 			v := fmt.Sprintf("v%d-%d", round, i)
-			_, err := db.Put(k, []byte(v), 0)
+			_, err := db.sess().Put(k, []byte(v), 0)
 			panicOn(err)
 			model[k] = v
 		}
-		panicOn(db.Sync())
+		panicOn(db.sess().Sync())
 		if n := checkIntervalViews(t, db); n == 0 {
 			t.Fatalf("round %d: no cache entries", round)
 		}
 		for k, v := range model {
-			got, ok, _, _, err := db.Get(k)
+			got, ok, _, _, err := db.sess().Get(k)
 			panicOn(err)
 			if !ok || string(got) != v {
 				t.Fatalf("round %d: Get(%s) = %q %v, want %q", round, k, got, ok, v)

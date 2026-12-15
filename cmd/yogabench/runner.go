@@ -32,9 +32,10 @@ func (r BenchResult) String() string {
 }
 
 // WorkerFunc is called by each goroutine with its worker ID, per-worker RNG,
-// the database, and the number of operations to perform.
+// the goroutine's own database session, and the number of operations to
+// perform.
 // Returns the number of successful operations.
-type WorkerFunc func(workerID int, rng *rand.Rand, db *yogadb.FlexDB, ops int64) int64
+type WorkerFunc func(workerID int, rng *rand.Rand, s *yogadb.SessionPerGoro, ops int64) int64
 
 // RunParallel runs fn across nThreads goroutines, each doing opsPerThread operations.
 // For parallel fill (S/G mode), each goroutine handles a contiguous key range.
@@ -56,8 +57,9 @@ func RunParallel(label string, nThreads int, totalOps int64, fn WorkerFunc, db *
 		go func(id int, n int64) {
 			defer wg.Done()
 			rng := rand.New(rand.NewSource(int64(id) * 12345))
-			s := fn(id, rng, db, n)
-			totalSuccess.Add(s)
+			ses := db.NewSessionPerGoro() // one per goroutine
+			defer ses.Close()
+			totalSuccess.Add(fn(id, rng, ses, n))
 		}(i, workerOps)
 	}
 
@@ -93,13 +95,14 @@ func RunTimed(label string, nThreads int, duration time.Duration, fn WorkerFunc,
 		go func(id int) {
 			defer wg.Done()
 			rng := rand.New(rand.NewSource(int64(id) * 12345))
+			ses := db.NewSessionPerGoro() // one per goroutine
+			defer ses.Close()
 			ops := int64(0)
 			succ := int64(0)
 			batchSize := int64(1 << 14) // 16384, matching C
 			for time.Now().Before(deadline) {
-				s := fn(id, rng, db, batchSize)
 				ops += batchSize
-				succ += s
+				succ += fn(id, rng, ses, batchSize)
 			}
 			totalOps.Add(ops)
 			totalSuccess.Add(succ)
@@ -181,14 +184,14 @@ func parallelFill(db *yogadb.FlexDB, nKeys int64, nThreads int, klen, vlen int) 
 	val := makeValue(vlen)
 	const batchCommitSize = 1024
 
-	return RunParallel("fill", nThreads, nKeys, func(workerID int, rng *rand.Rand, db *yogadb.FlexDB, ops int64) int64 {
+	return RunParallel("fill", nThreads, nKeys, func(workerID int, rng *rand.Rand, s *yogadb.SessionPerGoro, ops int64) int64 {
 		chunk := nKeys / int64(nThreads)
 		start := int64(workerID) * chunk
 		end := start + ops
 		keyBuf := make([]byte, klen)
 		success := int64(0)
 
-		batch := db.NewBatch()
+		batch := s.NewBatch()
 		defer batch.Close()
 
 		for i := start; i < end; i++ {
@@ -226,6 +229,8 @@ func parallelFillUntilDirSizeAndAllowReads(db *yogadb.FlexDB, cf *CommonFlags, n
 	}
 
 	db.AllowReads()
+	ses := db.NewSessionPerGoro()
+	defer ses.Close()
 
 	finalBytes, err := dirSizeBytes(cf.Dir)
 	if err != nil {
@@ -248,7 +253,7 @@ func parallelFillUntilDirSizeAndAllowReads(db *yogadb.FlexDB, cf *CommonFlags, n
 			return BenchResult{}, err
 		}
 		ops += n
-		if err := db.Sync(); err != nil {
+		if err := ses.Sync(); err != nil {
 			return BenchResult{}, err
 		}
 		finalBytes, err = dirSizeBytes(cf.Dir)
@@ -307,8 +312,10 @@ func parallelFillUntilProjectedDirSize(db *yogadb.FlexDB, dir string, targetByte
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			ses := db.NewSessionPerGoro() // one per goroutine
+			defer ses.Close()
 			keyBuf := make([]byte, klen)
-			batch := db.NewBatch()
+			batch := ses.NewBatch()
 			defer batch.Close()
 
 			for !stop.Load() {
@@ -351,7 +358,9 @@ func parallelFillUntilProjectedDirSize(db *yogadb.FlexDB, dir string, targetByte
 func fillKeyRange(db *yogadb.FlexDB, startKey, nKeys int64, klen, vlen int) error {
 	val := makeValue(vlen)
 	keyBuf := make([]byte, klen)
-	batch := db.NewBatch()
+	ses := db.NewSessionPerGoro()
+	defer ses.Close()
+	batch := ses.NewBatch()
 	defer batch.Close()
 
 	for i := int64(0); i < nKeys; i++ {
@@ -415,14 +424,14 @@ func parallelFillBatch(db *yogadb.FlexDB, nKeys int64, nThreads int, klen, vlen 
 	val := makeValue(vlen)
 	const batchSize = 1024
 
-	return RunParallel("fill-batch", nThreads, nKeys, func(workerID int, rng *rand.Rand, db *yogadb.FlexDB, ops int64) int64 {
+	return RunParallel("fill-batch", nThreads, nKeys, func(workerID int, rng *rand.Rand, s *yogadb.SessionPerGoro, ops int64) int64 {
 		chunk := nKeys / int64(nThreads)
 		start := int64(workerID) * chunk
 		end := start + ops
 		keyBuf := make([]byte, klen)
 		success := int64(0)
 
-		batch := db.NewBatch()
+		batch := s.NewBatch()
 		defer batch.Close()
 
 		for i := start; i < end; i++ {

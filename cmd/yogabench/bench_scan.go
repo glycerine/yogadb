@@ -48,13 +48,13 @@ func runScanBench(args []string) {
 		fmt.Printf("--- Scan length=%d ---\n", sl)
 		scanLenLocal := sl
 		RunTimed(fmt.Sprintf("scan-%d", sl), cf.Threads, cf.Duration,
-			func(workerID int, rng *rand.Rand, db *yogadb.FlexDB, ops int64) int64 {
+			func(workerID int, rng *rand.Rand, s *yogadb.SessionPerGoro, ops int64) int64 {
 				zipf := NewZipfian(rng, 0, maxKey)
 				keyBuf := make([]byte, p.KeyLen)
 				success := int64(0)
 				for i := int64(0); i < ops; i++ {
 					k := string(hexKeyBuf(keyBuf, zipf.Next(), p.KeyLen))
-					db.View(func(ro *yogadb.ReadOnlyTx) error {
+					s.View(func(ro *yogadb.ReadOnlyTx) error {
 						it := ro.NewIter()
 						it.Seek(k)
 						for j := 0; j < scanLenLocal; j++ {

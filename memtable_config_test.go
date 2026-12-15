@@ -22,7 +22,7 @@ func TestMemtableOrderedReads(t *testing.T) {
 		mustPut(t, db, kv.key, kv.val)
 	}
 
-	got, found, _, _, err := db.Get("b")
+	got, found, _, _, err := db.sess().Get("b")
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}
@@ -30,7 +30,7 @@ func TestMemtableOrderedReads(t *testing.T) {
 		t.Fatalf("Get(%q) = %q, %v; want %q, true", "b", got, found, "bee")
 	}
 
-	kvc, exact, err := db.Find(GTE, "bb")
+	kvc, exact, err := db.sess().Find(GTE, "bb")
 	if err != nil {
 		t.Fatalf("Find(GTE): %v", err)
 	}
@@ -39,7 +39,7 @@ func TestMemtableOrderedReads(t *testing.T) {
 		t.Fatalf("Find(GTE, %q) = %#v, exact=%v; want key c, exact false", "bb", kvc, exact)
 	}
 
-	kvc, exact, err = db.Find(LTE, "bb")
+	kvc, exact, err = db.sess().Find(LTE, "bb")
 	if err != nil {
 		t.Fatalf("Find(LTE): %v", err)
 	}
@@ -49,7 +49,7 @@ func TestMemtableOrderedReads(t *testing.T) {
 	}
 
 	var asc []string
-	if err := db.View(func(ro *ReadOnlyTx) error {
+	if err := db.sess().View(func(ro *ReadOnlyTx) error {
 		ro.Ascend("", func(key string, value []byte, vtyp uint64, hlc HLC) bool {
 			asc = append(asc, key+"="+string(value))
 			return true
@@ -63,7 +63,7 @@ func TestMemtableOrderedReads(t *testing.T) {
 	}
 
 	var desc []string
-	if err := db.View(func(ro *ReadOnlyTx) error {
+	if err := db.sess().View(func(ro *ReadOnlyTx) error {
 		ro.Descend("", func(key string, value []byte, vtyp uint64, hlc HLC) bool {
 			desc = append(desc, key)
 			return true
@@ -77,7 +77,7 @@ func TestMemtableOrderedReads(t *testing.T) {
 	}
 
 	var ranged []string
-	if err := db.View(func(ro *ReadOnlyTx) error {
+	if err := db.sess().View(func(ro *ReadOnlyTx) error {
 		ro.AscendRange("b", "d", func(key string, value []byte, vtyp uint64, hlc HLC) bool {
 			ranged = append(ranged, key)
 			return true

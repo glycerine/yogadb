@@ -32,13 +32,13 @@ func snapOpen(t *testing.T, fs vfs.FS, path string) *FlexDB {
 }
 func snapPutTest(t *testing.T, db *FlexDB, k string, v []byte, typ uint64) HLC {
 	t.Helper()
-	h, e := db.Put(k, v, typ)
+	h, e := db.sess().Put(k, v, typ)
 	snapRequire(t, e)
 	return h
 }
 func snapAssert(t *testing.T, db *FlexDB, k string, v []byte, typ uint64, h HLC) {
 	t.Helper()
-	a, ok, at, ah, e := db.Get(k)
+	a, ok, at, ah, e := db.sess().Get(k)
 	snapRequire(t, e)
 	if ok != (v != nil) || !bytes.Equal(a, v) || at != typ || ok && h != 0 && ah != h {
 		t.Fatalf("Get(%q) = %q,%t,%d,%v; expected %q,%d,%v", k, a, ok, at, ah, v, typ, h)
@@ -74,12 +74,12 @@ func TestSnapshotBackupHandoff(t *testing.T) {
 			base := snapPutTest(t, src, "base", large, 18)
 			snapPutTest(t, src, "delete", []byte("old"), 0)
 			src.snapshotSegmentSize = 233
-			s, e := src.BeginSnapshot()
+			s, e := src.sess().BeginSnapshot()
 			snapRequire(t, e)
 			if len(s.Files) != 6 {
 				t.Fatal(s)
 			}
-			if _, e = src.BeginSnapshot(); !errors.Is(e, ErrSnapshotActive) {
+			if _, e = src.sess().BeginSnapshot(); !errors.Is(e, ErrSnapshotActive) {
 				t.Fatal(e)
 			}
 			remotePath := fs.PathJoin(dir, "remote")
@@ -88,7 +88,7 @@ func TestSnapshotBackupHandoff(t *testing.T) {
 			snapAssert(t, remote, "base", large, 18, base)
 			remote.Close()
 			remote = snapOpen(t, fs, remotePath)
-			b := src.NewBatch()
+			b := src.sess().NewBatch()
 			snapRequire(t, b.Set("base", large, 19))
 			snapRequire(t, b.Set("delta", large, 11))
 			b.Delete("delete")
@@ -97,7 +97,7 @@ func TestSnapshotBackupHandoff(t *testing.T) {
 			snapAssert(t, src, "base", large, 19, inter.Begin)
 			snapAssert(t, src, "delta", large, 11, inter.Begin)
 			snapAssert(t, src, "delete", nil, 0, 0)
-			tx, e := src.BeginUpdate()
+			tx, e := src.sess().BeginUpdate()
 			snapRequire(t, e)
 			_, e = tx.Put("abort", large, 0)
 			snapRequire(t, e)
@@ -113,12 +113,12 @@ func TestSnapshotBackupHandoff(t *testing.T) {
 			}
 			src.Close()
 			src = snapOpen(t, fs, fs.PathJoin(dir, "source"))
-			res, e := src.BeginSnapshot()
+			res, e := src.sess().BeginSnapshot()
 			snapRequire(t, e)
 			if res.ID != s.ID {
 				t.Fatal("lost generation")
 			}
-			paths, e := src.EndSnapshot()
+			paths, e := src.sess().EndSnapshot()
 			snapRequire(t, e)
 			if len(paths) < 2 {
 				t.Fatal(paths)
@@ -128,7 +128,7 @@ func TestSnapshotBackupHandoff(t *testing.T) {
 					t.Fatal(p)
 				}
 			}
-			again, e := src.EndSnapshot()
+			again, e := src.sess().EndSnapshot()
 			snapRequire(t, e)
 			if len(again) != len(paths) {
 				t.Fatal(again)
@@ -141,23 +141,23 @@ func TestSnapshotBackupHandoff(t *testing.T) {
 				transfer[i] = fs.PathJoin(dir, fmt.Sprintf("received-%03d", len(paths)-i))
 				snapRequire(t, fs.Rename(p, transfer[i]))
 			}
-			if e = remote.InjestSnapshotWAL(transfer[:len(transfer)-1]); e == nil {
+			if e = remote.sess().InjestSnapshotWAL(transfer[:len(transfer)-1]); e == nil {
 				t.Fatal("accepted missing segment")
 			}
 			snapAssert(t, remote, "delta", nil, 0, 0)
 			bad := append([]string(nil), transfer...)
 			bad[0], bad[1] = bad[1], bad[0]
-			if e = remote.InjestSnapshotWAL(bad); e == nil {
+			if e = remote.sess().InjestSnapshotWAL(bad); e == nil {
 				t.Fatal("accepted wrong order")
 			}
-			snapRequire(t, remote.InjestSnapshotWAL(transfer))
+			snapRequire(t, remote.sess().InjestSnapshotWAL(transfer))
 			snapAssert(t, remote, "delta", large, 11, inter.Begin)
 			snapAssert(t, remote, "base", large, 19, inter.Begin)
 			snapAssert(t, remote, "delete", nil, 0, 0)
 			snapAssert(t, remote, "after", nil, 0, 0)
 			snapAssert(t, remote, "abort", nil, 0, 0)
 			snapPutTest(t, remote, "delta", []byte("later"), 3)
-			snapRequire(t, remote.InjestSnapshotWAL(transfer))
+			snapRequire(t, remote.sess().InjestSnapshotWAL(transfer))
 			for _, p := range transfer {
 				snapRequire(t, fs.Remove(p))
 			}
@@ -168,7 +168,7 @@ func TestSnapshotBackupHandoff(t *testing.T) {
 			src.Close()
 			src = snapOpen(t, fs, fs.PathJoin(dir, "source"))
 			snapAssert(t, src, "after", []byte("local"), 2, 0)
-			if _, e = src.EndSnapshot(); !errors.Is(e, os.ErrNotExist) {
+			if _, e = src.sess().EndSnapshot(); !errors.Is(e, os.ErrNotExist) {
 				t.Fatal(e)
 			}
 		})
@@ -185,42 +185,42 @@ func TestSnapshotResetRangeAndMerge(t *testing.T) {
 	}
 	snapPutTest(t, src, "c", large, 3)
 	snapPutTest(t, dst, "b", []byte("old"), 1)
-	s, e := src.BeginSnapshot()
+	s, e := src.sess().BeginSnapshot()
 	snapRequire(t, e)
 	snapCopyTest(t, fs, s, "/recv")
 	snapPutTest(t, src, "d", large, 7)
-	n, all, e := src.DeleteRange(false, "a", "e", false, false)
+	n, all, e := src.sess().DeleteRange(false, "a", "e", false, false)
 	snapRequire(t, e)
 	if all || n != 1 {
 		t.Fatalf("range %d %v", n, all)
 	}
-	ds, e := dst.BeginSnapshot()
+	ds, e := dst.sess().BeginSnapshot()
 	snapRequire(t, e)
 	snapCopyTest(t, fs, ds, "/merged-copy")
-	_, e = dst.MergeFrom(src)
+	_, e = dst.sess().MergeFrom(src)
 	snapRequire(t, e)
 	snapAssert(t, dst, "d", large, 7, 0)
 	snapAssert(t, dst, "b", nil, 0, 0)
-	pp, e := dst.EndSnapshot()
+	pp, e := dst.sess().EndSnapshot()
 	snapRequire(t, e)
 	md := snapOpen(t, fs, "merged-copy")
-	snapRequire(t, md.InjestSnapshotWAL(pp))
+	snapRequire(t, md.sess().InjestSnapshotWAL(pp))
 	snapAssert(t, md, "d", large, 7, 0)
-	if _, e = src.VacuumKV(); !errors.Is(e, ErrSnapshotActive) {
+	if _, e = src.sess().VacuumKV(); !errors.Is(e, ErrSnapshotActive) {
 		t.Fatal(e)
 	}
-	if _, e = src.VacuumVLOG(); !errors.Is(e, ErrSnapshotActive) {
+	if _, e = src.sess().VacuumVLOG(); !errors.Is(e, ErrSnapshotActive) {
 		t.Fatal(e)
 	}
-	if issues := src.CheckIntegrity(); len(issues) > 0 {
+	if issues := src.sess().CheckIntegrity(); len(issues) > 0 {
 		t.Fatal(issues)
 	}
-	lazy, _, e := src.Find(Exact|LAZY_LARGE, "d")
+	lazy, _, e := src.sess().Find(Exact|LAZY_LARGE, "d")
 	snapRequire(t, e)
 	if lazy == nil {
 		t.Fatal("missing lazy result")
 	}
-	tx, e := src.BeginUpdate()
+	tx, e := src.sess().BeginUpdate()
 	snapRequire(t, e)
 	_, e = tx.Put("private", []byte("hidden"), 4)
 	snapRequire(t, e)
@@ -234,11 +234,11 @@ func TestSnapshotResetRangeAndMerge(t *testing.T) {
 	snapRequire(t, tx.Rollback())
 	snapAssert(t, src, "a", nil, 0, 0)
 	snapAssert(t, src, "abort", nil, 0, 0)
-	if issues := src.CheckIntegrity(); len(issues) > 0 {
+	if issues := src.sess().CheckIntegrity(); len(issues) > 0 {
 		t.Fatal(issues)
 	}
 	final := snapPutTest(t, src, "z", large, 12)
-	p, e := src.EndSnapshot()
+	p, e := src.sess().EndSnapshot()
 	snapRequire(t, e)
 	snapRequire(t, lazy.Fetch())
 	if !bytes.Equal(lazy.Value, large) || lazy.Vtyp != 7 {
@@ -246,45 +246,45 @@ func TestSnapshotResetRangeAndMerge(t *testing.T) {
 	}
 	lazy.Close()
 	recv := snapOpen(t, fs, "recv")
-	snapRequire(t, recv.InjestSnapshotWAL(p))
+	snapRequire(t, recv.sess().InjestSnapshotWAL(p))
 	snapAssert(t, recv, "z", large, 12, final)
 	snapAssert(t, recv, "a", nil, 0, 0)
-	if recv.LenExact() != 1 {
-		t.Fatal(recv.LenExact())
+	if recv.sess().LenExact() != 1 {
+		t.Fatal(recv.sess().LenExact())
 	}
 }
 
 func TestSnapshotCrashAndBaseIdentity(t *testing.T) {
 	fs := vfs.NewCrashableMem()
 	db := snapOpen(t, fs, "live")
-	s, e := db.BeginSnapshot()
+	s, e := db.sess().BeginSnapshot()
 	snapRequire(t, e)
 	snapCopyTest(t, fs, s, "/copy")
 	snapCopyTest(t, fs, s, "/diverged")
-	b := db.NewBatch()
+	b := db.sess().NewBatch()
 	snapRequire(t, b.Set("forced", []byte("ok"), 9))
 	_, e = b.Commit(true)
 	snapRequire(t, e)
 	snapPutTest(t, db, "volatile", []byte("v"), 1)
 	crash := fs.CrashClone(vfs.CrashCloneCfg{UnsyncedDataPercent: 0})
 	resumed := snapOpen(t, crash, "live")
-	res, e := resumed.BeginSnapshot()
+	res, e := resumed.sess().BeginSnapshot()
 	snapRequire(t, e)
 	if res.ID != s.ID {
 		t.Fatal(res)
 	}
 	snapAssert(t, resumed, "forced", []byte("ok"), 9, 0)
 	snapAssert(t, resumed, "volatile", nil, 0, 0)
-	paths, e := db.EndSnapshot()
+	paths, e := db.sess().EndSnapshot()
 	snapRequire(t, e)
 	div := snapOpen(t, fs, "diverged")
 	snapPutTest(t, div, "other", []byte("v"), 1)
-	if e = div.InjestSnapshotWAL(paths); !errors.Is(e, ErrSnapshotBaseMismatch) {
+	if e = div.sess().InjestSnapshotWAL(paths); !errors.Is(e, ErrSnapshotBaseMismatch) {
 		t.Fatal(e)
 	}
 	copyDB := snapOpen(t, fs, "copy")
 	for _, sp := range [][]string{nil, {"relative"}} {
-		if e = copyDB.InjestSnapshotWAL(sp); e == nil {
+		if e = copyDB.sess().InjestSnapshotWAL(sp); e == nil {
 			t.Fatal(sp)
 		}
 	}
@@ -295,7 +295,7 @@ func TestSnapshotCrashAndBaseIdentity(t *testing.T) {
 	one[0] ^= 1
 	snapRequire(t, writeAtFull(fd, one[:], snapHeaderSize+4, "test"))
 	snapRequire(t, fd.Close())
-	if e = copyDB.InjestSnapshotWAL(paths); e == nil {
+	if e = copyDB.sess().InjestSnapshotWAL(paths); e == nil {
 		t.Fatal("accepted damaged WAL")
 	}
 	snapAssert(t, copyDB, "forced", nil, 0, 0)
@@ -304,19 +304,19 @@ func TestSnapshotCrashAndBaseIdentity(t *testing.T) {
 func TestSnapshotEmptyHandoff(t *testing.T) {
 	fs := vfs.NewMem()
 	db := snapOpen(t, fs, "source")
-	if _, e := db.EndSnapshot(); !errors.Is(e, ErrNoSnapshot) {
+	if _, e := db.sess().EndSnapshot(); !errors.Is(e, ErrNoSnapshot) {
 		t.Fatal(e)
 	}
-	s, e := db.BeginSnapshot()
+	s, e := db.sess().BeginSnapshot()
 	snapRequire(t, e)
 	snapCopyTest(t, fs, s, "/empty")
-	p, e := db.EndSnapshot()
+	p, e := db.sess().EndSnapshot()
 	snapRequire(t, e)
 	if len(p) != 1 {
 		t.Fatal(p)
 	}
 	remote := snapOpen(t, fs, "empty")
-	snapRequire(t, remote.InjestSnapshotWAL(p))
+	snapRequire(t, remote.sess().InjestSnapshotWAL(p))
 	snapRequire(t, fs.Remove(p[0]))
 	remote.Close()
 	fresh := snapOpen(t, fs, "empty")
@@ -332,7 +332,7 @@ func TestSnapshotBeyondOneGiB(t *testing.T) {
 	dir := t.TempDir()
 	db := snapOpen(t, vfs.Default, filepath.Join(dir, "source"))
 	snapPutTest(t, db, "base", []byte("original"), 2)
-	s, e := db.BeginSnapshot()
+	s, e := db.sess().BeginSnapshot()
 	snapRequire(t, e)
 	snapCopyTest(t, vfs.Default, s, filepath.Join(dir, "copy"))
 	buf := make([]byte, 4<<20)
@@ -344,11 +344,11 @@ func TestSnapshotBeyondOneGiB(t *testing.T) {
 			snapPutTest(t, db, "middle", []byte("between segments"), 3)
 		}
 	}
-	snapRequire(t, db.Sync())
+	snapRequire(t, db.sess().Sync())
 	if db.snap.values.length() <= 1<<30 {
 		t.Fatal("active WAL did not pass 1 GiB")
 	}
-	paths, e := db.EndSnapshot()
+	paths, e := db.sess().EndSnapshot()
 	snapRequire(t, e)
 	var exported int64
 	for _, p := range paths {
@@ -360,7 +360,7 @@ func TestSnapshotBeyondOneGiB(t *testing.T) {
 		t.Fatal(exported, paths)
 	}
 	remote := snapOpen(t, vfs.Default, filepath.Join(dir, "copy"))
-	snapRequire(t, remote.InjestSnapshotWAL(paths))
+	snapRequire(t, remote.sess().InjestSnapshotWAL(paths))
 	for _, p := range paths {
 		snapRequire(t, os.Remove(p))
 	}
@@ -428,7 +428,7 @@ func TestSnapshotConcurrentEnd(t *testing.T) {
 	fs := &snapshotProbeFS{FS: vfs.NewMem()}
 	src := snapOpen(t, fs, "src")
 	snapPutTest(t, src, "base", []byte("B"), 1)
-	s, e := src.BeginSnapshot()
+	s, e := src.sess().BeginSnapshot()
 	snapRequire(t, e)
 	snapCopyTest(t, fs, s, "/dst")
 	first := snapPutTest(t, src, "early", []byte("also copied"), 1)
@@ -446,22 +446,22 @@ func TestSnapshotConcurrentEnd(t *testing.T) {
 		err   error
 	}
 	done := make(chan result, 1)
-	go func() { p, e := src.EndSnapshot(); done <- result{p, e} }()
+	go func() { p, e := src.sess().EndSnapshot(); done <- result{p, e} }()
 	<-building
-	if _, e := src.EndSnapshot(); !errors.Is(e, ErrSnapshotEnding) {
+	if _, e := src.sess().EndSnapshot(); !errors.Is(e, ErrSnapshotEnding) {
 		close(release)
 		t.Fatal(e)
 	}
 	val := bytes.Repeat([]byte("during"), 500)
 	var h HLC
-	e = src.Update(func(tx *WriteTx) error { var e error; h, e = tx.Put("during", val, 83); return e })
+	e = src.sess().Update(func(tx *WriteTx) error { var e error; h, e = tx.Put("during", val, 83); return e })
 	close(release)
 	snapRequire(t, e)
 	out := <-done
 	snapRequire(t, out.err)
 	snapPutTest(t, src, "later", []byte("excluded"), 1)
 	remote := snapOpen(t, fs, "dst")
-	snapRequire(t, remote.InjestSnapshotWAL(out.paths))
+	snapRequire(t, remote.sess().InjestSnapshotWAL(out.paths))
 	for _, db := range []*FlexDB{src, remote} {
 		snapAssert(t, db, "early", []byte("also copied"), 1, first)
 		snapAssert(t, db, "during", val, 83, h)
@@ -473,19 +473,19 @@ func TestSnapshotFailuresAndInstallRecovery(t *testing.T) {
 	fs := &snapshotProbeFS{FS: mem}
 	src := snapOpen(t, fs, "src")
 	snapPutTest(t, src, "base", []byte("B"), 1)
-	s, e := src.BeginSnapshot()
+	s, e := src.sess().BeginSnapshot()
 	snapRequire(t, e)
 	snapCopyTest(t, fs, s, "/dst")
 	snapRequire(t, syncDir(fs, "/dst"))
 	snapPutTest(t, src, "ok", []byte("kept"), 3)
-	snapRequire(t, src.Sync())
+	snapRequire(t, src.sess().Sync())
 	fs.set(func(op, p string) error {
 		if op == "write" && strings.Contains(p, "/index-") {
 			return syscall.ENOSPC
 		}
 		return nil
 	})
-	_, e = src.Put("failed", []byte("discard"), 3)
+	_, e = src.sess().Put("failed", []byte("discard"), 3)
 	if !errors.Is(e, syscall.ENOSPC) {
 		t.Fatal(e)
 	}
@@ -498,7 +498,7 @@ func TestSnapshotFailuresAndInstallRecovery(t *testing.T) {
 		}
 		return nil
 	})
-	if paths, e := src.EndSnapshot(); !errors.Is(e, syscall.ENOSPC) || paths != nil {
+	if paths, e := src.sess().EndSnapshot(); !errors.Is(e, syscall.ENOSPC) || paths != nil {
 		t.Fatal(paths, e)
 	}
 	fs.set(nil)
@@ -509,17 +509,17 @@ func TestSnapshotFailuresAndInstallRecovery(t *testing.T) {
 		}
 		return nil
 	})
-	if paths, e := src.EndSnapshot(); !errors.Is(e, syscall.EIO) || paths != nil {
+	if paths, e := src.sess().EndSnapshot(); !errors.Is(e, syscall.EIO) || paths != nil {
 		t.Fatal(paths, e)
 	}
-	if _, e := src.Put("late", nil, 0); !errors.Is(e, syscall.EIO) {
+	if _, e := src.sess().Put("late", nil, 0); !errors.Is(e, syscall.EIO) {
 		t.Fatal(e)
 	}
 	// Simulate losing all unsynced data after the source made its install decision.
 	recoveredFS := mem.CrashClone(vfs.CrashCloneCfg{UnsyncedDataPercent: 0})
 	f2 := &snapshotProbeFS{FS: recoveredFS}
 	src2 := snapOpen(t, f2, "src")
-	paths, e := src2.EndSnapshot()
+	paths, e := src2.sess().EndSnapshot()
 	snapRequire(t, e)
 	snapAssert(t, src2, "tail", []byte("kept too"), 3, 0)
 	remote := snapOpen(t, f2, "dst")
@@ -529,10 +529,10 @@ func TestSnapshotFailuresAndInstallRecovery(t *testing.T) {
 		}
 		return nil
 	})
-	if e = remote.InjestSnapshotWAL(paths); !errors.Is(e, syscall.EIO) {
+	if e = remote.sess().InjestSnapshotWAL(paths); !errors.Is(e, syscall.EIO) {
 		t.Fatal(e)
 	}
-	if _, _, _, _, e = remote.Get("ok"); !errors.Is(e, syscall.EIO) {
+	if _, _, _, _, e = remote.sess().Get("ok"); !errors.Is(e, syscall.EIO) {
 		t.Fatal("reads after partial install", e)
 	}
 	f2.set(nil)
@@ -553,7 +553,7 @@ func TestSnapshotOrderedOverlay(t *testing.T) {
 	src, e := OpenFlexDB("source", cfg)
 	snapRequire(t, e)
 	defer src.Close()
-	if _, e = src.BeginSnapshot(); e == nil {
+	if _, e = src.sess().BeginSnapshot(); e == nil {
 		t.Fatal("accepted Begin before AllowReads")
 	}
 	src.AllowReads()
@@ -561,10 +561,10 @@ func TestSnapshotOrderedOverlay(t *testing.T) {
 	for i := 0; i < 150; i += 2 {
 		snapPutTest(t, src, key(i), []byte("old"), 1)
 	}
-	s, e := src.BeginSnapshot()
+	s, e := src.sess().BeginSnapshot()
 	snapRequire(t, e)
 	snapCopyTest(t, fs, s, "/remote")
-	b := src.NewBatch()
+	b := src.sess().NewBatch()
 	for i := 0; i < 150; i++ {
 		j := (i * 47) % 150
 		snapRequire(t, b.Set(key(j), []byte("new"), uint64(j)))
@@ -575,11 +575,11 @@ func TestSnapshotOrderedOverlay(t *testing.T) {
 	_, e = b.Commit(false)
 	snapRequire(t, e)
 	for i := 0; i < 150; i += 7 {
-		snapRequire(t, src.Delete(key(i)))
+		snapRequire(t, src.sess().Delete(key(i)))
 	}
-	snapRequire(t, src.Sync())
+	snapRequire(t, src.sess().Sync())
 	check := func(db *FlexDB) {
-		snapRequire(t, db.View(func(tx *ReadOnlyTx) error {
+		snapRequire(t, db.sess().View(func(tx *ReadOnlyTx) error {
 			it := tx.NewIter()
 			defer it.Close()
 			for _, rev := range []bool{false, true} {
@@ -627,10 +627,10 @@ func TestSnapshotOrderedOverlay(t *testing.T) {
 			t.Fatal("background writes changed", f.AbsPath)
 		}
 	}
-	p, e := src.EndSnapshot()
+	p, e := src.sess().EndSnapshot()
 	snapRequire(t, e)
 	recv := snapOpen(t, fs, "remote")
-	snapRequire(t, recv.InjestSnapshotWAL(p))
+	snapRequire(t, recv.sess().InjestSnapshotWAL(p))
 	check(src)
 	check(recv)
 }
@@ -641,14 +641,14 @@ func TestSnapshotAbsolutePathsAfterChdir(t *testing.T) {
 	db := snapOpen(t, vfs.Default, "relative")
 	other := t.TempDir()
 	t.Chdir(other)
-	s, e := db.BeginSnapshot()
+	s, e := db.sess().BeginSnapshot()
 	snapRequire(t, e)
 	for _, f := range s.Files {
 		if filepath.Dir(f.AbsPath) != filepath.Join(root, "relative") {
 			t.Fatal(f)
 		}
 	}
-	p, e := db.EndSnapshot()
+	p, e := db.sess().EndSnapshot()
 	snapRequire(t, e)
 	if !strings.HasPrefix(p[0], filepath.Join(root, "relative")+string(os.PathSeparator)) {
 		t.Fatal(p)
@@ -658,23 +658,23 @@ func TestSnapshotAmbiguousRootPublication(t *testing.T) {
 	mem := vfs.NewCrashableMem()
 	fs := &snapshotProbeFS{FS: mem}
 	db := snapOpen(t, fs, "live")
-	_, e := db.BeginSnapshot()
+	_, e := db.sess().BeginSnapshot()
 	snapRequire(t, e)
 	snapPutTest(t, db, "prior", []byte("good"), 7)
-	snapRequire(t, db.Sync())
+	snapRequire(t, db.sess().Sync())
 	fs.set(func(op, p string) error {
 		if op == "rename" && strings.HasSuffix(p, "/ROOT.tmp") {
 			return syscall.EIO
 		}
 		return nil
 	})
-	b := db.NewBatch()
+	b := db.sess().NewBatch()
 	snapRequire(t, b.Set("uncertain", []byte("pending"), 9))
 	_, e = b.Commit(true)
 	if !errors.Is(e, syscall.EIO) {
 		t.Fatal(e)
 	}
-	if _, e = db.Put("after", nil, 0); !errors.Is(e, syscall.EIO) {
+	if _, e = db.sess().Put("after", nil, 0); !errors.Is(e, syscall.EIO) {
 		t.Fatal("failed to fence")
 	}
 	reopened := snapOpen(t, mem.CrashClone(vfs.CrashCloneCfg{UnsyncedDataPercent: 0}), "live")
@@ -686,12 +686,12 @@ func TestSnapshotPrivateSegmentIdentity(t *testing.T) {
 	fs := vfs.NewMem()
 	db := snapOpen(t, fs, "live")
 	db.snapshotSegmentSize = 128
-	_, e := db.BeginSnapshot()
+	_, e := db.sess().BeginSnapshot()
 	snapRequire(t, e)
 	for i := 0; i < 25; i++ {
 		snapPutTest(t, db, fmt.Sprintf("key%03d", i), []byte("value"), 0)
 	}
-	snapRequire(t, db.Sync())
+	snapRequire(t, db.sess().Sync())
 	p0, p1 := db.snap.changes.path(0), db.snap.changes.path(1)
 	db.Close()
 	snapRequire(t, fs.Rename(p1, p0))
@@ -704,10 +704,10 @@ func TestSnapshotPrivateSegmentIdentity(t *testing.T) {
 func TestSnapshotFailedResetPreservesTransaction(t *testing.T) {
 	fs := &snapshotProbeFS{FS: vfs.NewMem()}
 	db := snapOpen(t, fs, "live")
-	s, e := db.BeginSnapshot()
+	s, e := db.sess().BeginSnapshot()
 	snapRequire(t, e)
 	snapCopyTest(t, fs, s, "/copy")
-	tx, e := db.BeginUpdate()
+	tx, e := db.sess().BeginUpdate()
 	snapRequire(t, e)
 	secret := bytes.Repeat([]byte("tentative-bytes-"), 10)
 	_, e = tx.Put("tentative", secret, 3)
@@ -731,7 +731,7 @@ func TestSnapshotFailedResetPreservesTransaction(t *testing.T) {
 	_, e = tx.Clear(true)
 	snapRequire(t, e)
 	snapRequire(t, tx.Rollback())
-	p, e := db.EndSnapshot()
+	p, e := db.sess().EndSnapshot()
 	snapRequire(t, e)
 	for _, path := range p {
 		fd, e := fs.Open(path)
@@ -744,7 +744,7 @@ func TestSnapshotFailedResetPreservesTransaction(t *testing.T) {
 		}
 	}
 	remote := snapOpen(t, fs, "copy")
-	snapRequire(t, remote.InjestSnapshotWAL(p))
+	snapRequire(t, remote.sess().InjestSnapshotWAL(p))
 	snapAssert(t, remote, "tentative", nil, 0, 0)
 }
 
@@ -761,7 +761,7 @@ func TestSnapshotNormalWALRecoveryBeforeBegin(t *testing.T) {
 			if inline {
 				db.mt.size.Store(memtableCap)
 			}
-			b := db.NewBatch()
+			b := db.sess().NewBatch()
 			snapRequire(t, b.Set("suffix", []byte("durable"), 2))
 			_, e = b.Commit(true)
 			snapRequire(t, e)
@@ -770,7 +770,7 @@ func TestSnapshotNormalWALRecoveryBeforeBegin(t *testing.T) {
 			snapRequire(t, e)
 			defer db2.Close()
 			db2.AllowReads()
-			s, e := db2.BeginSnapshot()
+			s, e := db2.sess().BeginSnapshot()
 			snapRequire(t, e)
 			snapCopyTest(t, cfg.FS, s, "/base")
 			copy := snapOpen(t, cfg.FS, "base")

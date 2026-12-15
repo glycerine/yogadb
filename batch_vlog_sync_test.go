@@ -86,7 +86,7 @@ func TestBatchCommit_VLOGDurableBeforeWAL(t *testing.T) {
 	rng := rand.New(rand.NewSource(3))
 	k := 0
 	for round := 0; round < 8; round++ {
-		b := db.NewBatch()
+		b := db.sess().NewBatch()
 		for i := 0; i < 2000; i++ {
 			panicOn(b.Set(fmt.Sprintf("k%08d", k), repeatTail64(rng, bigLen(256)), 0))
 			k++

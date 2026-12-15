@@ -54,9 +54,9 @@ func BenchmarkReadWriteYogaDB(b *testing.B) {
 				rng := rand.New(rand.NewSource(testBenchSeed))
 				for pb.Next() {
 					if rng.Float32() < readFrac {
-						db.Get(string(randomKey2(rng)))
+						db.sess().Get(string(randomKey2(rng)))
 					} else {
-						db.Put(string(randomKey2(rng)), value, 0)
+						db.sess().Put(string(randomKey2(rng)), value, 0)
 					}
 				}
 			})

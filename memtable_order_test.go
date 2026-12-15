@@ -38,7 +38,7 @@ func TestMemtableOrder_AscendingPutsNeedNoSort(t *testing.T) {
 	for i := 0; i < n; i++ {
 		mustPut(t, db, memOrderKey(i), string(val))
 	}
-	kvc, _, err := db.Find(GTE, memOrderKey(500))
+	kvc, _, err := db.sess().Find(GTE, memOrderKey(500))
 	if err != nil || kvc == nil || kvc.Key != memOrderKey(500) {
 		t.Fatalf("Find(GTE) = %v, %v", kvc, err)
 	}
@@ -52,7 +52,7 @@ func TestMemtableOrder_AscendingPutsNeedNoSort(t *testing.T) {
 		for i := round * n; i < (round+1)*n; i++ {
 			mustPut(t, db, memOrderKey(i), string(val))
 		}
-		kvc, _, err := db.Find(LTE, "zzz")
+		kvc, _, err := db.sess().Find(LTE, "zzz")
 		if err != nil || kvc == nil || kvc.Key != memOrderKey((round+1)*n-1) {
 			t.Fatalf("round %d: Find(LTE) = %v, %v", round, kvc, err)
 		}
@@ -80,7 +80,7 @@ func TestMemtableOrder_AscendingBatchesNeedNoSort(t *testing.T) {
 				want++
 			}
 			for i := round * n; i < (round+1)*n; i += per {
-				b := db.NewBatch()
+				b := db.sess().NewBatch()
 				for j := i; j < i+per; j++ {
 					panicOn(b.Set(memOrderKey(j), []byte("v"), 0))
 				}
@@ -91,7 +91,7 @@ func TestMemtableOrder_AscendingBatchesNeedNoSort(t *testing.T) {
 			mustPut(t, db, memOrderKey((round+1)*n-1)+"a", "v")
 			mustPut(t, db, memOrderKey((round+1)*n-1)+"b", "v")
 			want += n + 2
-			kvc, _, err := db.Find(GTE, memOrderKey(round*n+500))
+			kvc, _, err := db.sess().Find(GTE, memOrderKey(round*n+500))
 			if err != nil || kvc == nil || kvc.Key != memOrderKey(round*n+500) {
 				t.Fatalf("putFirst=%v round %d: Find(GTE) = %v, %v", putFirst, round, kvc, err)
 			}
@@ -102,7 +102,7 @@ func TestMemtableOrder_AscendingBatchesNeedNoSort(t *testing.T) {
 		}
 		count := 0
 		prev := ""
-		panicOn(db.View(func(ro *ReadOnlyTx) error {
+		panicOn(db.sess().View(func(ro *ReadOnlyTx) error {
 			ro.Ascend("", func(key string, value []byte, vtyp uint64, hlc HLC) bool {
 				if key <= prev {
 					t.Fatalf("putFirst=%v: scan returned %s after %s", putFirst, key, prev)
@@ -133,7 +133,7 @@ func TestMemtableOrder_SortsWhenOutOfOrder(t *testing.T) {
 			mustPut(t, db, memOrderKey(i), "v")
 		}
 		count := 0
-		panicOn(db.View(func(ro *ReadOnlyTx) error {
+		panicOn(db.sess().View(func(ro *ReadOnlyTx) error {
 			ro.Ascend("", func(key string, value []byte, vtyp uint64, hlc HLC) bool {
 				if key != memOrderKey(count) {
 					t.Fatalf("late=%d: scan position %d is %s", late, count, key)
@@ -211,7 +211,7 @@ func TestMemtableOrder_ScansMatchModel(t *testing.T) {
 				}
 				sort.Strings(want)
 				var got []string
-				panicOn(db.View(func(ro *ReadOnlyTx) error {
+				panicOn(db.sess().View(func(ro *ReadOnlyTx) error {
 					ro.Ascend("", func(key string, value []byte, vtyp uint64, hlc HLC) bool {
 						if string(value) != model[key] {
 							t.Fatalf("%s: key %s has value %q, want %q", when, key, value, model[key])
@@ -232,7 +232,7 @@ func TestMemtableOrder_ScansMatchModel(t *testing.T) {
 				for probe := 0; probe < 50 && len(want) > 0; probe++ {
 					target := memOrderKey(rng.IntN(n)) + []string{"", "x"}[probe%2]
 					i := sort.SearchStrings(want, target)
-					kvc, _, err := db.Find(GTE, target)
+					kvc, _, err := db.sess().Find(GTE, target)
 					panicOn(err)
 					switch {
 					case i == len(want) && kvc != nil:
@@ -242,7 +242,7 @@ func TestMemtableOrder_ScansMatchModel(t *testing.T) {
 					}
 					kvc.Close()
 					j := sort.SearchStrings(want, target) - 1
-					kvc, _, err = db.Find(LT, target)
+					kvc, _, err = db.sess().Find(LT, target)
 					panicOn(err)
 					switch {
 					case j < 0 && kvc != nil:
@@ -269,10 +269,10 @@ func TestMemtableOrder_ScansMatchModel(t *testing.T) {
 					}
 				case step%31 == 5: // delete an earlier key
 					k := memOrderKey(perm[rng.IntN(step+1)])
-					panicOn(db.Delete(k))
+					panicOn(db.sess().Delete(k))
 					delete(model, k)
 				case step%53 == 7: // a Batch of new keys just after this one
-					b := db.NewBatch()
+					b := db.sess().NewBatch()
 					for j := 0; j < 5; j++ {
 						k := fmt.Sprintf("%s~%d", memOrderKey(i), j)
 						panicOn(b.Set(k, []byte(v), 0))
@@ -286,7 +286,7 @@ func TestMemtableOrder_ScansMatchModel(t *testing.T) {
 				}
 			}
 			check("at the end")
-			panicOn(db.Sync())
+			panicOn(db.sess().Sync())
 			check("after Sync")
 		})
 	}
@@ -311,7 +311,7 @@ func BenchmarkFirstScanAfterPuts(b *testing.B) {
 				db := memOrderOpen(b)
 				if order == "ascending batches" {
 					for lo := 0; lo < n; lo += 10000 {
-						batch := db.NewBatch()
+						batch := db.sess().NewBatch()
 						for _, k := range keys[lo : lo+10000] {
 							panicOn(batch.Set(k, val, 0))
 						}
@@ -320,13 +320,13 @@ func BenchmarkFirstScanAfterPuts(b *testing.B) {
 					}
 				} else {
 					for _, k := range keys {
-						if _, err := db.Put(k, val, 0); err != nil {
+						if _, err := db.sess().Put(k, val, 0); err != nil {
 							b.Fatal(err)
 						}
 					}
 				}
 				t0 := time.Now()
-				kvc, _, err := db.Find(GTE, memOrderKey(n/2))
+				kvc, _, err := db.sess().Find(GTE, memOrderKey(n/2))
 				total += time.Since(t0)
 				if err != nil || kvc == nil {
 					b.Fatalf("Find: %v %v", kvc, err)

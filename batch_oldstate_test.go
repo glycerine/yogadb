@@ -20,7 +20,7 @@ func TestBatchLargeOldStates(t *testing.T) {
 	large := func(k string, g int) []byte { return []byte(fmt.Sprintf("%s|%d|%0100d", k, g, g)) }
 	key := func(i int) string { return fmt.Sprintf("key%06d", i) }
 	batch := func(g int, keys []int) {
-		b := db.NewBatch()
+		b := db.sess().NewBatch()
 		for _, i := range keys {
 			panicOn(b.Set(key(i), large(key(i), g), 0))
 		}
@@ -37,13 +37,13 @@ func TestBatchLargeOldStates(t *testing.T) {
 	const n = 4000
 	// FlexSpace: keys [0, n).
 	batch(0, span(0, n))
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	checkCounts(t, db, "flushed")
 	// Some deleted, flushed.
 	for i := 0; i < n; i += 9 {
-		panicOn(db.Delete(key(i)))
+		panicOn(db.sess().Delete(key(i)))
 	}
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	checkCounts(t, db, "deletes flushed")
 	// Frozen: rewrite [n/2, n) and new keys [n, n+1000), then freeze part.
 	batch(1, append(span(n/2, n), span(n, n+1000)...))
@@ -61,7 +61,7 @@ func TestBatchLargeOldStates(t *testing.T) {
 	checkCounts(t, db, "all states")
 	batch(4, []int{1, n/2 + 1, n + 1, n + 3000, 9})
 	checkCounts(t, db, "small batch")
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	checkCounts(t, db, "after sync")
 }
 
@@ -86,7 +86,7 @@ func TestBatchLargeKeyTwiceAroundInlineFlush(t *testing.T) {
 	}
 	db.AllowReads()
 	lenExact := func(d *FlexDB) (n int64) {
-		if err := d.View(func(ro *ReadOnlyTx) error { n = ro.LenExact(); return nil }); err != nil {
+		if err := d.sess().View(func(ro *ReadOnlyTx) error { n = ro.LenExact(); return nil }); err != nil {
 			t.Fatal(err)
 		}
 		return
@@ -95,7 +95,7 @@ func TestBatchLargeKeyTwiceAroundInlineFlush(t *testing.T) {
 	small := []byte("small")
 
 	db.mt.size.Store(memtableCap - 64) // as if full, bar one entry
-	b := db.NewBatch()
+	b := db.sess().NewBatch()
 	sets := []struct {
 		k string
 		v []byte
@@ -117,13 +117,13 @@ func TestBatchLargeKeyTwiceAroundInlineFlush(t *testing.T) {
 	if got := lenExact(db); got != want {
 		t.Errorf("after Commit: LenExact = %d, want %d", got, want)
 	}
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatal(err)
 	}
 	if got := lenExact(db); got != want {
 		t.Errorf("after Sync: LenExact = %d, want %d", got, want)
 	}
-	v, found, _, _, err := db.Get("dup")
+	v, found, _, _, err := db.sess().Get("dup")
 	if err != nil || !found || !bytes.Equal(v, big) {
 		t.Errorf("Get(dup): found=%v err=%v len=%d", found, err, len(v))
 	}

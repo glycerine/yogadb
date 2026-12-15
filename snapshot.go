@@ -464,9 +464,8 @@ func (db *FlexDB) writeSnapshotState(st snapshotState) error {
 	return nil
 }
 
-// BeginSnapshot returns a caller-owned inventory of files frozen at one durable
-// checkpoint. EndSnapshot releases the freeze after the caller has copied them.
-func (db *FlexDB) BeginSnapshot() (info Snapshot, err error) {
+// beginDBSnapshot is the body of SessionPerGoro.BeginSnapshot.
+func (db *FlexDB) beginDBSnapshot() (info Snapshot, err error) {
 	db.lockMaint()
 	defer db.topMutRW.Unlock()
 	defer snapshotIOError(&err)

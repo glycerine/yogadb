@@ -73,19 +73,19 @@ func TestUpdateInsideViewWithSyncWaiting(t *testing.T) {
 	db, _ := openTestDB(t, &Config{BackgroundFlushInterval: time.Hour})
 	synced := make(chan error, 1)
 	done := make(chan error, 1)
-	panicOn(db.View(func(ro *ReadOnlyTx) error {
-		_, err := db.Put("a", []byte("1"), 0)
+	panicOn(db.sess().View(func(ro *ReadOnlyTx) error {
+		_, err := db.sess().Put("a", []byte("1"), 0)
 		panicOn(err)
 		db.kickFlush()
 		// The flusher rotates, and waits for this View in its grace
 		// period, holding flushMu.
 		waitFrozen(t, db)
-		go func() { synced <- db.Sync() }()
+		go func() { synced <- db.sess().Sync() }()
 		if !waitFlushSettled(t, db) {
 			t.Logf("flushWaiting clear: the Sync holds flushMu, the flusher waits")
 		}
 		go func() {
-			done <- db.Update(func(rw *WriteTx) error {
+			done <- db.sess().Update(func(rw *WriteTx) error {
 				_, err := rw.Put("k", []byte("v"), 0)
 				return err
 			})
@@ -111,7 +111,7 @@ func TestUpdateInsideViewWithSyncWaiting(t *testing.T) {
 		t.Fatalf("Sync did not return after the View closed")
 	}
 	for k, want := range map[string]string{"a": "1", "k": "v"} {
-		if v, ok, _, _, _ := db.Get(k); !ok || string(v) != want {
+		if v, ok, _, _, _ := db.sess().Get(k); !ok || string(v) != want {
 			t.Errorf("%s: %q %v, want %q", k, v, ok, want)
 		}
 	}
@@ -133,7 +133,7 @@ func pauseBetweenChunks(t *testing.T) (between, release chan struct{}) {
 }
 
 func putMany(db *FlexDB, n int) {
-	b := db.NewBatch()
+	b := db.sess().NewBatch()
 	for i := 0; i < n; i++ {
 		panicOn(b.Set(fmt.Sprintf("k%06d", i), []byte("v"), 0))
 	}
@@ -165,7 +165,7 @@ func TestUpdateBeginDoesNotWaitForView(t *testing.T) {
 	}
 	began := make(chan begun, 1)
 	go func() {
-		tx, err := db.BeginUpdate()
+		tx, err := db.sess().BeginUpdate()
 		began <- begun{tx, err}
 	}()
 	// BeginUpdate found no View open, and is flushing the memtable.
@@ -177,7 +177,7 @@ func TestUpdateBeginDoesNotWaitForView(t *testing.T) {
 		t.Fatal("BeginUpdate never reached the hook")
 	}
 	// Meanwhile a View opens, and a writer writes.
-	ro := db.BeginView()
+	ro := db.sess().BeginView()
 	closed := false
 	closeView := func() {
 		if !closed {
@@ -186,7 +186,7 @@ func TestUpdateBeginDoesNotWaitForView(t *testing.T) {
 		}
 	}
 	defer closeView()
-	_, err := db.Put("w", []byte("1"), 0)
+	_, err := db.sess().Put("w", []byte("1"), 0)
 	panicOn(err)
 	close(release)
 
@@ -210,9 +210,9 @@ func TestUpdateBeginDoesNotWaitForView(t *testing.T) {
 	panicOn(err)
 	panicOn(tx.Commit())
 	closeView()
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	for k, want := range map[string]string{"w": "1", "t": "2", "k000000": "v", "k019999": "v"} {
-		if v, ok, _, _, _ := db.Get(k); !ok || string(v) != want {
+		if v, ok, _, _, _ := db.sess().Get(k); !ok || string(v) != want {
 			t.Errorf("%s: %q %v, want %q", k, v, ok, want)
 		}
 	}
@@ -234,7 +234,7 @@ func TestSyncDoesNotWaitForLaterView(t *testing.T) {
 	between, release := pauseBetweenChunks(t)
 
 	synced := make(chan error, 1)
-	go func() { synced <- db.Sync() }()
+	go func() { synced <- db.sess().Sync() }()
 	select {
 	case <-between:
 	case err := <-synced:
@@ -244,7 +244,7 @@ func TestSyncDoesNotWaitForLaterView(t *testing.T) {
 	}
 	// After the rotation: this View reads the frozen memtable or what is
 	// installed of it, and the install does not wait for it.
-	ro := db.BeginView()
+	ro := db.sess().BeginView()
 	closed := false
 	closeView := func() {
 		if !closed {
@@ -265,7 +265,7 @@ func TestSyncDoesNotWaitForLaterView(t *testing.T) {
 	// And an Update with that View open begins.
 	done := make(chan error, 1)
 	go func() {
-		done <- db.Update(func(rw *WriteTx) error {
+		done <- db.sess().Update(func(rw *WriteTx) error {
 			_, err := rw.Put("t", []byte("2"), 0)
 			return err
 		})
@@ -279,7 +279,7 @@ func TestSyncDoesNotWaitForLaterView(t *testing.T) {
 		panicOn(<-done)
 	}
 	closeView()
-	if v, ok, _, _, _ := db.Get("t"); !ok || string(v) != "2" {
+	if v, ok, _, _, _ := db.sess().Get("t"); !ok || string(v) != "2" {
 		t.Errorf("t: %q %v, want 2", v, ok)
 	}
 }
@@ -299,13 +299,13 @@ func TestSyncSwapDoesNotWaitForView(t *testing.T) {
 	// View open during its install keeps the spare's grace period going.
 	between, release := pauseBetweenChunks(t)
 	synced := make(chan error, 1)
-	go func() { synced <- db.Sync() }()
+	go func() { synced <- db.sess().Sync() }()
 	select {
 	case <-between:
 	case <-time.After(10 * time.Second):
 		t.Fatal("Sync never reached the hook")
 	}
-	ro := db.BeginView()
+	ro := db.sess().BeginView()
 	close(release)
 	select {
 	case err := <-synced:
@@ -322,7 +322,7 @@ func TestSyncSwapDoesNotWaitForView(t *testing.T) {
 	db.mvcc.flushGrace()
 
 	// A View opens, and stays. The next Sync swaps the spare in.
-	ro = db.BeginView()
+	ro = db.sess().BeginView()
 	closed := false
 	closeView := func() {
 		if !closed {
@@ -332,7 +332,7 @@ func TestSyncSwapDoesNotWaitForView(t *testing.T) {
 	}
 	defer closeView()
 	rot := db.rotations
-	go func() { synced <- db.Sync() }()
+	go func() { synced <- db.sess().Sync() }()
 	select {
 	case err := <-synced:
 		panicOn(err)
@@ -356,30 +356,30 @@ func TestSyncSwapDoesNotWaitForView(t *testing.T) {
 // a key for it to rotate.
 func TestSyncReturnsAfterFlushInPlace(t *testing.T) {
 	db, _ := openTestDB(t, &Config{DisableBackgroundFlush: true})
-	_, err := db.Put("a", []byte("1"), 0)
+	_, err := db.sess().Put("a", []byte("1"), 0)
 	panicOn(err)
 	var once sync.Once
 	testHookSyncBeforeFlush = func() {
 		once.Do(func() {
 			// Flushes the memtable under the exclusive lock.
-			_, err := db.VacuumKV()
+			_, err := db.sess().VacuumKV()
 			panicOn(err)
 		})
 	}
 	t.Cleanup(func() { testHookSyncBeforeFlush = nil })
 	synced := make(chan error, 1)
-	go func() { synced <- db.Sync() }()
+	go func() { synced <- db.sess().Sync() }()
 	select {
 	case err := <-synced:
 		panicOn(err)
 	case <-time.After(3 * time.Second):
 		t.Errorf("Sync did not return in 3s after a vacuum flushed the memtable it was to rotate")
 		// A write gives it its rotation.
-		_, err := db.Put("b", []byte("2"), 0)
+		_, err := db.sess().Put("b", []byte("2"), 0)
 		panicOn(err)
 		panicOn(<-synced)
 	}
-	if v, ok, _, _, _ := db.Get("a"); !ok || string(v) != "1" {
+	if v, ok, _, _, _ := db.sess().Get("a"); !ok || string(v) != "1" {
 		t.Errorf("a: %q %v, want 1", v, ok)
 	}
 }
@@ -397,7 +397,7 @@ func TestSyncReturnsAfterFlushInPlace(t *testing.T) {
 // returned when the View closed.
 func TestSyncDoesNotWaitForLaterRotation(t *testing.T) {
 	db, _ := openTestDB(t, &Config{DisableBackgroundFlush: true})
-	_, err := db.Put("a", []byte("1"), 0)
+	_, err := db.sess().Put("a", []byte("1"), 0)
 	panicOn(err)
 	var ro *ReadOnlyTx
 	closed := false
@@ -416,8 +416,8 @@ func TestSyncDoesNotWaitForLaterRotation(t *testing.T) {
 			panicOn(db.doFlush())
 			// A View opens, a writer writes, and the flusher rotates
 			// that: its install waits for the View.
-			ro = db.BeginView()
-			_, err := db.Put("b", []byte("2"), 0)
+			ro = db.sess().BeginView()
+			_, err := db.sess().Put("b", []byte("2"), 0)
 			panicOn(err)
 			go func() { flushed <- db.doFlush() }()
 			waitFrozen(t, db)
@@ -425,7 +425,7 @@ func TestSyncDoesNotWaitForLaterRotation(t *testing.T) {
 	}
 	t.Cleanup(func() { testHookSyncBeforeFlush = nil })
 	synced := make(chan error, 1)
-	go func() { synced <- db.Sync() }()
+	go func() { synced <- db.sess().Sync() }()
 	select {
 	case err := <-synced:
 		panicOn(err)
@@ -449,7 +449,7 @@ func TestSyncDoesNotWaitForLaterRotation(t *testing.T) {
 	closeView()
 	panicOn(<-flushed)
 	for k, want := range map[string]string{"a": "1", "b": "2"} {
-		if v, ok, _, _, _ := db.Get(k); !ok || string(v) != want {
+		if v, ok, _, _, _ := db.sess().Get(k); !ok || string(v) != want {
 			t.Errorf("%s: %q %v, want %q", k, v, ok, want)
 		}
 	}
@@ -461,7 +461,7 @@ func TestSyncDoesNotWaitForLaterRotation(t *testing.T) {
 // of Updates it took 32ms on average where it had taken 10ms.
 func TestSyncNotPassedByLaterLockFlush(t *testing.T) {
 	db, _ := openTestDB(t, &Config{DisableBackgroundFlush: true})
-	if _, err := db.Put("a", []byte("1"), 0); err != nil {
+	if _, err := db.sess().Put("a", []byte("1"), 0); err != nil {
 		t.Fatal(err)
 	}
 	L := &db.topMutRW
@@ -472,7 +472,7 @@ func TestSyncNotPassedByLaterLockFlush(t *testing.T) {
 
 	L.lockFlush()
 	syncDone := make(chan error, 1)
-	go func() { syncDone <- db.Sync() }()
+	go func() { syncDone <- db.sess().Sync() }()
 	for i := 0; L.flushAwaited.Load() == 0; i++ {
 		if i > 5000 {
 			t.Fatalf("Sync did not ask for flushMu")

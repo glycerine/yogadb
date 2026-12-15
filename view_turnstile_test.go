@@ -26,12 +26,12 @@ func TestViewOpensWhileWritersWait(t *testing.T) {
 		f    func(db *FlexDB) error
 	}{
 		{"Put", func(db *FlexDB) error {
-			_, err := db.Put("w1", []byte("v"), 0)
+			_, err := db.sess().Put("w1", []byte("v"), 0)
 			return err
 		}},
-		{"Delete", func(db *FlexDB) error { return db.Delete("k001") }},
+		{"Delete", func(db *FlexDB) error { return db.sess().Delete("k001") }},
 		{"Batch", func(db *FlexDB) error {
-			b := db.NewBatch()
+			b := db.sess().NewBatch()
 			defer b.Close()
 			if err := b.Set("w2", []byte("v"), 0); err != nil {
 				return err
@@ -40,7 +40,7 @@ func TestViewOpensWhileWritersWait(t *testing.T) {
 			return err
 		}},
 		{"LenExact", func(db *FlexDB) error {
-			db.LenExact()
+			db.sess().LenExact()
 			return nil
 		}},
 	}
@@ -48,14 +48,14 @@ func TestViewOpensWhileWritersWait(t *testing.T) {
 		t.Run(w.name, func(t *testing.T) {
 			db, _ := openTestDB(t, &Config{DisableBackgroundFlush: true})
 			for i := 0; i < 100; i++ {
-				if _, err := db.Put(fmt.Sprintf("k%03d", i), []byte("old"), 0); err != nil {
+				if _, err := db.sess().Put(fmt.Sprintf("k%03d", i), []byte("old"), 0); err != nil {
 					t.Fatalf("Put: %v", err)
 				}
 			}
-			if err := db.Sync(); err != nil {
+			if err := db.sess().Sync(); err != nil {
 				t.Fatalf("Sync: %v", err)
 			}
-			tx, err := db.BeginUpdate()
+			tx, err := db.sess().BeginUpdate()
 			if err != nil {
 				t.Fatalf("BeginUpdate: %v", err)
 			}
@@ -88,7 +88,7 @@ func TestViewOpensWhileWritersWait(t *testing.T) {
 			// The readers: none of them waits for it.
 			vdone := make(chan error, 1)
 			go func() {
-				vdone <- db.View(func(ro *ReadOnlyTx) error {
+				vdone <- db.sess().View(func(ro *ReadOnlyTx) error {
 					v, found, _, _, err := ro.Get("k007")
 					if err != nil || !found || string(v) != "old" {
 						return fmt.Errorf("the View reads k007=%q found=%v err=%v, want old", v, found, err)
@@ -107,7 +107,7 @@ func TestViewOpensWhileWritersWait(t *testing.T) {
 				<-wdone
 				t.Fatalf("a View waited %v to open, until the WriteTx ended: a waiting %s held the turnstile", wait, w.name)
 			}
-			if v, found, _, _, err := db.Get("k007"); err != nil || !found || string(v) != "old" {
+			if v, found, _, _, err := db.sess().Get("k007"); err != nil || !found || string(v) != "old" {
 				t.Fatalf("Get reads k007=%q found=%v err=%v, want old", v, found, err)
 			}
 			select {

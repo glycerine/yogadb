@@ -213,16 +213,8 @@ func batchHintCap(hint int64, def, most int) int {
 	return int(min(hint, int64(most)))
 }
 
-// NewBatch returns an empty new Batch.
-//
-// Before AllowReads is called, the only supported data-loading operations are:
-// create a Batch, call Batch.Set, SetBytes, and/or Delete, and Commit it.
-// db.Sync is also allowed. On a newly-created empty database these batches use
-// the optimized initial bulk builder. On a database reopened with existing data,
-// the pre-AllowReads batch data is kept as a sorted reload run and merged into
-// the existing database when AllowReads or Sync is called. The general-purpose
-// DB/transaction write APIs require AllowReads first.
-func (db *FlexDB) NewBatch() (b *Batch) {
+// newBatch is the body of SessionPerGoro.NewBatch.
+func (db *FlexDB) newBatch() (b *Batch) {
 	b = &Batch{
 		db:                 db,
 		aliasSorted:        true,
@@ -1928,25 +1920,15 @@ func (db *FlexDB) lookupOldBelowActive(key string, nh *memSparseIndexTreeHandler
 	return kv, ok
 }
 
-// LenApprox returns an estimate of the number of live (non-tombstone)
-// keys in the database: never below the true count, and over it by at
-// most the keys overwritten or deleted since the last flush whose older
-// version is below the active memtable (a write does not look below it;
-// the flush settles the count). Exact after a flush with no writes since.
-// O(1): it reads the counters with no lock, so it never waits for a
-// writer. LenExact gives the exact count. Goroutine safe.
-func (db *FlexDB) LenApprox() int64 {
+// lenApprox is the body of SessionPerGoro.LenApprox.
+func (db *FlexDB) lenApprox() int64 {
 	db.requireReadsAllowed()
 	live, _, _ := db.liveEstimate()
 	return live
 }
 
-// LenApproxBigSmall returns LenApprox's estimate partitioned by storage
-// location.
-// big: keys whose values are stored in the VLOG (> 64 bytes).
-// small: keys whose values are stored inline.
-// O(1), with no lock. Goroutine safe.
-func (db *FlexDB) LenApproxBigSmall() (big int64, small int64) {
+// lenApproxBigSmall is the body of SessionPerGoro.LenApproxBigSmall.
+func (db *FlexDB) lenApproxBigSmall() (big int64, small int64) {
 	db.requireReadsAllowed()
 	_, big, small = db.liveEstimate()
 	return
@@ -1960,20 +1942,14 @@ func (db *FlexDB) liveEstimate() (live, big, small int64) {
 	return db.liveKeys.Load(), db.liveBigKeys.Load(), db.liveSmallKeys.Load()
 }
 
-// LenExact returns the exact number of live (non-tombstone) keys in the
-// database. It stops the writers to read the counters and their pending
-// corrections together, so it waits for writes in flight (a large Batch,
-// an open WriteTx), and writers wait for it; the corrections may need
-// lookups in the lower layer. LenApprox estimates with no wait.
-// Goroutine safe.
-func (db *FlexDB) LenExact() int64 {
+// lenExact is the body of SessionPerGoro.LenExact.
+func (db *FlexDB) lenExact() int64 {
 	live, _, _ := db.liveCountsStopped()
 	return live
 }
 
-// LenBigSmallExact returns LenExact's count partitioned by storage
-// location (see LenApproxBigSmall). Goroutine safe.
-func (db *FlexDB) LenBigSmallExact() (big int64, small int64) {
+// lenBigSmallExact is the body of SessionPerGoro.LenBigSmallExact.
+func (db *FlexDB) lenBigSmallExact() (big int64, small int64) {
 	_, big, small = db.liveCountsStopped()
 	return
 }
@@ -2619,8 +2595,8 @@ func (z *Metrics) String() (r string) {
 	return
 }
 
-// Metrics returns a snapshot of write-byte counters aggregated from all layers.
-func (db *FlexDB) SessionMetrics() *Metrics {
+// metricsSinceOpen is the body of SessionPerGoro.MetricsSinceOpen.
+func (db *FlexDB) metricsSinceOpen() *Metrics {
 	db.topMutRW.Lock()
 	defer db.topMutRW.Unlock()
 	return db.writeLockHeldSessionMetrics()
@@ -2769,13 +2745,8 @@ func (db *FlexDB) writeLockHeldFinalMetrics(kvFoot, vlogFoot int64) *Metrics {
 	return m
 }
 
-// CumulativeMetrics reports file sizes on disk, reflecting the cumulative
-// history of all sessions. Each physical metric is the current file size
-// (via Stat), so it captures bytes written by previous sessions as well.
-// LogicalBytesWritten uses FlexSpace's MaxLoff as an approximation of total
-// user payload stored (it includes kv128 encoding overhead of ~10-20 bytes
-// per entry; values separated to VLOG are represented by 16-byte VPtrs).
-func (db *FlexDB) CumulativeMetrics() *Metrics {
+// cumulativeMetrics is the body of SessionPerGoro.CumulativeMetrics.
+func (db *FlexDB) cumulativeMetrics() *Metrics {
 	w := db.topMutRW.lockStopWriters()
 	defer db.topMutRW.unlockStopWriters(w)
 
@@ -2882,16 +2853,6 @@ func (db *FlexDB) resolveVPtr(kv KV, x bool) (val []byte, vtyp uint64, hlc HLC, 
 	val, err = db.vlog.read(kv.Vptr)
 	hlc = kv.Hlc
 	return
-}
-
-// FetchLarge retrieves the value bytes for a KV whose value
-// is stored in the VLOG (kv.Large() returns true). For inline
-// values, it simply returns kv.Value. The returned bytes are
-// a fresh copy safe to retain.
-//
-// Goroutine safe. Acquires the read lock internally.
-func (db *FlexDB) FetchLarge(kv *KV) (val []byte, vtyp uint64, hlc HLC, err error) {
-	return db.fetchLarge(kv, true)
 }
 
 // fetchLarge is FetchLarge; wantVtyp false skips finding the vtyp of a
@@ -3069,16 +3030,8 @@ func (z *VacuumVLOGStats) String() (r string) {
 	return
 }
 
-// VacuumVLOG reclaims dead LARGE.VLOG space by copying live values to a new VLOG
-// file and rewriting their VPtrs in FlexSpace. This is an exclusive operation
-// that acquires topMutRW.
-//
-// Crash safety: if the process crashes before the rename completes, the old
-// VLOG and old intervals remain intact. The stale VLOG.new file (if present)
-// is harmless and will be overwritten on the next vacuum.
-//
-// VacuumVLOG requires AllowReads.
-func (db *FlexDB) VacuumVLOG() (*VacuumVLOGStats, error) {
+// vacuumVLOG is the body of SessionPerGoro.VacuumVLOG.
+func (db *FlexDB) vacuumVLOG() (*VacuumVLOGStats, error) {
 	db.requireReadsAllowed()
 	db.lockMaint()
 	defer db.topMutRW.Unlock()
@@ -3426,32 +3379,8 @@ func (z *VacuumKVStats) String() (r string) {
 	return
 }
 
-// VacuumKV reclaims dead FLEXSPACE.KV.SLOT_BLOCKS space by rewriting all live extents
-// sequentially to a new file and replacing the old file. This is an exclusive
-// operation that acquires topMutRW.
-//
-// Crash safety: the new file and the new FlexTree replace the old ones
-// together. A crash at any point leaves, after recovery, the old file
-// under the old tree or the new file under the new tree (flexspace.go,
-// recoverVacuumKV).
-//
-// VacuumKV does a one-time compaction of already-bloated databases. Algorithm:
-// 1. Flush memtable, acquire exclusive locks
-// 1b. Compact slotted page padding: decode each page, compute tight size,
-//
-//	Collapse the zero-padding in reverse loff order
-//
-// 2. Walk FlexTree leaf linked list, read/rewrite all live extents sequentially to a .vacuum file
-// 3. Write the marker (.vacuum.ready), checkpoint the new FlexTree
-// 4. Close old fd, rename .vacuum -> FLEXSPACE.KV.SLOT_BLOCKS, remove the marker, reopen; rebuild block manager
-// 5. Rebuild anchor tree from FlexTree tags (replaces stale anchor loffs)
-// 6. Clean up stale .vacuum files on OpenFlexSpaceCoW
-//
-// See the tests:
-// TestFlexDB_VacuumKV_Basic - overwrites 200 keys, vacuums, verifies data integrity across reopen
-// TestFlexDB_VacuumKV_WithDeletes - deletes half of 100 keys, vacuums, verifies correct keys survive
-// .
-func (db *FlexDB) VacuumKV() (*VacuumKVStats, error) {
+// vacuumKV is the body of SessionPerGoro.VacuumKV.
+func (db *FlexDB) vacuumKV() (*VacuumKVStats, error) {
 	db.requireReadsAllowed()
 	db.lockMaint()
 	defer db.topMutRW.Unlock()
@@ -3869,23 +3798,8 @@ func (db *FlexDB) extraAnchorTagsInInterval(anchorLoff uint64, psize uint64) []u
 	return extras
 }
 
-// CheckIntegrity performs a read-only consistency check of the FlexDB.
-// It flushes the memtable first, then acquires a read lock on FlexSpace.
-//
-// Checks performed:
-//  1. FlexTree leaf linked list: no cycles, prev/next consistency
-//  2. Extent validity: every non-hole extent has poff + len within file bounds
-//  3. Extent readability: data at every extent can be read from disk
-//  4. Block usage: recomputed from FlexTree matches the block manager's state
-//  5. Sparse index: every anchor interval has a matching FlexTree tag
-//     and is readable and kv128-decodable
-//  6. Sorted keys: keys within each decoded interval are in sorted order
-//  7. Anchor coverage: anchor loff+psize spans tile the FlexSpace without gaps/overlaps
-//  8. VLOG values: for every KV with a VPtr, read the VLOG entry and verify
-//     its hdrCRC, valCRC (stored bytes) and rawCRC (decoded value)
-//
-// Returns nil if no errors found.
-func (db *FlexDB) CheckIntegrity() []IntegrityError {
+// checkIntegrity is the body of SessionPerGoro.CheckIntegrity.
+func (db *FlexDB) checkIntegrity() []IntegrityError {
 	db.requireReadsAllowed()
 	db.lockMaint()
 	const x = true
@@ -4183,10 +4097,8 @@ func (db *FlexDB) CheckIntegrity() []IntegrityError {
 	return errs
 }
 
-// Sync flushes all in-memory data in the active memtable to
-// disk in FLEXSPACE.KV128.BLOCKS and fsyncs it.
-// Users must call Sync after Puts for them to be durable.
-func (db *FlexDB) Sync() (err error) {
+// sync is the body of SessionPerGoro.Sync.
+func (db *FlexDB) sync() (err error) {
 	if ok, err := db.syncShared(); ok {
 		if err == nil {
 			db.maybeKickAutoVacuum()
@@ -4450,24 +4362,8 @@ func recoverIterIOErr(errp *error) {
 	}
 }
 
-// Put writes key -> value. len(value) == 0 is fine, if desired.
-// Call Delete instead of Put to delete a key and any associated value.
-//
-// Values of any size are accepted. Values > vlogInlineThreshold (64 bytes) are
-// stored in the VLOG file; smaller values are stored inline in
-// the FLEXSPACE.KV.SLOT_BLOCKS file with the keys.
-//
-// Large values are written exactly once: to the VLOG. The WAL stores only
-// the VPtr (16 bytes), not the full value.
-//
-// Puts are not durably on disk until after the user has also
-// completed a db.Sync() call. This allows the user to control
-// the rate of fsyncs and trade that against their durability
-// requirements.
-//
-// Put requires AllowReads. Before AllowReads, load data through Batch.Set,
-// Batch.SetBytes, and Batch.Delete only.
-func (db *FlexDB) Put(key string, value []byte, vtyp uint64) (hlc HLC, err error) {
+// put is the body of SessionPerGoro.Put.
+func (db *FlexDB) put(key string, value []byte, vtyp uint64) (hlc HLC, err error) {
 	db.requireReadsAllowed()
 	var ahead valueAhead
 	if len(value) > vlogInlineThreshold && !db.sharedWritesOff.Load() {
@@ -4723,76 +4619,8 @@ func findBuildKV(it *Iter) *KV {
 	return &out
 }
 
-// Find allows GTE, GT, LTE, LT, and Exact searches.
-//
-// GTE: find the smallest key greater-than-or-equal to key.
-//
-// GT: find the smallest key strictly greater-than key.
-//
-// LTE: find the largest key less-than-or-equal to key.
-//
-// LT: find the largest key strictly less-than key.
-//
-// Exact: find a matching key exactly.
-//
-// If key is the empty string, then GTE and GT return the first key
-// in the tree, while LTE and LT return the last key.
-//
-// Any of the LAZY* set of flag can be bitwise-OR-ed with the smod
-// to request that large/small/all values not be returned unless
-// and until we decide we want them with an explicit
-// FetchLarge() call. For example: Find(Exact|LAZY, "needle")
-//
-// The returned *KVcloser contains the found key and its value;
-// unless laziness was requested.
-//
-// The returned bool, 'exact', indicates an exact match to the query key.
-//
-// If the returned kvc *KVcloser is nil, this means that
-// the key was not found, or there was an I/O error. The
-// caller should always check the returned error (err) first rule out
-// I/O error before concluding the key was not found
-// from a nil kvc.
-//
-// A typical call sequence would be:
-//
-//	kvc, _, err := dbHaystack.Find(Exact, "needle")
-//
-//	if err != nil {
-//	   return err
-//	}
-//
-//	if kvc != nil {
-//	  // found exact match! (we know, because Exact was
-//	  // requested; if this was a GTE search we would need
-//	  // to check the 'exact' bool return to know if we found
-//	  // our "needle", or went past it).
-//
-//	  // Here all value sizes are automatically pulled in, since
-//	  // none of the (LAZY_SMALL, LAZY_LARGE, LAZY) smod were requested
-//
-//	  // For performance, we do not copy kvc.Value for you.
-//	  // So you must copy kvc.Value, if you need it later,
-//	  // before doing kvc.Close().
-//	  processKeyAndValueAtHlcTimestamp(kvc.Key, kvc.Value, kvc.Hlc)
-//
-//	  kvc.Close() // unpin from internal caches. Allows zero-copy reads.
-//	}
-//
-// Find looks up the first key matching the SearchModifier and returns
-// an owned copy of the KV (safe to retain indefinitely). For scanning
-// beyond the found key, use Find inside a View or Update transaction.
-//
-// Goroutine safe. Acquires the read lock internally.
-//
-// Warning: if kvc != nil, the user must call Close() on the
-// returned kvc *KVcloser when done copying any Value out, or
-// else memory and resource leaks will ensue.
-//
-// The kvc.Close() can be skipped if kvc is nil (key not found).
-// However it is always fine to do the Close() even then, as
-// kvc.Close() is a no-op if kvc is nil.
-func (db *FlexDB) Find(smod SearchModifier, key string) (kvc *KVcloser, exact bool, err error) {
+// find is the body of SessionPerGoro.Find.
+func (db *FlexDB) find(smod SearchModifier, key string) (kvc *KVcloser, exact bool, err error) {
 	db.requireReadsAllowed()
 	if smod&^(LAZY|SKIP_VALUES) == Exact {
 		// A point read, like Get: with no lock if it can.
@@ -4813,7 +4641,7 @@ func (db *FlexDB) Find(smod SearchModifier, key string) (kvc *KVcloser, exact bo
 	// An ordered search is a View's (MVCC.md, section 8.1): it reads at a
 	// snapshot with no read stripe, the writers and the flusher running.
 	defer recoverIterIOErr(&err)
-	tx := db.BeginView()
+	tx := db.beginView()
 	defer tx.Close()
 	kvc, exact, err = tx.Find(smod, key)
 	if kvc != nil {
@@ -5028,21 +4856,14 @@ func (db *FlexDB) findBuildKVZeroCopy(key string) (*KVcloser, error) {
 	return kvc, nil
 }
 
-// GetKV is like Get but allows lazy loading of Large values;
-// they are not fetched automatically. If the user sees kv.Large() true,
-// then db.FetchLarge(kv) will return the large value.
-// GetKV is equivalent to db.Find(Exact, key).
-func (db *FlexDB) GetKV(key string) (kv *KVcloser, err error) {
-	kv, _, err = db.Find(Exact, key)
+// getKV is the body of SessionPerGoro.GetKV.
+func (db *FlexDB) getKV(key string) (kv *KVcloser, err error) {
+	kv, _, err = db.find(Exact, key)
 	return
 }
 
-// Get retrieves the value for key. Returns nil, false if not found.
-// Get returns nil, true for a live key with zero value bytes.
-// Get is value size agnostic. It returns large and small values
-// immediately. This is tested at, for example, gc_test.go
-// Test_GC1K_write_1k_keys_with_large_values.
-func (db *FlexDB) Get(key string) (value []byte, found bool, vtyp uint64, hlc HLC, err error) {
+// get is the body of SessionPerGoro.Get.
+func (db *FlexDB) get(key string) (value []byte, found bool, vtyp uint64, hlc HLC, err error) {
 	db.requireReadsAllowed()
 	if value, found, vtyp, hlc, err, done := db.getFast(key); done {
 		return value, found, vtyp, hlc, err
@@ -5332,8 +5153,8 @@ func (db *FlexDB) someLockHeldGet(key string, x bool) (val []byte, found bool, v
 	return db.getPassthrough(key, x)
 }
 
-// Delete removes key from the store. Delete requires AllowReads.
-func (db *FlexDB) Delete(key string) error {
+// delete is the body of SessionPerGoro.Delete.
+func (db *FlexDB) delete(key string) error {
 	db.requireReadsAllowed()
 	if w, ok, err := db.beginWrite(); err != nil {
 		return err
@@ -5360,36 +5181,8 @@ func (db *FlexDB) Delete(key string) error {
 	return err
 }
 
-// DeleteRange deletes all keys in the range [begKey, endKey] with
-// configurable inclusivity on each bound. An empty begKey means the lower
-// bound is open (start at the first key), and an empty endKey means the upper
-// bound is open (continue through the last key). Inclusivity is ignored for an
-// open bound.
-//
-// Returns:
-//   - n: number of tombstones written (0 when allGone is true)
-//   - allGone: true if the entire database was wiped and re-initialized.
-//     When true, ALL previously held iterators, cursors, and pointers
-//     into the database are invalid and must be re-acquired.
-//   - err: non-nil on failure
-//
-// When includeLarge is false, keys whose values are stored in the VLOG
-// (large values, > 64 bytes) are skipped and survive the deletion.
-//
-// The begInclusive and endInclusive parameters control whether the
-// bounds are inclusive or exclusive:
-//
-//	DeleteRange(true,  a, z, true,  true)   // [a, z] - both inclusive, include large values
-//	DeleteRange(true,  a, z, true,  false)  // [a, z) - half-open, include large values
-//	DeleteRange(false, a, z, true,  true)   // [a, z] - both inclusive, skip large values
-//	DeleteRange(true, "", "", false, false) // all keys, include large values
-//
-// Goroutine safe. Concurrent reads and writes are serialized via the
-// database write lock. However, when allGone is returned true, all
-// previously held iterators, cursors, and references are invalidated.
-//
-// DeleteRange requires AllowReads.
-func (db *FlexDB) DeleteRange(includeLarge bool, begKey, endKey string, begInclusive, endInclusive bool) (n int64, allGone bool, err error) {
+// deleteRange is the body of SessionPerGoro.DeleteRange.
+func (db *FlexDB) deleteRange(includeLarge bool, begKey, endKey string, begInclusive, endInclusive bool) (n int64, allGone bool, err error) {
 	db.requireReadsAllowed()
 	db.lockSnapshotWriter()
 	db.mustDrainFrozenXLocked()
@@ -5516,22 +5309,8 @@ func (db *FlexDB) tombstoneMemRange(beforeWrite func() error, includeLarge bool,
 	return n, err
 }
 
-// Clear deletes all keys in the database.
-//
-// When includeLarge is true, the entire database is wiped and
-// re-initialized (fast path). When false, only keys with inline
-// (small) values are deleted; keys with large values stored in the
-// VLOG survive.
-//
-// Returns allGone=true when the database was re-initialized. In that
-// case, ALL previously held iterators, cursors, and pointers into the
-// database are invalid and must be re-acquired.
-//
-// Goroutine safe. Acquires the database write lock for the
-// duration of the call, serializing against all other operations.
-//
-// Clear requires AllowReads.
-func (db *FlexDB) Clear(includeLarge bool) (allGone bool, err error) {
+// clear is the body of SessionPerGoro.Clear.
+func (db *FlexDB) clear(includeLarge bool) (allGone bool, err error) {
 	db.requireReadsAllowed()
 	db.lockSnapshotWriter()
 	db.mustDrainFrozenXLocked()
@@ -6102,32 +5881,8 @@ func deleteRangeDedup(kvs []KV) []KV {
 	return out
 }
 
-// Merge performs an atomic read-modify-write on key. fn is always
-// called: when the key exists, oldVal is its current value and
-// exists=true; when the key is absent or deleted, oldVal=nil and
-// exists=false (allowing conditional creation). Return write=false
-// to skip the write, or doDelete=true to delete the key.
-//
-// This mirrors C's flexdb_merge: it looks up the old value across all
-// layers (active memtable, inactive memtable, FlexSpace), applies the
-// user function, and writes the result atomically.
-//
-// Q: When should the callback return doWrite=false, doDelete=false?
-// A: This means "do nothing." The main scenarios:
-//
-//  1. Conditional creation: The callback inspects exists and decides
-//     not to create the key. E.g., "only increment if the key
-//     already exists" - if exists=false, return a bare return (all zeros = no-op).
-//
-//  2. Conditional update: The callback inspects the old value and
-//     decides no change is needed. E.g., "set to X only if current
-//     value isn't already X."
-//
-//  3. Read-only peek: The callback just wants to see the current
-//     value (though Get is simpler for that).
-//
-// Merge requires AllowReads.
-func (db *FlexDB) Merge(key string, fn func(oldVal []byte, exists bool, oldVtyp uint64) (newVal []byte, write bool, doDelete bool, newVtyp uint64)) (err error) {
+// merge is the body of SessionPerGoro.Merge.
+func (db *FlexDB) merge(key string, fn func(oldVal []byte, exists bool, oldVtyp uint64) (newVal []byte, write bool, doDelete bool, newVtyp uint64)) (err error) {
 	db.requireReadsAllowed()
 	if w, ok, err := db.beginWrite(); err != nil {
 		return err

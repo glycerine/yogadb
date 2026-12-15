@@ -51,7 +51,7 @@ func TestPutLargeOverwriteOfFlushedKeyDoesNoVLOGReads(t *testing.T) {
 		k := fmt.Sprintf("key%06d", i)
 		mustPut(t, db, k, string(bigVal(k, 0)))
 	}
-	panicOn(db.Sync()) // old versions now live in FlexSpace, not the memtable
+	panicOn(db.sess().Sync()) // old versions now live in FlexSpace, not the memtable
 
 	cf.reads.Store(0)
 	for i := 0; i < n; i++ {
@@ -61,7 +61,7 @@ func TestPutLargeOverwriteOfFlushedKeyDoesNoVLOGReads(t *testing.T) {
 	if r := cf.reads.Load(); r != 0 {
 		t.Fatalf("%d overwrites of flushed keys did %d VLOG reads; want 0", n, r)
 	}
-	if got := db.LenExact(); got != n {
+	if got := db.sess().LenExact(); got != n {
 		t.Fatalf("Len() = %d, want %d (key counters must still see the old versions)", got, n)
 	}
 	for i := 0; i < n; i += 37 {

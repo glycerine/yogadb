@@ -22,8 +22,8 @@ func FirstDiff(dbA, dbB *FlexDB) string {
 		return ""
 	}
 
-	nA := dbA.LenExact()
-	nB := dbB.LenExact()
+	nA := dbA.lenExact()
+	nB := dbB.lenExact()
 	smaller := min(nA, nB)
 
 	if nA == 0 && nB == 0 {
@@ -36,9 +36,9 @@ func FirstDiff(dbA, dbB *FlexDB) string {
 		return fmt.Sprintf("A has %v keys. B has zero keys.", nA)
 	}
 
-	roA := dbA.BeginView()
+	roA := dbA.beginView()
 	defer roA.Close()
-	roB := dbB.BeginView()
+	roB := dbB.beginView()
 	defer roB.Close()
 
 	itA := roA.NewIter()

@@ -29,13 +29,13 @@ func loadScanTestDB(t *testing.T, n int) (*FlexDB, [][]byte) {
 	db, err := OpenFlexDB(dir, &Config{FS: fs, OmitMemWalFsync: true, DisableBackgroundFlush: true})
 	panicOn(err)
 	keys := generateBenchKeysNseed(n, 21)
-	b := db.NewBatch()
+	b := db.sess().NewBatch()
 	for i, k := range keys {
 		panicOn(b.SetBytes(k, scanTestValue(string(k), 0), 0))
 		if (i+1)%5000 == 0 {
 			_, err := b.Commit(false)
 			panicOn(err)
-			b = db.NewBatch()
+			b = db.sess().NewBatch()
 		}
 	}
 	_, err = b.Commit(false)
@@ -59,7 +59,7 @@ func vlogEntryLenForTest(db *FlexDB, vp VPtr) int64 {
 func vlogKeyOrderContiguity(db *FlexDB) float64 {
 	var prevEnd uint64
 	var contig, total int
-	db.View(func(ro *ReadOnlyTx) error {
+	db.sess().View(func(ro *ReadOnlyTx) error {
 		it := ro.NewIter()
 		defer it.Close()
 		for it.SeekFirst(); it.Valid(); it.Next() {
@@ -87,13 +87,13 @@ func makeVLOGGarbage(db *FlexDB, keys [][]byte, want map[string][]byte) {
 	for i := 0; i < len(keys); i += 10 {
 		k := string(keys[i])
 		v := scanTestValue(k, 9)
-		_, err := db.Put(k, v, 0)
+		_, err := db.sess().Put(k, v, 0)
 		panicOn(err)
 		if want != nil {
 			want[k] = v
 		}
 	}
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 }
 
 // Audit finding: a key+value scan over 256B values cost ~1.6us/key - one
@@ -108,13 +108,13 @@ func TestVacuumVLOGClustersValuesInKeyOrder(t *testing.T) {
 		t.Fatalf("precondition: random-order load already %.2f contiguous", c)
 	}
 	makeVLOGGarbage(db, keys, nil)
-	st, err := db.VacuumVLOG()
+	st, err := db.sess().VacuumVLOG()
 	panicOn(err)
 	t.Logf("first VacuumVLOG: %v", st)
 	if c := vlogKeyOrderContiguity(db); c < 0.99 {
 		t.Fatalf("after VacuumVLOG only %.3f of key-adjacent values are VLOG-contiguous; want >= 0.99", c)
 	}
-	st2, err := db.VacuumVLOG()
+	st2, err := db.sess().VacuumVLOG()
 	panicOn(err)
 	if st2.EntriesCopied != 0 || st2.IntervalsRewritten != 0 {
 		t.Fatalf("second VacuumVLOG of an ordered, garbage-free VLOG copied %d / rewrote %d; want 0/0",
@@ -125,7 +125,7 @@ func TestVacuumVLOGClustersValuesInKeyOrder(t *testing.T) {
 func checkScanValues(t *testing.T, db *FlexDB, want map[string][]byte, when string) {
 	t.Helper()
 	n := 0
-	db.View(func(ro *ReadOnlyTx) error {
+	db.sess().View(func(ro *ReadOnlyTx) error {
 		ro.Ascend("", func(key string, value []byte, vtyp uint64, hlc HLC) bool {
 			if string(value) != string(want[key]) {
 				t.Fatalf("%s: Ascend %q = %q, want %q", when, key, value, want[key])
@@ -139,7 +139,7 @@ func checkScanValues(t *testing.T, db *FlexDB, want map[string][]byte, when stri
 		t.Fatalf("%s: Ascend saw %d keys, want %d", when, n, len(want))
 	}
 	n = 0
-	db.View(func(ro *ReadOnlyTx) error {
+	db.sess().View(func(ro *ReadOnlyTx) error {
 		ro.Descend("", func(key string, value []byte, vtyp uint64, hlc HLC) bool {
 			if string(value) != string(want[key]) {
 				t.Fatalf("%s: Descend %q = %q, want %q", when, key, value, want[key])
@@ -165,13 +165,13 @@ func TestScanReadsKeyOrderedVLOGInChunks(t *testing.T) {
 		want[string(k)] = scanTestValue(string(k), 0)
 	}
 	makeVLOGGarbage(db, keys, want)
-	_, err := db.VacuumVLOG()
+	_, err := db.sess().VacuumVLOG()
 	panicOn(err)
 
 	cf := &countingReadBytesFileForTest{File: db.vlog.fd}
 	db.vlog.fd = cf
 	defer func() { db.vlog.fd = cf.File }()
-	db.View(func(ro *ReadOnlyTx) error {
+	db.sess().View(func(ro *ReadOnlyTx) error {
 		cnt := 0
 		ro.Ascend("", func(key string, value []byte, vtyp uint64, hlc HLC) bool {
 			if string(value) != string(want[key]) {
@@ -205,7 +205,7 @@ func TestScanReadaheadDoesNotOverreadScatteredVLOG(t *testing.T) {
 	db.vlog.fd = cf
 	defer func() { db.vlog.fd = cf.File }()
 	cnt := 0
-	db.View(func(ro *ReadOnlyTx) error {
+	db.sess().View(func(ro *ReadOnlyTx) error {
 		ro.Ascend("", func(key string, value []byte, vtyp uint64, hlc HLC) bool {
 			cnt++
 			return true
@@ -232,37 +232,37 @@ func TestScanReadaheadCorrectWithInterleavedWrites(t *testing.T) {
 		want[string(k)] = scanTestValue(string(k), 0)
 	}
 	makeVLOGGarbage(db, keys, want)
-	_, err := db.VacuumVLOG()
+	_, err := db.sess().VacuumVLOG()
 	panicOn(err)
 	for i := 0; i < n; i += 7 {
 		k := string(keys[i])
 		v := scanTestValue(k, 1)
-		_, err := db.Put(k, v, 0)
+		_, err := db.sess().Put(k, v, 0)
 		panicOn(err)
 		want[k] = v
 	}
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	for i := 3; i < n; i += 11 {
 		k := string(keys[i])
 		v := scanTestValue(k, 2) // stays in the VLOG append buffer (no flush)
-		_, err := db.Put(k, v, 0)
+		_, err := db.sess().Put(k, v, 0)
 		panicOn(err)
 		want[k] = v
 	}
 	for i := 5; i < n; i += 13 {
 		k := string(keys[i])
-		panicOn(db.Delete(k))
+		panicOn(db.sess().Delete(k))
 		delete(want, k)
 	}
 	for i := 0; i < 500; i++ {
 		k := fmt.Sprintf("zz-new-%05d", i)
 		v := scanTestValue(k, 3)
-		_, err := db.Put(k, v, 0)
+		_, err := db.sess().Put(k, v, 0)
 		panicOn(err)
 		want[k] = v
 	}
 	checkScanValues(t, db, want, "interleaved, unflushed")
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	checkScanValues(t, db, want, "interleaved, flushed")
 }
 
@@ -278,7 +278,7 @@ func TestFetchVAppendReadsKeyOrderedVLOGInChunks(t *testing.T) {
 		want[string(k)] = scanTestValue(string(k), 0)
 	}
 	makeVLOGGarbage(db, keys, want)
-	_, err := db.VacuumVLOG()
+	_, err := db.sess().VacuumVLOG()
 	panicOn(err)
 
 	cf := &countingReadBytesFileForTest{File: db.vlog.fd}
@@ -290,7 +290,7 @@ func TestFetchVAppendReadsKeyOrderedVLOGInChunks(t *testing.T) {
 		cnt := 0
 		var buf []byte
 		var allocs float64
-		db.View(func(ro *ReadOnlyTx) error {
+		db.sess().View(func(ro *ReadOnlyTx) error {
 			it := ro.NewIter()
 			defer it.Close()
 			step := func() {

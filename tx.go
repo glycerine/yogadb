@@ -1001,42 +1001,8 @@ func (roTx *ReadOnlyTx) DescendRange(lessOrEqual, greaterThan string, callback f
 
 // ====================== FlexDB.Update / FlexDB.View ======================
 
-// Update runs fn inside an exclusive write transaction. The write lock
-// (topMutRW.Lock()) is held for the duration of fn, blocking all other
-// readers and writers including the flush worker.
-//
-// Update requires AllowReads. Before AllowReads, data must be loaded with
-// Batch.Set, Batch.SetBytes, and Batch.Delete only.
-//
-// All iterators created within fn via rwDB.NewIter() or rwDB.FindIt()
-// are automatically closed when fn returns.
-//
-// Before fn runs, existing memtable contents are flushed so rollback can
-// discard this transaction's memtable changes. If fn returns nil, Update calls
-// Commit. If fn returns an error, Update calls Rollback and returns the error.
-// If fn calls Clear(true) or a DeleteRange that returns allGone=true, that
-// destructive operation immediately becomes the rollback baseline for the same
-// WriteTx. Later writes are allowed and behave like writes in a fresh
-// transaction: Commit keeps them, while Rollback discards only those later
-// writes.
-//
-// Do NOT call db.Put/db.Get/db.Delete/db.Sync inside fn - use rw
-// methods on the WriteTx instead (to avoid deadlock).
-//
-// Update inside a View's fn works: with a View open, Update begins by
-// rotating the memtable rather than flushing it, which would wait for the
-// open Views. If an older memtable is frozen, its install still waiting
-// for an open View, and the active one holds writes too, Update fails
-// with ErrMemoryFull rather than wait for that View, which may be its
-// own (GraceYield.tla); the flusher, waiting for Views, lets it in.
-//
-// Not so when the transaction needs the database to itself (sharedTxOK
-// is false): with Config.AutoVacuumPct set, a snapshot or a restore
-// active, or a memtable other than the default. Update then takes the
-// exclusive lock, which waits for every open View: called inside a
-// View's fn, for that View too, and it never returns
-// (formal/tla/ViewGate_Known_txexclusive.cfg).
-func (db *FlexDB) Update(fn func(rw *WriteTx) error) (err error) {
+// update is the body of SessionPerGoro.Update.
+func (db *FlexDB) update(fn func(rw *WriteTx) error) (err error) {
 	db.requireReadsAllowed()
 	if tx, err := db.beginSharedTx(true); err != nil {
 		return err
@@ -1132,26 +1098,8 @@ func (db *FlexDB) beginWriteTxLocked(managedByUpdate bool) (*WriteTx, error) {
 	return tx, nil
 }
 
-// View runs fn inside a read-only transaction. The read lock
-// (topMutRW.RLock()) is held for the duration of fn. The View reads at a
-// snapshot: writers, point reads and the flush worker go on, and only a
-// maintenance operation waits for it to return.
-//
-// Do NOT open a View inside fn and wait for it. A maintenance operation
-// that asks for the database meanwhile (a vacuum, a merge, a snapshot's
-// begin or end, CheckIntegrity, Close, a Sync or WriteTx in a state that
-// needs everyone out) waits for the outer View and keeps new Views out
-// while it does, the inner one included, which then never opens: fn
-// never returns. It is the rule of a sync.RWMutex
-// read-locked twice by one goroutine, and for the same reason: readers
-// that keep coming must not hold a writer off for ever. An Update inside
-// fn is allowed (see Update).
-//
-// All iterators created within fn via roDB.NewIter() or roDB.FindIt()
-// are automatically closed when fn returns.
-//
-// Do NOT call db.Get inside fn - use roDB methods instead (deadlock).
-func (db *FlexDB) View(fn func(ro *ReadOnlyTx) error) (err error) {
+// view is the body of SessionPerGoro.View.
+func (db *FlexDB) view(fn func(ro *ReadOnlyTx) error) (err error) {
 	db.requireReadsAllowed()
 	db.topMutRW.RLock()
 	tx := db.beginReadOnlyTx()
@@ -1166,7 +1114,8 @@ func (db *FlexDB) View(fn func(ro *ReadOnlyTx) error) (err error) {
 	return fn(tx)
 }
 
-func (db *FlexDB) BeginUpdate() (*WriteTx, error) {
+// beginUpdate is the body of SessionPerGoro.BeginUpdate.
+func (db *FlexDB) beginUpdate() (*WriteTx, error) {
 	db.requireReadsAllowed()
 	if tx, err := db.beginSharedTx(false); err != nil || tx != nil {
 		return tx, err
@@ -1181,7 +1130,8 @@ func (db *FlexDB) BeginUpdate() (*WriteTx, error) {
 	return tx, nil
 }
 
-func (db *FlexDB) BeginView() *ReadOnlyTx {
+// beginView is the body of SessionPerGoro.BeginView.
+func (db *FlexDB) beginView() *ReadOnlyTx {
 	db.requireReadsAllowed()
 	db.topMutRW.RLock()
 	if err := db.snapshotFault; err != nil {

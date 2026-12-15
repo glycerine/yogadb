@@ -43,7 +43,7 @@ func TestLoadBloat_SpaceAmplification(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	batch := db.NewBatch()
+	batch := db.sess().NewBatch()
 	for i, k := range keys {
 		if err := batch.Set(k, []byte(k), 0); err != nil {
 			t.Fatal(err)
@@ -58,10 +58,10 @@ func TestLoadBloat_SpaceAmplification(t *testing.T) {
 		t.Fatal(err)
 	}
 	batch.Close()
-	db.Sync()
+	db.sess().Sync()
 	db.AllowReads()
 
-	m := db.SessionMetrics()
+	m := db.sess().MetricsSinceOpen()
 	sz := mustDirSize(fs, dir)
 	amp := float64(sz) / float64(rawBytes)
 
@@ -88,7 +88,7 @@ func TestLoadBloat_SpaceAmplification(t *testing.T) {
 	for _, k := range keys {
 		uniqueKeys[k] = struct{}{}
 	}
-	db.View(func(ro *ReadOnlyTx) error {
+	db.sess().View(func(ro *ReadOnlyTx) error {
 		count := 0
 		ro.Ascend("", func(key string, value []byte, vtyp uint64, hlc HLC) bool {
 			count++

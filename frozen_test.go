@@ -25,7 +25,7 @@ func frozenBigValue(tag string, i int) string {
 
 func frozenPut(t *testing.T, db *FlexDB, model frozenModel, key, val string) {
 	t.Helper()
-	if _, err := db.Put(key, []byte(val), 0); err != nil {
+	if _, err := db.sess().Put(key, []byte(val), 0); err != nil {
 		t.Fatalf("Put %q: %v", key, err)
 	}
 	model[key] = val
@@ -33,7 +33,7 @@ func frozenPut(t *testing.T, db *FlexDB, model frozenModel, key, val string) {
 
 func frozenDel(t *testing.T, db *FlexDB, model frozenModel, key string) {
 	t.Helper()
-	if err := db.Delete(key); err != nil {
+	if err := db.sess().Delete(key); err != nil {
 		t.Fatalf("Delete %q: %v", key, err)
 	}
 	delete(model, key)
@@ -56,7 +56,7 @@ func frozenVerify(t *testing.T, db *FlexDB, model frozenModel, gone []string, ph
 	sort.Strings(keys)
 
 	for _, k := range keys {
-		got, found, _, _, err := db.Get(k)
+		got, found, _, _, err := db.sess().Get(k)
 		if err != nil {
 			t.Fatalf("%s: Get %q: %v", phase, k, err)
 		}
@@ -68,7 +68,7 @@ func frozenVerify(t *testing.T, db *FlexDB, model frozenModel, gone []string, ph
 		if _, ok := model[k]; ok {
 			continue
 		}
-		got, found, _, _, err := db.Get(k)
+		got, found, _, _, err := db.sess().Get(k)
 		if err != nil {
 			t.Fatalf("%s: Get %q: %v", phase, k, err)
 		}
@@ -77,14 +77,14 @@ func frozenVerify(t *testing.T, db *FlexDB, model frozenModel, gone []string, ph
 		}
 	}
 
-	if got := db.LenExact(); got != int64(len(model)) {
+	if got := db.sess().LenExact(); got != int64(len(model)) {
 		t.Fatalf("%s: Len = %d, want %d", phase, got, len(model))
 	}
-	if big, small := db.LenBigSmallExact(); big != wantBig || small != wantSmall {
+	if big, small := db.sess().LenBigSmallExact(); big != wantBig || small != wantSmall {
 		t.Fatalf("%s: LenBigSmall = (%d, %d), want (%d, %d)", phase, big, small, wantBig, wantSmall)
 	}
 
-	err := db.View(func(ro *ReadOnlyTx) error {
+	err := db.sess().View(func(ro *ReadOnlyTx) error {
 		i := 0
 		ro.Ascend("", func(key string, value []byte, vtyp uint64, hlc HLC) bool {
 			if i >= len(keys) || key != keys[i] {
@@ -121,12 +121,12 @@ func frozenVerify(t *testing.T, db *FlexDB, model frozenModel, gone []string, ph
 
 	// Ordered Find outside a View.
 	for i := 0; i < len(keys); i += max(1, len(keys)/50) {
-		kvc, exact, err := db.Find(GTE, keys[i])
+		kvc, exact, err := db.sess().Find(GTE, keys[i])
 		if err != nil || kvc == nil || !exact || kvc.Key != keys[i] {
 			t.Fatalf("%s: Find(GTE, %q) = (%v, exact=%v, err=%v)", phase, keys[i], kvc, exact, err)
 		}
 		kvc.Close()
-		kvc, _, err = db.Find(GT, keys[i])
+		kvc, _, err = db.sess().Find(GT, keys[i])
 		if err != nil {
 			t.Fatalf("%s: Find(GT, %q): %v", phase, keys[i], err)
 		}
@@ -195,7 +195,7 @@ func TestFrozen_ReadsAndCountsDuringChunkedFlush(t *testing.T) {
 			frozenPut(t, db, model, k, fmt.Sprintf("g0-%d", i))
 		}
 	}
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatal(err)
 	}
 	frozenVerify(t, db, model, all, "generation 0 synced")
@@ -297,7 +297,7 @@ func TestFrozen_ReadsAndCountsDuringChunkedFlush(t *testing.T) {
 	}
 	frozenRotateAndInstallSome(t, db, 2)
 	frozenPut(t, db, model, key("k", 1), "g4")
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatal(err)
 	}
 	if db.frozen != nil || !db.mt.empty.Load() {
@@ -364,7 +364,7 @@ func TestFrozen_ConcurrentWithBackgroundFlush(t *testing.T) {
 					default:
 					}
 					v++
-					if _, err := db.Put(key(i), val(v), 0); err != nil {
+					if _, err := db.sess().Put(key(i), val(v), 0); err != nil {
 						report("Put: %v", err)
 						return
 					}
@@ -386,7 +386,7 @@ func TestFrozen_ConcurrentWithBackgroundFlush(t *testing.T) {
 					default:
 					}
 					floor := latest[i].Load()
-					got, found, _, _, err := db.Get(key(i))
+					got, found, _, _, err := db.sess().Get(key(i))
 					if err != nil {
 						report("Get: %v", err)
 						return
@@ -408,7 +408,7 @@ func TestFrozen_ConcurrentWithBackgroundFlush(t *testing.T) {
 					for i := range floors {
 						floors[i] = latest[i].Load()
 					}
-					err := db.View(func(ro *ReadOnlyTx) error {
+					err := db.sess().View(func(ro *ReadOnlyTx) error {
 						prev := ""
 						ro.Ascend("", func(k string, value []byte, vtyp uint64, hlc HLC) bool {
 							if k <= prev {
@@ -454,7 +454,7 @@ func TestFrozen_ConcurrentWithBackgroundFlush(t *testing.T) {
 		var live int64
 		for i := 0; i < nKeys; i++ {
 			want := latest[i].Load()
-			got, found, _, _, err := db.Get(key(i))
+			got, found, _, _, err := db.sess().Get(key(i))
 			if err != nil {
 				t.Fatalf("%s: Get: %v", phase, err)
 			}
@@ -469,12 +469,12 @@ func TestFrozen_ConcurrentWithBackgroundFlush(t *testing.T) {
 				t.Fatalf("%s: Get(%s) = (%q, %v), want %d", phase, key(i), got, found, want)
 			}
 		}
-		if n := db.LenExact(); n != live {
+		if n := db.sess().LenExact(); n != live {
 			t.Fatalf("%s: Len = %d, want %d", phase, n, live)
 		}
 	}
 	check(db, "after the run")
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatal(err)
 	}
 	check(db, "after Sync")

@@ -16,42 +16,42 @@ func TestLenEstimate(t *testing.T) {
 	defer db.Close()
 	key := func(i int) string { return fmt.Sprintf("k%04d", i) }
 	for i := 0; i < 100; i++ {
-		_, err := db.Put(key(i), []byte("v"), 0)
+		_, err := db.sess().Put(key(i), []byte("v"), 0)
 		panicOn(err)
 	}
 	check := func(what string, exactWant int64, estWant int64) {
 		t.Helper()
-		if got := db.LenExact(); got != exactWant {
+		if got := db.sess().LenExact(); got != exactWant {
 			t.Fatalf("%s: exact %d, want %d", what, got, exactWant)
 		}
-		est := db.LenApprox()
+		est := db.sess().LenApprox()
 		if est < exactWant {
 			t.Fatalf("%s: estimate %d below the true count %d", what, est, exactWant)
 		}
 		if estWant >= 0 && est != estWant {
 			t.Fatalf("%s: estimate %d, want %d", what, est, estWant)
 		}
-		big, small := db.LenApproxBigSmall()
+		big, small := db.sess().LenApproxBigSmall()
 		if big+small != est {
 			t.Fatalf("%s: LenBigSmall %d+%d, Len %d", what, big, small, est)
 		}
 	}
 	check("new keys in the memtable", 100, 100)
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	check("flushed", 100, 100)
 
 	// Deletes of flushed keys: the writer does not look below the active
 	// memtable, so the estimate still counts them, until a flush.
 	for i := 0; i < 10; i++ {
-		panicOn(db.Delete(key(i)))
+		panicOn(db.sess().Delete(key(i)))
 	}
 	check("flushed keys deleted, not yet flushed", 90, 100)
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	check("deletes flushed", 90, 90)
 
 	// Len inside a View answers now, not at the snapshot, as before.
-	ro := db.BeginView()
-	_, err := db.Put(key(500), []byte("v"), 0)
+	ro := db.sess().BeginView()
+	_, err := db.sess().Put(key(500), []byte("v"), 0)
 	panicOn(err)
 	if got := ro.LenApprox(); got != 91 {
 		t.Fatalf("View Len %d, want 91 (now, not at the snapshot)", got)
@@ -59,12 +59,12 @@ func TestLenEstimate(t *testing.T) {
 	ro.Close()
 
 	// A WriteTx open in another goroutine: Len returns at once.
-	tx, err := db.BeginUpdate()
+	tx, err := db.sess().BeginUpdate()
 	panicOn(err)
 	_, err = tx.Put(key(600), []byte("v"), 0)
 	panicOn(err)
 	done := make(chan int64, 1)
-	go func() { done <- db.LenApprox() }()
+	go func() { done <- db.sess().LenApprox() }()
 	select {
 	case n := <-done:
 		if n < 91 {

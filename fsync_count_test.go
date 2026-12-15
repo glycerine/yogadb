@@ -24,7 +24,7 @@ func TestAllowReadsFsyncCountAfter100MBBulkLoad(t *testing.T) {
 	var projectedBytes int64
 	var count uint64
 
-	batch := db.NewBatch()
+	batch := db.sess().NewBatch()
 	defer batch.Close()
 	for projectedBytes < fsyncCountBulkTargetBytes {
 		for i := 0; i < fsyncCountBatchSize; i++ {
@@ -41,7 +41,7 @@ func TestAllowReadsFsyncCountAfter100MBBulkLoad(t *testing.T) {
 		projectedBytes += fsyncCountEstimatedDiskBytes(fsyncCountBatchSize, fsyncCountKeyLen, fsyncCountValLen)
 	}
 
-	metricsBatch := db.NewBatch()
+	metricsBatch := db.sess().NewBatch()
 	_, before, err := metricsBatch.CommitGetMetrics(false)
 	metricsBatch.Close()
 	if err != nil {
@@ -53,7 +53,7 @@ func TestAllowReadsFsyncCountAfter100MBBulkLoad(t *testing.T) {
 
 	db.AllowReads()
 
-	metricsBatch = db.NewBatch()
+	metricsBatch = db.sess().NewBatch()
 	_, m, err := metricsBatch.CommitGetMetrics(false)
 	metricsBatch.Close()
 	if err != nil {
@@ -83,7 +83,7 @@ func TestAllowReadsFsyncCountAfter100MBBulkLoad(t *testing.T) {
 	if m.TotalFsyncs != 5+m.FlexTreePagesGrowths {
 		t.Fatalf("TotalFsyncs = %d, want %d; metrics: %s", m.TotalFsyncs, 5+m.FlexTreePagesGrowths, m)
 	}
-	if got := uint64(db.LenExact()); got != count {
+	if got := uint64(db.sess().LenExact()); got != count {
 		t.Fatalf("Len() = %d, want %d", got, count)
 	}
 }

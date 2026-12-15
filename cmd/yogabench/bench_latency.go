@@ -70,6 +70,8 @@ func runLatencySet(db *yogadb.FlexDB, cf *CommonFlags, p DatasetProfile, maxKey 
 		wg.Add(1)
 		go func(tid int) {
 			defer wg.Done()
+			ses := db.NewSessionPerGoro() // one per goroutine
+			defer ses.Close()
 			rng := rand.New(rand.NewSource(int64(tid) * 12345))
 			zipf := NewZipfian(rng, 0, maxKey)
 			keyBuf := make([]byte, p.KeyLen)
@@ -78,7 +80,7 @@ func runLatencySet(db *yogadb.FlexDB, cf *CommonFlags, p DatasetProfile, maxKey 
 			for i := int64(0); i < opsPerThread; i++ {
 				k := string(hexKeyBuf(keyBuf, zipf.Next(), p.KeyLen))
 				t0 := time.Now()
-				db.Put(k, val, 0)
+				ses.Put(k, val, 0)
 				us := time.Since(t0).Microseconds()
 				if us < int64(latencyBuckets) {
 					hist[us].Add(1)
@@ -114,6 +116,8 @@ func runLatencyGet(db *yogadb.FlexDB, cf *CommonFlags, p DatasetProfile, maxKey 
 		wg.Add(1)
 		go func(tid int) {
 			defer wg.Done()
+			ses := db.NewSessionPerGoro() // one per goroutine
+			defer ses.Close()
 			rng := rand.New(rand.NewSource(int64(tid) * 12345))
 			zipf := NewZipfian(rng, 0, maxKey)
 			keyBuf := make([]byte, p.KeyLen)
@@ -124,7 +128,7 @@ func runLatencyGet(db *yogadb.FlexDB, cf *CommonFlags, p DatasetProfile, maxKey 
 				for j := 0; j < (1 << 14); j++ {
 					k := string(hexKeyBuf(keyBuf, zipf.Next(), p.KeyLen))
 					t0 := time.Now()
-					db.Get(k)
+					ses.Get(k)
 					us := time.Since(t0).Microseconds()
 					if us < int64(latencyBuckets) {
 						hist[us].Add(1)

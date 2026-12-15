@@ -73,7 +73,7 @@ func Test016_linz(t *testing.T) {
 		//vv("i=%v, jnode=%v, about to Read", i, jnode)
 
 		begtmRead := time.Now()
-		val, found, _, _, gerr := readers[jnode].db.Get(skey)
+		val, found, _, _, gerr := readers[jnode].db.sess().Get(skey)
 		panicOn(gerr)
 		endtmRead := time.Now()
 
@@ -148,9 +148,9 @@ func Test016_linz(t *testing.T) {
 		// pick a writer, key, and value.
 		w := 0
 		key := "a"
-		_, err := readers[w].db.Put(key, v, 0)
+		_, err := readers[w].db.sess().Put(key, v, 0)
 		panicOn(err)
-		err = readers[w].db.Sync()
+		err = readers[w].db.sess().Sync()
 		panicOn(err)
 		vv("back from db.Sync after Put of key '%v' -> '%v' value", key, string(v))
 

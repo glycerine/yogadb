@@ -15,7 +15,7 @@ import (
 func TestSyncDoesNotStopReaders(t *testing.T) {
 	db, _ := openTestDB(t, &Config{DisableBackgroundFlush: true})
 	const n = 20_000
-	b := db.NewBatch()
+	b := db.sess().NewBatch()
 	for i := 0; i < n; i++ {
 		panicOn(b.Set(fmt.Sprintf("k%06d", i), []byte("v"), 0))
 	}
@@ -33,7 +33,7 @@ func TestSyncDoesNotStopReaders(t *testing.T) {
 	defer func() { testHookBetweenChunks = nil }()
 
 	synced := make(chan error, 1)
-	go func() { synced <- db.Sync() }()
+	go func() { synced <- db.sess().Sync() }()
 	select {
 	case <-between:
 	case err := <-synced:
@@ -44,12 +44,12 @@ func TestSyncDoesNotStopReaders(t *testing.T) {
 
 	read := make(chan error, 1)
 	go func() {
-		v, ok, _, _, err := db.Get("k012345")
+		v, ok, _, _, err := db.sess().Get("k012345")
 		if err == nil && (!ok || string(v) != "v") {
 			err = fmt.Errorf("a Get during Sync read %q %v", v, ok)
 		}
 		if err == nil {
-			err = db.View(func(ro *ReadOnlyTx) error {
+			err = db.sess().View(func(ro *ReadOnlyTx) error {
 				cnt := 0
 				ro.Ascend("", func(string, []byte, uint64, HLC) bool { cnt++; return true })
 				if cnt != n {
@@ -86,7 +86,7 @@ func TestFlushPageWritesDoNotStopReaders(t *testing.T) {
 	db, _ := openTestDB(t, &Config{DisableBackgroundFlush: true})
 	const n = 5_000
 	put := func(v string) {
-		b := db.NewBatch()
+		b := db.sess().NewBatch()
 		for i := 0; i < n; i++ {
 			panicOn(b.Set(fmt.Sprintf("k%06d", i), []byte(v), 0))
 		}
@@ -94,7 +94,7 @@ func TestFlushPageWritesDoNotStopReaders(t *testing.T) {
 		panicOn(err)
 	}
 	put("v1")
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	put("v2") // same size: the pages are written in place
 	held, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
@@ -106,7 +106,7 @@ func TestFlushPageWritesDoNotStopReaders(t *testing.T) {
 	}
 	defer func() { testHookPageWritten = nil }()
 	synced := make(chan error, 1)
-	go func() { synced <- db.Sync() }()
+	go func() { synced <- db.sess().Sync() }()
 	select {
 	case <-held:
 	case err := <-synced:
@@ -114,12 +114,12 @@ func TestFlushPageWritesDoNotStopReaders(t *testing.T) {
 	}
 	read := make(chan error, 1)
 	go func() {
-		v, ok, _, _, err := db.Get("k000123")
+		v, ok, _, _, err := db.sess().Get("k000123")
 		if err == nil && (!ok || string(v) != "v2") {
 			err = fmt.Errorf("a Get during the page writes read %q %v", v, ok)
 		}
 		if err == nil {
-			err = db.View(func(ro *ReadOnlyTx) error {
+			err = db.sess().View(func(ro *ReadOnlyTx) error {
 				cnt := 0
 				ro.Ascend("", func(_ string, v []byte, _ uint64, _ HLC) bool {
 					if string(v) == "v2" {
@@ -159,7 +159,7 @@ func TestFlushBlockWriteDoesNotStopReaders(t *testing.T) {
 	val := bytes.Repeat([]byte("v"), 60)
 	key := func(i int) string { return fmt.Sprintf("k%06d", i) }
 	put := func(odd int) {
-		b := db.NewBatch()
+		b := db.sess().NewBatch()
 		for i := odd; i < 2*n; i += 2 {
 			panicOn(b.Set(key(i), val, 0))
 		}
@@ -167,7 +167,7 @@ func TestFlushBlockWriteDoesNotStopReaders(t *testing.T) {
 		panicOn(err)
 	}
 	put(0)
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	put(1)
 	held, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
@@ -179,7 +179,7 @@ func TestFlushBlockWriteDoesNotStopReaders(t *testing.T) {
 	}
 	defer func() { testHookPendingWrite = nil }()
 	synced := make(chan error, 1)
-	go func() { synced <- db.Sync() }()
+	go func() { synced <- db.sess().Sync() }()
 	select {
 	case <-held:
 	case err := <-synced:
@@ -192,7 +192,7 @@ func TestFlushBlockWriteDoesNotStopReaders(t *testing.T) {
 	go func() {
 		var err error
 		for i := 0; i < 2*n && err == nil; i += 2 {
-			v, ok, _, _, gerr := db.Get(key(i))
+			v, ok, _, _, gerr := db.sess().Get(key(i))
 			if gerr == nil && (!ok || !bytes.Equal(v, val)) {
 				gerr = fmt.Errorf("a Get of %q during the block write read %q %v", key(i), v, ok)
 			}
@@ -200,7 +200,7 @@ func TestFlushBlockWriteDoesNotStopReaders(t *testing.T) {
 		}
 		if err == nil {
 			evictCleanIntervals(db)
-			err = db.View(func(ro *ReadOnlyTx) error {
+			err = db.sess().View(func(ro *ReadOnlyTx) error {
 				cnt := 0
 				ro.Ascend("", func(_ string, v []byte, _ uint64, _ HLC) bool {
 					if bytes.Equal(v, val) {
@@ -266,7 +266,7 @@ func TestFlushLogSyncDoesNotStopReaders(t *testing.T) {
 	val := bytes.Repeat([]byte("w"), 40)
 	key := func(i int) string { return fmt.Sprintf("k%06d", i) }
 	put := func(odd int) {
-		b := db.NewBatch()
+		b := db.sess().NewBatch()
 		for i := odd; i < 2*n; i += 2 {
 			panicOn(b.Set(key(i), val, 0))
 		}
@@ -274,7 +274,7 @@ func TestFlushLogSyncDoesNotStopReaders(t *testing.T) {
 		panicOn(err)
 	}
 	put(0)
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	put(1)
 	held, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
@@ -286,7 +286,7 @@ func TestFlushLogSyncDoesNotStopReaders(t *testing.T) {
 	}
 	defer func() { testHookDeferredSync = nil }()
 	synced := make(chan error, 1)
-	go func() { synced <- db.Sync() }()
+	go func() { synced <- db.sess().Sync() }()
 	select {
 	case <-held:
 	case err := <-synced:
@@ -296,14 +296,14 @@ func TestFlushLogSyncDoesNotStopReaders(t *testing.T) {
 	go func() {
 		var err error
 		for i := 0; i < 2*n && err == nil; i += 7 {
-			v, ok, _, _, gerr := db.Get(key(i))
+			v, ok, _, _, gerr := db.sess().Get(key(i))
 			if gerr == nil && (!ok || !bytes.Equal(v, val)) {
 				gerr = fmt.Errorf("a Get of %q during the log sync read %q %v", key(i), v, ok)
 			}
 			err = gerr
 		}
 		if err == nil {
-			err = db.View(func(ro *ReadOnlyTx) error {
+			err = db.sess().View(func(ro *ReadOnlyTx) error {
 				cnt := 0
 				ro.Ascend("", func(string, []byte, uint64, HLC) bool {
 					cnt++

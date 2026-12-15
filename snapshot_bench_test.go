@@ -39,7 +39,7 @@ func benchmarkSnapshotThroughput(b *testing.B, keyCount int) {
 				}
 				defer db.Close()
 				for chunk := range slices.Chunk(keys, 8192) {
-					batch := db.NewBatch()
+					batch := db.sess().NewBatch()
 					for _, key := range chunk {
 						if err := batch.Set(key, values[0], 0); err != nil {
 							b.Fatal(err)
@@ -51,7 +51,7 @@ func benchmarkSnapshotThroughput(b *testing.B, keyCount int) {
 				}
 				db.AllowReads()
 				if mode == "Snapshot" {
-					if _, err := db.BeginSnapshot(); err != nil {
+					if _, err := db.sess().BeginSnapshot(); err != nil {
 						b.Fatal(err)
 					}
 				}
@@ -62,7 +62,7 @@ func benchmarkSnapshotThroughput(b *testing.B, keyCount int) {
 				if op == "Read" {
 					for b.Loop() {
 						key := keys[i%keyCount]
-						if _, found, _, _, err := db.Get(key); err != nil || !found {
+						if _, found, _, _, err := db.sess().Get(key); err != nil || !found {
 							b.Fatalf("Get(%q): found=%t, err=%v", key, found, err)
 						}
 						i++
@@ -71,7 +71,7 @@ func benchmarkSnapshotThroughput(b *testing.B, keyCount int) {
 					for b.Loop() {
 						key := keys[i%keyCount]
 						// Change the value on each pass over the key set.
-						if _, err := db.Put(key, values[1-(i/keyCount)%2], 0); err != nil {
+						if _, err := db.sess().Put(key, values[1-(i/keyCount)%2], 0); err != nil {
 							b.Fatal(err)
 						}
 						i++

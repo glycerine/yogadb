@@ -58,10 +58,10 @@ func TestReaderIndexFollowsTree(t *testing.T) {
 	for round := 0; round < 10; round++ {
 		for i := 0; i < 4000; i++ {
 			k := fmt.Sprintf("k%06d", rng.Intn(20000)+round*4000)
-			_, err := db.Put(k, []byte("v"), 0)
+			_, err := db.sess().Put(k, []byte("v"), 0)
 			panicOn(err)
 		}
-		panicOn(db.Sync())
+		panicOn(db.sess().Sync())
 		checkReaderIndex(t, db, probes)
 	}
 	if n := db.ridxPub.Load().ix.Len(); n < 100 {
@@ -72,9 +72,9 @@ func TestReaderIndexFollowsTree(t *testing.T) {
 	panicOn(err)
 	defer db.Close()
 	db.AllowReads()
-	_, err = db.Put("k000001", []byte("w"), 0)
+	_, err = db.sess().Put("k000001", []byte("w"), 0)
 	panicOn(err)
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	checkReaderIndex(t, db, probes)
 }
 
@@ -93,10 +93,10 @@ func TestLowerHitAcrossSplit(t *testing.T) {
 			db.AllowReads()
 			pad := string(make([]byte, 200))
 			for i := 0; i < 200; i++ {
-				_, err := db.Put(fmt.Sprintf("k%04d0", i), []byte(fmt.Sprintf("v%d%s", i, pad)), 0)
+				_, err := db.sess().Put(fmt.Sprintf("k%04d0", i), []byte(fmt.Sprintf("v%d%s", i, pad)), 0)
 				panicOn(err)
 			}
-			panicOn(db.Sync())
+			panicOn(db.sess().Sync())
 			const key = "k01990"
 			if _, ok, handled := db.lowerHit(key); !ok || !handled {
 				t.Fatalf("lowerHit(%s) before the split: ok %v handled %v", key, ok, handled)
@@ -128,10 +128,10 @@ func TestLowerHitAcrossSplit(t *testing.T) {
 			<-found
 			// Split the interval: new keys among its rows.
 			for i := 0; i < 200; i++ {
-				_, err := db.Put(fmt.Sprintf("k%04d5", i), []byte("w"+pad), 0)
+				_, err := db.sess().Put(fmt.Sprintf("k%04d5", i), []byte("w"+pad), 0)
 				panicOn(err)
 			}
-			panicOn(db.Sync())
+			panicOn(db.sess().Sync())
 			select {
 			case <-done:
 			case <-time.After(10 * time.Second):
@@ -158,10 +158,10 @@ func TestLowerHitRacesFlushes(t *testing.T) {
 	db.AllowReads()
 	const n = 3000
 	for i := 0; i < n; i++ {
-		_, err := db.Put(fmt.Sprintf("k%05d0", i), []byte(fmt.Sprintf("v%d", i)), 0)
+		_, err := db.sess().Put(fmt.Sprintf("k%05d0", i), []byte(fmt.Sprintf("v%d", i)), 0)
 		panicOn(err)
 	}
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	stop := make(chan struct{})
 	errs := make(chan error, 4)
 	hits := make([]int, 4)
@@ -192,10 +192,10 @@ func TestLowerHitRacesFlushes(t *testing.T) {
 	rng := rand.New(rand.NewSource(9))
 	for round := 0; round < 30; round++ {
 		for i := 0; i < 1000; i++ {
-			_, err := db.Put(fmt.Sprintf("k%05d%d", rng.Intn(n+500), 1+rng.Intn(9)), []byte("w"), 0)
+			_, err := db.sess().Put(fmt.Sprintf("k%05d%d", rng.Intn(n+500), 1+rng.Intn(9)), []byte("w"), 0)
 			panicOn(err)
 		}
-		panicOn(db.Sync())
+		panicOn(db.sess().Sync())
 	}
 	close(stop)
 	for r := 0; r < 4; r++ {
@@ -221,10 +221,10 @@ func TestLockFreeScanAcrossSplit(t *testing.T) {
 			db.AllowReads()
 			pad := string(make([]byte, 200))
 			for i := 0; i < 200; i++ {
-				_, err := db.Put(fmt.Sprintf("k%04d0", i), []byte(fmt.Sprintf("v%d%s", i, pad)), 0)
+				_, err := db.sess().Put(fmt.Sprintf("k%04d0", i), []byte(fmt.Sprintf("v%d%s", i, pad)), 0)
 				panicOn(err)
 			}
-			panicOn(db.Sync())
+			panicOn(db.sess().Sync())
 			before := db.ridxPub.Load().ix.Len()
 
 			found, ready, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
@@ -258,10 +258,10 @@ func TestLockFreeScanAcrossSplit(t *testing.T) {
 			<-found
 			// Split the interval: new keys among its rows.
 			for i := 0; i < 200; i++ {
-				_, err := db.Put(fmt.Sprintf("k%04d5", i), []byte("w"+pad), 0)
+				_, err := db.sess().Put(fmt.Sprintf("k%04d5", i), []byte("w"+pad), 0)
 				panicOn(err)
 			}
-			panicOn(db.Sync())
+			panicOn(db.sess().Sync())
 			select {
 			case <-done:
 			case <-time.After(10 * time.Second):
@@ -298,10 +298,10 @@ func TestLockFreeStepAcrossSplit(t *testing.T) {
 	db.AllowReads()
 	pad := string(make([]byte, 200))
 	for i := 0; i < 200; i++ {
-		_, err := db.Put(fmt.Sprintf("k%04d0", i), []byte(fmt.Sprintf("v%d%s", i, pad)), 0)
+		_, err := db.sess().Put(fmt.Sprintf("k%04d0", i), []byte(fmt.Sprintf("v%d%s", i, pad)), 0)
 		panicOn(err)
 	}
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	before := db.ridxPub.Load().ix.Len()
 	if before < 2 {
 		t.Fatalf("%d anchors: the test needs an interval to step to", before)
@@ -338,10 +338,10 @@ func TestLockFreeStepAcrossSplit(t *testing.T) {
 	<-found
 	// Split the second interval only: new keys among its rows.
 	for i := 70; i < 200; i++ {
-		_, err := db.Put(fmt.Sprintf("k%04d5", i), []byte("w"+pad), 0)
+		_, err := db.sess().Put(fmt.Sprintf("k%04d5", i), []byte("w"+pad), 0)
 		panicOn(err)
 	}
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	select {
 	case <-done:
 	case <-time.After(10 * time.Second):

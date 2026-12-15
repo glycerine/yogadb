@@ -14,7 +14,7 @@ func loadBatchForMergeTest(t *testing.T, db *FlexDB, records ...struct {
 	delete bool
 }) {
 	t.Helper()
-	b := db.NewBatch()
+	b := db.sess().NewBatch()
 	defer b.Close()
 	for _, rec := range records {
 		if rec.delete {
@@ -38,7 +38,7 @@ func mergeTestFutureSeed(deltaLC int64) HLC {
 func mustPutWithHLCSeed(t *testing.T, db *FlexDB, seed HLC, key, value string) HLC {
 	t.Helper()
 	db.hlc.ReceiveMessageWithHLC(seed)
-	hlc, err := db.Put(key, []byte(value), 0)
+	hlc, err := db.sess().Put(key, []byte(value), 0)
 	if err != nil {
 		t.Fatalf("Put(%q, %q): %v", key, value, err)
 	}
@@ -48,7 +48,7 @@ func mustPutWithHLCSeed(t *testing.T, db *FlexDB, seed HLC, key, value string) H
 func mustDeleteWithHLCSeed(t *testing.T, db *FlexDB, seed HLC, key string) HLC {
 	t.Helper()
 	db.hlc.ReceiveMessageWithHLC(seed)
-	if err := db.Delete(key); err != nil {
+	if err := db.sess().Delete(key); err != nil {
 		t.Fatalf("Delete(%q): %v", key, err)
 	}
 	return db.hlc.Aload()
@@ -84,7 +84,7 @@ func TestMergeFromDatabaseHigherHLCAndTombstoneWins(t *testing.T) {
 			delete bool
 		}{"c", "dst-c", false},
 	)
-	if err := dst.Sync(); err != nil {
+	if err := dst.sess().Sync(); err != nil {
 		t.Fatal(err)
 	}
 	dst.AllowReads()
@@ -98,12 +98,12 @@ func TestMergeFromDatabaseHigherHLCAndTombstoneWins(t *testing.T) {
 	mustPut(t, src, "b", "src-b")
 	mustPut(t, src, "d", "src-d")
 	mustDelete(t, src, "c")
-	if err := src.Sync(); err != nil {
+	if err := src.sess().Sync(); err != nil {
 		t.Fatal(err)
 	}
 	defer src.Close()
 
-	stats, err := dst.MergeFrom(src)
+	stats, err := dst.sess().MergeFrom(src)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +115,7 @@ func TestMergeFromDatabaseHigherHLCAndTombstoneWins(t *testing.T) {
 	mustGet(t, dst, "b", "src-b")
 	mustNotGet(t, dst, "c")
 	mustGet(t, dst, "d", "src-d")
-	if got := dst.LenExact(); got != 3 {
+	if got := dst.sess().LenExact(); got != 3 {
 		t.Fatalf("Len() = %d, want 3", got)
 	}
 	mustCheckIntegrity(t, dst)
@@ -151,7 +151,7 @@ func TestMergeFromEqualHLCDefaultSourceWins(t *testing.T) {
 		t.Fatalf("test setup expected equal HLCs: dst=%d src=%d", dstHLC, srcHLC)
 	}
 
-	if _, err := dst.MergeFrom(src); err != nil {
+	if _, err := dst.sess().MergeFrom(src); err != nil {
 		t.Fatal(err)
 	}
 	mustGet(t, dst, "same", "source")
@@ -188,7 +188,7 @@ func TestMergeFromEqualHLCTiesToDestinationOption(t *testing.T) {
 		t.Fatalf("test setup expected equal HLCs: dst=%d src=%d", dstHLC, srcHLC)
 	}
 
-	if _, err := dst.MergeFromWithOptions(src, MergeOptions{TiesToDestination: true}); err != nil {
+	if _, err := dst.sess().MergeFromWithOptions(src, MergeOptions{TiesToDestination: true}); err != nil {
 		t.Fatal(err)
 	}
 	mustGet(t, dst, "same", "dest")
@@ -225,7 +225,7 @@ func TestMergeFromTombstoneUsesHLCNotSourceRole(t *testing.T) {
 	if tombHLC >= valueHLC {
 		t.Fatalf("test setup expected source tombstone older than destination value: tomb=%d value=%d", tombHLC, valueHLC)
 	}
-	if _, err := dst.MergeFrom(src); err != nil {
+	if _, err := dst.sess().MergeFrom(src); err != nil {
 		t.Fatal(err)
 	}
 	mustGet(t, dst, "same", "newer-dest")
@@ -235,7 +235,7 @@ func TestMergeFromTombstoneUsesHLCNotSourceRole(t *testing.T) {
 	if newerTombHLC <= valueHLC {
 		t.Fatalf("test setup expected source tombstone newer than destination value: tomb=%d value=%d", newerTombHLC, valueHLC)
 	}
-	if _, err := dst.MergeFrom(src); err != nil {
+	if _, err := dst.sess().MergeFrom(src); err != nil {
 		t.Fatal(err)
 	}
 	mustNotGet(t, dst, "same")
@@ -255,7 +255,7 @@ func TestMergeFromDatabaseReusesUntouchedDestinationExtents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b := dst.NewBatch()
+	b := dst.sess().NewBatch()
 	for i := 0; i < 2000; i++ {
 		key := fmt.Sprintf("k%05d", i)
 		if err := b.Set(key, []byte("dst-"+key), 0); err != nil {
@@ -266,7 +266,7 @@ func TestMergeFromDatabaseReusesUntouchedDestinationExtents(t *testing.T) {
 		t.Fatal(err)
 	}
 	b.Close()
-	if err := dst.Sync(); err != nil {
+	if err := dst.sess().Sync(); err != nil {
 		t.Fatal(err)
 	}
 	dst.AllowReads()
@@ -278,12 +278,12 @@ func TestMergeFromDatabaseReusesUntouchedDestinationExtents(t *testing.T) {
 	}
 	src.AllowReads()
 	mustPut(t, src, "k01000", "src-k01000")
-	if err := src.Sync(); err != nil {
+	if err := src.sess().Sync(); err != nil {
 		t.Fatal(err)
 	}
 	defer src.Close()
 
-	stats, err := dst.MergeFrom(src)
+	stats, err := dst.sess().MergeFrom(src)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -324,19 +324,19 @@ func TestMergeFromDatabaseCopiesSourceVLOGValues(t *testing.T) {
 	for i := range large {
 		large[i] = byte('A' + i%23)
 	}
-	if _, err := src.Put("large", large, 99); err != nil {
+	if _, err := src.sess().Put("large", large, 99); err != nil {
 		t.Fatal(err)
 	}
-	if err := src.Sync(); err != nil {
+	if err := src.sess().Sync(); err != nil {
 		t.Fatal(err)
 	}
 
-	if _, err := dst.MergeFrom(src); err != nil {
+	if _, err := dst.sess().MergeFrom(src); err != nil {
 		t.Fatal(err)
 	}
 	src.Close()
 
-	got, found, vtyp, _, err := dst.Get("large")
+	got, found, vtyp, _, err := dst.sess().Get("large")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -359,23 +359,23 @@ func TestMergeFromDatabaseCopiesSourceVLOGValues(t *testing.T) {
 func TestMergeFromReusesTreeSlots(t *testing.T) {
 	dst, _ := openTestDB(t, &Config{DisableBackgroundFlush: true})
 	for i := 0; i < 20000; i++ {
-		if _, err := dst.Put(fmt.Sprintf("k%06d", i), []byte("valuevaluevalue"), 0); err != nil {
+		if _, err := dst.sess().Put(fmt.Sprintf("k%06d", i), []byte("valuevaluevalue"), 0); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := dst.Sync(); err != nil {
+	if err := dst.sess().Sync(); err != nil {
 		t.Fatal(err)
 	}
 	var slots []int64
 	for round := 0; round < 5; round++ {
 		src, _ := openTestDB(t, &Config{DisableBackgroundFlush: true})
-		if _, err := src.Put(fmt.Sprintf("s%06d", round), []byte("x"), 0); err != nil {
+		if _, err := src.sess().Put(fmt.Sprintf("s%06d", round), []byte("x"), 0); err != nil {
 			t.Fatal(err)
 		}
-		if err := src.Sync(); err != nil {
+		if err := src.sess().Sync(); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := dst.MergeFrom(src); err != nil {
+		if _, err := dst.sess().MergeFrom(src); err != nil {
 			t.Fatal(err)
 		}
 		src.Close()
@@ -396,7 +396,7 @@ func TestMergeFromReusesTreeSlots(t *testing.T) {
 	// And the tree is what it should be.
 	for i := 0; i < 20000; i += 997 {
 		k := fmt.Sprintf("k%06d", i)
-		v, found, _, _, err := dst.Get(k)
+		v, found, _, _, err := dst.sess().Get(k)
 		if err != nil || !found || string(v) != "valuevaluevalue" {
 			t.Fatalf("Get(%q) = %q, %v, %v", k, v, found, err)
 		}
@@ -432,11 +432,11 @@ func TestRecovery_CrashInsideMergeCheckpoint(t *testing.T) {
 			// slots among its pages for the last one to use.
 			for gen := 0; gen < 4; gen++ {
 				for i := gen; i < n; i += 3 {
-					if _, err := dst.Put(fmt.Sprintf("k%06d", i), val(i, gen), 0); err != nil {
+					if _, err := dst.sess().Put(fmt.Sprintf("k%06d", i), val(i, gen), 0); err != nil {
 						t.Fatal(err)
 					}
 				}
-				if err := dst.Sync(); err != nil {
+				if err := dst.sess().Sync(); err != nil {
 					t.Fatal(err)
 				}
 				src, err := OpenFlexDB(fmt.Sprintf("%s%d", srcDir, gen), cfg())
@@ -444,13 +444,13 @@ func TestRecovery_CrashInsideMergeCheckpoint(t *testing.T) {
 					t.Fatal(err)
 				}
 				src.AllowReads()
-				if _, err := src.Put(fmt.Sprintf("early%06d", gen), []byte("e"), 0); err != nil {
+				if _, err := src.sess().Put(fmt.Sprintf("early%06d", gen), []byte("e"), 0); err != nil {
 					t.Fatal(err)
 				}
-				if err := src.Sync(); err != nil {
+				if err := src.sess().Sync(); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := dst.MergeFrom(src); err != nil {
+				if _, err := dst.sess().MergeFrom(src); err != nil {
 					t.Fatal(err)
 				}
 				src.Close()
@@ -461,7 +461,7 @@ func TestRecovery_CrashInsideMergeCheckpoint(t *testing.T) {
 			// What the destination holds now.
 			it := func(db *FlexDB) map[string]string {
 				m := map[string]string{}
-				err := db.View(func(ro *ReadOnlyTx) error {
+				err := db.sess().View(func(ro *ReadOnlyTx) error {
 					ro.Ascend("", func(key string, value []byte, vtyp uint64, hlc HLC) bool {
 						m[key] = string(value)
 						return true
@@ -484,11 +484,11 @@ func TestRecovery_CrashInsideMergeCheckpoint(t *testing.T) {
 			}
 			src.AllowReads()
 			for i := 0; i < n; i += 2 {
-				if _, err := src.Put(fmt.Sprintf("k%06d", i), []byte("from-the-source"), 0); err != nil {
+				if _, err := src.sess().Put(fmt.Sprintf("k%06d", i), []byte("from-the-source"), 0); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if err := src.Sync(); err != nil {
+			if err := src.sess().Sync(); err != nil {
 				t.Fatal(err)
 			}
 			wasFree := map[int64]bool{}
@@ -500,7 +500,7 @@ func TestRecovery_CrashInsideMergeCheckpoint(t *testing.T) {
 			testHookSyncCoWBeforeCommit = func() {
 				crashed = fs.CrashClone(vfs.CrashCloneCfg{UnsyncedDataPercent: 0})
 			}
-			_, err = dst.MergeFrom(src)
+			_, err = dst.sess().MergeFrom(src)
 			testHookSyncCoWBeforeCommit = nil
 			if err != nil {
 				t.Fatal(err)

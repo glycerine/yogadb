@@ -23,7 +23,7 @@ func TestVacuumVLOG_ThenVacuumKV(t *testing.T) {
 	// The VLOG threshold is 64 bytes, so use the key itself as
 	// the value (keys are ~10 bytes, but we pad the value to >64).
 	nKeys := 5000
-	batch := db.NewBatch()
+	batch := db.sess().NewBatch()
 	for i := 0; i < nKeys; i++ {
 		key := fmt.Sprintf("loadkey_%06d", i)
 		// Value > 64 bytes to force VLOG usage for some entries.
@@ -42,14 +42,14 @@ func TestVacuumVLOG_ThenVacuumKV(t *testing.T) {
 		t.Fatalf("batch.Commit final: %v", err)
 	}
 	batch.Close()
-	db.Sync()
+	db.sess().Sync()
 	db.Close()
 
 	// Reopen (recovery path).
 	db2 := openTestDBAt(fs, t, dir, cfg)
 
 	// VacuumVLOG rewrites intervals with updated VPtrs in slotted page format.
-	stats, err := db2.VacuumVLOG()
+	stats, err := db2.sess().VacuumVLOG()
 	if err != nil {
 		t.Fatalf("VacuumVLOG: %v", err)
 	}
@@ -57,7 +57,7 @@ func TestVacuumVLOG_ThenVacuumKV(t *testing.T) {
 
 	// VacuumKV compacts KV.SLOT_BLOCKS. This calls rebuildAnchorsFromTags
 	// which reads the first key from slotted page extents.
-	stats2, err := db2.VacuumKV()
+	stats2, err := db2.sess().VacuumKV()
 	if err != nil {
 		t.Fatalf("VacuumKV: %v", err)
 	}
@@ -86,11 +86,11 @@ func TestVacuumVLOGCrashBeforeRenameKeepsOldVLOGReadable(t *testing.T) {
 	liveVal := "live-" + makeTestValue(bigLen(256))
 	mustPut(t, db, "a-dead", deadVal)
 	mustPut(t, db, "b-live", liveVal)
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatalf("initial Sync: %v", err)
 	}
 	mustDelete(t, db, "a-dead")
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatalf("delete Sync: %v", err)
 	}
 
@@ -98,7 +98,7 @@ func TestVacuumVLOGCrashBeforeRenameKeepsOldVLOGReadable(t *testing.T) {
 	testHookVacuumVLOGAfterFlexSpaceSyncBeforeRename = func(*FlexDB) error {
 		return crashErr
 	}
-	stats, err := db.VacuumVLOG()
+	stats, err := db.sess().VacuumVLOG()
 	testHookVacuumVLOGAfterFlexSpaceSyncBeforeRename = nil
 	if !errors.Is(err, crashErr) {
 		t.Fatalf("VacuumVLOG err=%v, want crash hook error; stats=%v", err, stats)
@@ -161,11 +161,11 @@ func TestVacuumPreservesVtypMetadata(t *testing.T) {
 		if rec.viaBatch {
 			continue
 		}
-		if _, err := db.Put(rec.key, rec.value, rec.vtyp); err != nil {
+		if _, err := db.sess().Put(rec.key, rec.value, rec.vtyp); err != nil {
 			t.Fatalf("Put(%q): %v", rec.key, err)
 		}
 	}
-	batch := db.NewBatch()
+	batch := db.sess().NewBatch()
 	for _, rec := range records {
 		if !rec.viaBatch {
 			continue
@@ -177,36 +177,36 @@ func TestVacuumPreservesVtypMetadata(t *testing.T) {
 	if _, err := batch.Commit(false); err != nil {
 		t.Fatalf("initial Batch.Commit: %v", err)
 	}
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatalf("initial Sync: %v", err)
 	}
 
 	records[1].value = bytes.Repeat([]byte{'Q'}, 65)
 	records[1].vtyp = 0x5555666677778888
-	if _, err := db.Put(records[1].key, records[1].value, records[1].vtyp); err != nil {
+	if _, err := db.sess().Put(records[1].key, records[1].value, records[1].vtyp); err != nil {
 		t.Fatalf("overwrite Put(%q): %v", records[1].key, err)
 	}
 	records[3].value = bytes.Repeat([]byte{'C'}, 65)
 	records[3].vtyp = 0x6666777788889999
-	batch = db.NewBatch()
+	batch = db.sess().NewBatch()
 	if err := batch.Set(records[3].key, records[3].value, records[3].vtyp); err != nil {
 		t.Fatalf("overwrite Batch.Set(%q): %v", records[3].key, err)
 	}
 	if _, err := batch.Commit(false); err != nil {
 		t.Fatalf("overwrite Batch.Commit: %v", err)
 	}
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatalf("overwrite Sync: %v", err)
 	}
 
 	assertDBVtypFuzzRecords(t, db, records, "before vacuum")
 
-	if _, err := db.VacuumVLOG(); err != nil {
+	if _, err := db.sess().VacuumVLOG(); err != nil {
 		t.Fatalf("VacuumVLOG: %v", err)
 	}
 	assertDBVtypFuzzRecords(t, db, records, "after VacuumVLOG")
 
-	if _, err := db.VacuumKV(); err != nil {
+	if _, err := db.sess().VacuumKV(); err != nil {
 		t.Fatalf("VacuumKV: %v", err)
 	}
 	assertDBVtypFuzzRecords(t, db, records, "after VacuumKV")

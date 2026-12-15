@@ -20,7 +20,7 @@ func TestShortScansDoNotAllocateReadahead(t *testing.T) {
 	const n = 50000
 	key := func(i int) string { return fmt.Sprintf("k%08d", i) }
 	for i := 0; i < n; i += 1000 {
-		b := db.NewBatch()
+		b := db.sess().NewBatch()
 		for j := i; j < i+1000; j++ {
 			panicOn(b.Set(key(j), repeatTail64(rng, 256), 0))
 		}
@@ -28,10 +28,10 @@ func TestShortScansDoNotAllocateReadahead(t *testing.T) {
 		panicOn(err)
 		b.Close()
 	}
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	query := func() int {
 		start := rng.Intn(n - 100)
-		tx := db.BeginView()
+		tx := db.sess().BeginView()
 		it := tx.NewIter()
 		got := 0
 		var buf []byte

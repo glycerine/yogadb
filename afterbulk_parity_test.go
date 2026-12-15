@@ -33,28 +33,28 @@ func TestAfterBulkLoadParityWithNormalLoad(t *testing.T) {
 			db.AllowReads() // normal online mode for the load
 		}
 		t0 := time.Now()
-		b := db.NewBatch()
+		b := db.sess().NewBatch()
 		for i, k := range keys {
 			panicOn(b.SetBytes(k, k, 0))
 			if (i+1)%10000 == 0 {
 				_, err := b.Commit(false)
 				panicOn(err)
-				b = db.NewBatch()
+				b = db.sess().NewBatch()
 			}
 		}
 		_, err = b.Commit(false)
 		panicOn(err)
-		panicOn(db.Sync())
+		panicOn(db.sess().Sync())
 		db.AllowReads()
 		if !db.mt.empty.Load() || db.mt.bulk.count != 0 {
 			t.Fatalf("%s: bulk state not cleared after AllowReads", label)
 		}
-		r.liveAfterLoad = db.SessionMetrics().KVBlocksTotalLiveBytes
+		r.liveAfterLoad = db.sess().MetricsSinceOpen().KVBlocksTotalLiveBytes
 		t.Logf("%s load %v", label, time.Since(t0))
 
 		t0 = time.Now()
 		for _, k := range keys {
-			v, found, _, _, err := db.Get(string(k))
+			v, found, _, _, err := db.sess().Get(string(k))
 			panicOn(err)
 			if !found || string(v) != string(k) {
 				t.Fatalf("%s: bad get %q", label, k)
@@ -64,30 +64,30 @@ func TestAfterBulkLoadParityWithNormalLoad(t *testing.T) {
 
 		t0 = time.Now()
 		for i, k := range newKeys {
-			_, err := db.Put(string(k), k, 0)
+			_, err := db.sess().Put(string(k), k, 0)
 			panicOn(err)
 			if (i+1)%10000 == 0 {
-				panicOn(db.Sync())
+				panicOn(db.sess().Sync())
 			}
 		}
 		for i := range keys {
-			_, err := db.Put(string(keys[i]), newKeys[i], 0)
+			_, err := db.sess().Put(string(keys[i]), newKeys[i], 0)
 			panicOn(err)
 			if (i+1)%10000 == 0 {
-				panicOn(db.Sync())
+				panicOn(db.sess().Sync())
 			}
 		}
-		panicOn(db.Sync())
+		panicOn(db.sess().Sync())
 		t.Logf("%s puts+overwrites %v", label, time.Since(t0))
 
-		db.View(func(ro *ReadOnlyTx) error {
+		db.sess().View(func(ro *ReadOnlyTx) error {
 			ro.Ascend("", func(key string, value []byte, vtyp uint64, hlc HLC) bool {
 				r.count++
 				return true
 			})
 			return nil
 		})
-		m := db.SessionMetrics()
+		m := db.sess().MetricsSinceOpen()
 		r.liveEnd = m.KVBlocksTotalLiveBytes
 		r.ffEnd = db.ff.Size()
 		t.Logf("%s liveAfterLoad=%d liveEnd=%d ffEnd=%d count=%d", label, r.liveAfterLoad, r.liveEnd, r.ffEnd, r.count)

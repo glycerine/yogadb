@@ -21,7 +21,7 @@ func TestGetCacheMissDoesNotDecodeWholePage(t *testing.T) {
 	defer db.Close()
 
 	keys := generateBenchKeysNseed(1_000_000, 7)
-	b := db.NewBatch()
+	b := db.sess().NewBatch()
 	for _, k := range keys {
 		panicOn(b.SetBytes(k, k, 0))
 	}
@@ -39,7 +39,7 @@ func TestGetCacheMissDoesNotDecodeWholePage(t *testing.T) {
 	allocs := testing.AllocsPerRun(5000, func() {
 		k := keys[(i*7919)%len(keys)]
 		i++
-		v, found, _, _, err := db.Get(string(k))
+		v, found, _, _, err := db.sess().Get(string(k))
 		if err != nil || !found || string(v) != string(k) {
 			t.Fatalf("bad get %q: found=%v err=%v", k, found, err)
 		}
@@ -54,7 +54,7 @@ func TestGetCacheMissDoesNotDecodeWholePage(t *testing.T) {
 	// Absent keys must also be found absent without decoding.
 	absent := generateBenchKeysNseed(1000, 8)
 	for _, k := range absent {
-		_, found, _, _, err := db.Get(string(k) + "~absent")
+		_, found, _, _, err := db.sess().Get(string(k) + "~absent")
 		panicOn(err)
 		if found {
 			t.Fatalf("absent key found")
@@ -158,7 +158,7 @@ func TestGetInPlaceConcurrentWithFlush(t *testing.T) {
 	panicOn(err)
 	defer db.Close()
 	keys := generateBenchKeysNseed(300_000, 9)
-	b := db.NewBatch()
+	b := db.sess().NewBatch()
 	for _, k := range keys {
 		panicOn(b.SetBytes(k, k, 0))
 	}
@@ -178,7 +178,7 @@ func TestGetInPlaceConcurrentWithFlush(t *testing.T) {
 				default:
 				}
 				k := string(keys[(i*7919)%len(keys)])
-				v, found, _, _, err := db.Get(k)
+				v, found, _, _, err := db.sess().Get(k)
 				if err != nil || !found || (string(v) != k && string(v) != k+"!") {
 					errs <- fmt.Errorf("get %q: found=%v v=%q err=%v", k, found, v, err)
 					return
@@ -188,13 +188,13 @@ func TestGetInPlaceConcurrentWithFlush(t *testing.T) {
 	}
 	for i := 0; i < 20_000; i++ {
 		k := string(keys[(i*104729)%len(keys)])
-		_, err := db.Put(k, []byte(k+"!"), 0)
+		_, err := db.sess().Put(k, []byte(k+"!"), 0)
 		panicOn(err)
 		if i%2000 == 0 {
-			panicOn(db.Sync())
+			panicOn(db.sess().Sync())
 		}
 	}
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	close(done)
 	for r := 0; r < 4; r++ {
 		if err := <-errs; err != nil {

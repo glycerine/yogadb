@@ -28,7 +28,7 @@ func TestGetReadsAtItsSnapshot(t *testing.T) {
 	defer db.Close()
 	db.AllowReads()
 
-	_, err = db.Put("k", []byte("v0"), 0)
+	_, err = db.sess().Put("k", []byte("v0"), 0)
 	panicOn(err)
 
 	taken := make(chan struct{})
@@ -44,7 +44,7 @@ func TestGetReadsAtItsSnapshot(t *testing.T) {
 	}
 	got := make(chan res)
 	go func() {
-		val, found, _, _, err := db.Get("k")
+		val, found, _, _, err := db.sess().Get("k")
 		panicOn(err)
 		got <- res{val, found}
 	}()
@@ -52,7 +52,7 @@ func TestGetReadsAtItsSnapshot(t *testing.T) {
 	wrote := make(chan struct{})
 	go func() {
 		for i := 1; i <= 5; i++ {
-			_, err := db.Put("k", []byte(fmt.Sprintf("v%d", i)), 0)
+			_, err := db.sess().Put("k", []byte(fmt.Sprintf("v%d", i)), 0)
 			panicOn(err)
 		}
 		close(wrote)
@@ -65,7 +65,7 @@ func TestGetReadsAtItsSnapshot(t *testing.T) {
 		t.Fatalf("Get with its snapshot before the overwrites: got %q found=%v, want \"v0\"", r.val, r.found)
 	}
 	// A Get that starts now sees the last overwrite.
-	val, found, _, _, err := db.Get("k")
+	val, found, _, _, err := db.sess().Get("k")
 	panicOn(err)
 	if !found || string(val) != "v5" {
 		t.Fatalf("new Get: got %q found=%v, want \"v5\"", val, found)
@@ -84,10 +84,10 @@ func TestGetAfterRecoveryAtSnapshot(t *testing.T) {
 	panicOn(err)
 	db.AllowReads()
 	for i := 0; i < 100; i++ {
-		_, err = db.Put(fmt.Sprintf("k%03d", i), []byte(fmt.Sprintf("v%d", i)), 0)
+		_, err = db.sess().Put(fmt.Sprintf("k%03d", i), []byte(fmt.Sprintf("v%d", i)), 0)
 		panicOn(err)
 	}
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 
 	crashed := fs.CrashClone(vfs.CrashCloneCfg{UnsyncedDataPercent: 0, RNG: rand.New(rand.NewPCG(1, 2))})
 	db2, err := OpenFlexDB(dir, cfg(crashed))
@@ -95,7 +95,7 @@ func TestGetAfterRecoveryAtSnapshot(t *testing.T) {
 	defer db2.Close()
 	db2.AllowReads()
 	for i := 0; i < 100; i++ {
-		val, found, _, _, err := db2.Get(fmt.Sprintf("k%03d", i))
+		val, found, _, _, err := db2.sess().Get(fmt.Sprintf("k%03d", i))
 		panicOn(err)
 		if !found || string(val) != fmt.Sprintf("v%d", i) {
 			t.Fatalf("k%03d after recovery: got %q found=%v (visible %v)", i, val, found, db2.visibleHLC())
@@ -132,7 +132,7 @@ func TestFloorFollowsWritesWithoutReaders(t *testing.T) {
 	db.AllowReads()
 	const n = 2000
 	for i := 0; i < n; i++ {
-		_, err = db.Put("k", []byte(fmt.Sprintf("v%d", i)), 0)
+		_, err = db.sess().Put("k", []byte(fmt.Sprintf("v%d", i)), 0)
 		panicOn(err)
 	}
 	if f, v := db.mvcc.floor.Load(), db.mvcc.visible.Load(); f == 0 || f > v {
@@ -143,7 +143,7 @@ func TestFloorFollowsWritesWithoutReaders(t *testing.T) {
 	}
 	for i := 0; i < 6; i++ {
 		time.Sleep(3 * graceGap)
-		_, err = db.Put("k", []byte(fmt.Sprintf("w%d", i)), 0)
+		_, err = db.sess().Put("k", []byte(fmt.Sprintf("w%d", i)), 0)
 		panicOn(err)
 	}
 	if c := chainLen(db, "k"); c > 3 {
@@ -165,7 +165,7 @@ func TestGetsRacingOverwritesNeverGoBack(t *testing.T) {
 	const keys, writers, readers, rounds = 16, 4, 4, 3000
 	key := func(i int) string { return fmt.Sprintf("k%02d", i) }
 	for i := 0; i < keys; i++ {
-		_, err = db.Put(key(i), []byte(fmt.Sprintf("%08d", 0)), 0)
+		_, err = db.sess().Put(key(i), []byte(fmt.Sprintf("%08d", 0)), 0)
 		panicOn(err)
 	}
 	var wg, rg sync.WaitGroup
@@ -184,7 +184,7 @@ func TestGetsRacingOverwritesNeverGoBack(t *testing.T) {
 				default:
 				}
 				i := (n*7 + r) % keys
-				val, found, _, _, err := db.Get(key(i))
+				val, found, _, _, err := db.sess().Get(key(i))
 				panicOn(err)
 				var c int
 				if found {
@@ -207,7 +207,7 @@ func TestGetsRacingOverwritesNeverGoBack(t *testing.T) {
 			defer wg.Done()
 			for c := 1; c <= rounds; c++ {
 				for i := w; i < keys; i += writers {
-					_, err := db.Put(key(i), []byte(fmt.Sprintf("%08d", c)), 0)
+					_, err := db.sess().Put(key(i), []byte(fmt.Sprintf("%08d", c)), 0)
 					panicOn(err)
 				}
 			}
@@ -232,7 +232,7 @@ func TestFloorFollowsBatches(t *testing.T) {
 	defer db.Close()
 	db.AllowReads()
 	for i := 0; i < 8; i++ {
-		b := db.NewBatch()
+		b := db.sess().NewBatch()
 		panicOn(b.Set("a", []byte(fmt.Sprintf("v%d", i)), 0))
 		panicOn(b.Set("b", []byte(fmt.Sprintf("v%d", i)), 0))
 		_, err := b.Commit(false)
@@ -267,7 +267,7 @@ func TestGetSkipsAppliedUnpublished(t *testing.T) {
 	panicOn(err)
 	defer db.Close()
 	db.AllowReads()
-	_, err = db.Put("k", []byte("v0"), 0)
+	_, err = db.sess().Put("k", []byte("v0"), 0)
 	panicOn(err)
 
 	applied, release := make(chan struct{}), make(chan struct{})
@@ -280,12 +280,12 @@ func TestGetSkipsAppliedUnpublished(t *testing.T) {
 	}
 	done := make(chan struct{})
 	go func() {
-		_, err := db.Put("k", []byte("v1"), 0)
+		_, err := db.sess().Put("k", []byte("v1"), 0)
 		panicOn(err)
 		close(done)
 	}()
 	<-applied
-	val, found, _, _, err := db.Get("k")
+	val, found, _, _, err := db.sess().Get("k")
 	panicOn(err)
 	close(release)
 	<-done
@@ -293,7 +293,7 @@ func TestGetSkipsAppliedUnpublished(t *testing.T) {
 	if !found || string(val) != "v0" {
 		t.Fatalf("a Get during an unpublished Put read %q found=%v, want \"v0\"", val, found)
 	}
-	val, found, _, _, err = db.Get("k")
+	val, found, _, _, err = db.sess().Get("k")
 	panicOn(err)
 	if !found || string(val) != "v1" {
 		t.Fatalf("a Get after the Put returned read %q found=%v, want \"v1\"", val, found)

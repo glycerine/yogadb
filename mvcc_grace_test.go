@@ -16,10 +16,10 @@ func graceTestOpen(t *testing.T) *FlexDB {
 // the install waits for it to finish. Writers go on meanwhile.
 func TestFlushWaitsForReaderFromBeforeRotation(t *testing.T) {
 	db := graceTestOpen(t)
-	_, err := db.Put("a", []byte("1"), 0)
+	_, err := db.sess().Put("a", []byte("1"), 0)
 	panicOn(err)
 	S, i, e := db.beginSnapshot()
-	_, err = db.Put("a", []byte("2"), 0)
+	_, err = db.sess().Put("a", []byte("2"), 0)
 	panicOn(err)
 
 	flushed := make(chan error, 1)
@@ -33,7 +33,7 @@ func TestFlushWaitsForReaderFromBeforeRotation(t *testing.T) {
 	// above S. A Put returns meanwhile.
 	putDone := make(chan struct{})
 	go func() {
-		_, err := db.Put("b", []byte("1"), 0)
+		_, err := db.sess().Put("b", []byte("1"), 0)
 		panicOn(err)
 		close(putDone)
 	}()
@@ -63,7 +63,7 @@ func TestFlushWaitsForReaderFromBeforeRotation(t *testing.T) {
 // it may still be reading it.
 func TestDroppedMemtableNotReusedUnderReader(t *testing.T) {
 	db := graceTestOpen(t)
-	_, err := db.Put("a", []byte("1"), 0)
+	_, err := db.sess().Put("a", []byte("1"), 0)
 	panicOn(err)
 	panicOn(db.doFlush())
 	fz := db.spare
@@ -95,17 +95,17 @@ func TestDroppedMemtableNotReusedUnderReader(t *testing.T) {
 // Rotations reuse the dropped memtable when there are no readers.
 func TestRotationReusesSpare(t *testing.T) {
 	db := graceTestOpen(t)
-	_, err := db.Put("a", []byte("1"), 0)
+	_, err := db.sess().Put("a", []byte("1"), 0)
 	panicOn(err)
 	panicOn(db.doFlush())
 	fz := db.spare
-	_, err = db.Put("a", []byte("2"), 0)
+	_, err = db.sess().Put("a", []byte("2"), 0)
 	panicOn(err)
 	panicOn(db.doFlush())
 	if fz == nil || db.mt != fz {
 		t.Fatal("the rotation did not reuse the spare memtable")
 	}
-	v, ok, _, _, err := db.Get("a")
+	v, ok, _, _, err := db.sess().Get("a")
 	if err != nil || !ok || string(v) != "2" {
 		t.Fatalf("a=%q %v %v", v, ok, err)
 	}

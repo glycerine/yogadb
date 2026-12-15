@@ -21,10 +21,10 @@ func TestUpdateInsideView(t *testing.T) {
 			defer db.Close()
 			switch pre {
 			case "written":
-				_, err := db.Put("a", []byte("1"), 0)
+				_, err := db.sess().Put("a", []byte("1"), 0)
 				panicOn(err)
 			case "frozen":
-				_, err := db.Put("a", []byte("1"), 0)
+				_, err := db.sess().Put("a", []byte("1"), 0)
 				panicOn(err)
 				// Rotate the writes into the frozen memtable, uninstalled.
 				L := &db.topMutRW
@@ -38,10 +38,10 @@ func TestUpdateInsideView(t *testing.T) {
 				L.flusherResumeWriters()
 				L.unlockFlush()
 			}
-			panicOn(db.View(func(ro *ReadOnlyTx) error {
+			panicOn(db.sess().View(func(ro *ReadOnlyTx) error {
 				done := make(chan error, 1)
 				go func() {
-					done <- db.Update(func(rw *WriteTx) error {
+					done <- db.sess().Update(func(rw *WriteTx) error {
 						_, err := rw.Put("k", []byte("v"), 0)
 						if err == nil && abort {
 							err = errAbortTx
@@ -63,7 +63,7 @@ func TestUpdateInsideView(t *testing.T) {
 				return nil
 			}))
 			checkK := func(when string) {
-				v, ok, _, _, _ := db.Get("k")
+				v, ok, _, _, _ := db.sess().Get("k")
 				if abort && ok {
 					t.Errorf("k %s a rolled-back Update: %q", when, v)
 				}
@@ -73,13 +73,13 @@ func TestUpdateInsideView(t *testing.T) {
 			}
 			checkK("after")
 			if pre != "empty" {
-				if v, ok, _, _, _ := db.Get("a"); !ok || string(v) != "1" {
+				if v, ok, _, _, _ := db.sess().Get("a"); !ok || string(v) != "1" {
 					t.Errorf("a after the Update: %q %v", v, ok)
 				}
 			}
-			panicOn(db.Sync())
+			panicOn(db.sess().Sync())
 			checkK("after a Sync after")
-			if v, ok, _, _, _ := db.Get("a"); pre != "empty" && (!ok || string(v) != "1") {
+			if v, ok, _, _, _ := db.sess().Get("a"); pre != "empty" && (!ok || string(v) != "1") {
 				t.Errorf("a after a Sync: %q %v", v, ok)
 			}
 		})
@@ -97,10 +97,10 @@ func TestUpdateInsideViewRecovers(t *testing.T) {
 	db, err := OpenFlexDB(dir, cfg)
 	panicOn(err)
 	db.AllowReads()
-	_, err = db.Put("a", []byte("1"), 0)
+	_, err = db.sess().Put("a", []byte("1"), 0)
 	panicOn(err)
-	panicOn(db.View(func(ro *ReadOnlyTx) error {
-		return db.Update(func(rw *WriteTx) error {
+	panicOn(db.sess().View(func(ro *ReadOnlyTx) error {
+		return db.sess().Update(func(rw *WriteTx) error {
 			for _, k := range []string{"k1", "k2", "k3"} {
 				if _, err := rw.Put(k, []byte("v"+k), 0); err != nil {
 					return err
@@ -118,7 +118,7 @@ func TestUpdateInsideViewRecovers(t *testing.T) {
 	defer db.Close()
 	db.AllowReads()
 	for k, want := range map[string]string{"a": "1", "k1": "vk1", "k2": "vk2", "k3": "vk3"} {
-		if v, ok, _, _, _ := db.Get(k); !ok || string(v) != want {
+		if v, ok, _, _, _ := db.sess().Get(k); !ok || string(v) != want {
 			t.Errorf("%s after a reopen: %q %v, want %q", k, v, ok, want)
 		}
 	}
@@ -133,8 +133,8 @@ func TestUpdateInsideViewRecovers(t *testing.T) {
 func TestUpdateInsideViewBehindFlush(t *testing.T) {
 	db, _ := openTestDB(t, &Config{BackgroundFlushInterval: time.Hour})
 	defer db.Close()
-	panicOn(db.View(func(ro *ReadOnlyTx) error {
-		_, err := db.Put("a", []byte("1"), 0)
+	panicOn(db.sess().View(func(ro *ReadOnlyTx) error {
+		_, err := db.sess().Put("a", []byte("1"), 0)
 		panicOn(err)
 		db.kickFlush()
 		for i := 0; db.mset.Load().frozen == nil; i++ {
@@ -143,11 +143,11 @@ func TestUpdateInsideViewBehindFlush(t *testing.T) {
 			}
 			time.Sleep(time.Millisecond)
 		}
-		_, err = db.Put("b", []byte("2"), 0)
+		_, err = db.sess().Put("b", []byte("2"), 0)
 		panicOn(err)
 		done := make(chan error, 1)
 		go func() {
-			done <- db.Update(func(rw *WriteTx) error {
+			done <- db.sess().Update(func(rw *WriteTx) error {
 				_, err := rw.Put("k", []byte("v"), 0)
 				return err
 			})
@@ -162,12 +162,12 @@ func TestUpdateInsideViewBehindFlush(t *testing.T) {
 		}
 		return nil
 	}))
-	panicOn(db.Update(func(rw *WriteTx) error {
+	panicOn(db.sess().Update(func(rw *WriteTx) error {
 		_, err := rw.Put("k", []byte("v2"), 0)
 		return err
 	}))
 	for k, want := range map[string]string{"a": "1", "b": "2", "k": "v2"} {
-		if v, ok, _, _, _ := db.Get(k); !ok || string(v) != want {
+		if v, ok, _, _, _ := db.sess().Get(k); !ok || string(v) != want {
 			t.Errorf("%s: %q %v, want %q", k, v, ok, want)
 		}
 	}

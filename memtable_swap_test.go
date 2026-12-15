@@ -15,11 +15,11 @@ func TestSyncSwapsInGrownSpare(t *testing.T) {
 	panicOn(err)
 	db.AllowReads()
 	for i := 0; i < 20000; i++ {
-		_, err := db.Put(fmt.Sprintf("a%06d", i), []byte("v1"), 0)
+		_, err := db.sess().Put(fmt.Sprintf("a%06d", i), []byte("v1"), 0)
 		panicOn(err)
 	}
 	grown := db.mt
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	if db.mt != grown {
 		t.Fatalf("Sync left a fresh active memtable (cap %d), not the grown spare (cap %d)",
 			db.mt.slotCap(), grown.slotCap())
@@ -31,11 +31,11 @@ func TestSyncSwapsInGrownSpare(t *testing.T) {
 		t.Fatalf("the swapped-in memtable lost its index")
 	}
 	for i := 0; i < 20000; i += 3 {
-		_, err := db.Put(fmt.Sprintf("b%06d", i), []byte("v2"), 0)
+		_, err := db.sess().Put(fmt.Sprintf("b%06d", i), []byte("v2"), 0)
 		panicOn(err)
 	}
 	for i := 0; i < 20000; i += 101 {
-		v, ok, _, _, err := db.Get(fmt.Sprintf("a%06d", i))
+		v, ok, _, _, err := db.sess().Get(fmt.Sprintf("a%06d", i))
 		panicOn(err)
 		if !ok || string(v) != "v1" {
 			t.Fatalf("a%06d: %q %v", i, v, ok)
@@ -48,13 +48,13 @@ func TestSyncSwapsInGrownSpare(t *testing.T) {
 	defer db.Close()
 	db.AllowReads()
 	for i := 0; i < 20000; i++ {
-		v, ok, _, _, err := db.Get(fmt.Sprintf("a%06d", i))
+		v, ok, _, _, err := db.sess().Get(fmt.Sprintf("a%06d", i))
 		panicOn(err)
 		if !ok || string(v) != "v1" {
 			t.Fatalf("after reopen a%06d: %q %v", i, v, ok)
 		}
 		if i%3 == 0 {
-			v, ok, _, _, err := db.Get(fmt.Sprintf("b%06d", i))
+			v, ok, _, _, err := db.sess().Get(fmt.Sprintf("b%06d", i))
 			panicOn(err)
 			if !ok || string(v) != "v2" {
 				t.Fatalf("after reopen b%06d: %q %v", i, v, ok)

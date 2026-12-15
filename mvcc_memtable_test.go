@@ -64,14 +64,14 @@ func TestGetNotBlockedByKeyLock(t *testing.T) {
 	panicOn(err)
 	defer db.Close()
 	db.AllowReads()
-	_, err = db.Put("k", []byte("v1"), 0)
+	_, err = db.sess().Put("k", []byte("v1"), 0)
 	panicOn(err)
 
 	mu := db.mt.keyLock(memHash("k"))
 	mu.Lock()
 	done := make(chan []byte, 1)
 	go func() {
-		v, _, _, _, err := db.Get("k")
+		v, _, _, _, err := db.sess().Get("k")
 		panicOn(err)
 		done <- v
 	}()

@@ -17,7 +17,7 @@ func TestBatchCommitDoesNotStopReaders(t *testing.T) {
 	db, _ := openTestDB(t, &Config{DisableBackgroundFlush: true})
 	const n = 100
 	for i := 0; i < n; i++ {
-		_, err := db.Put(fmt.Sprintf("k%03d", i), []byte("old"), 0)
+		_, err := db.sess().Put(fmt.Sprintf("k%03d", i), []byte("old"), 0)
 		panicOn(err)
 	}
 	applied, release := make(chan struct{}), make(chan struct{})
@@ -29,7 +29,7 @@ func TestBatchCommitDoesNotStopReaders(t *testing.T) {
 
 	committed := make(chan error, 1)
 	go func() {
-		b := db.NewBatch()
+		b := db.sess().NewBatch()
 		for i := 0; i < n; i++ {
 			panicOn(b.Set(fmt.Sprintf("k%03d", i), []byte("new"), 0))
 		}
@@ -45,7 +45,7 @@ func TestBatchCommitDoesNotStopReaders(t *testing.T) {
 
 	got := make(chan string, 1)
 	go func() {
-		v, _, _, _, err := db.Get("k050")
+		v, _, _, _, err := db.sess().Get("k050")
 		panicOn(err)
 		got <- string(v)
 	}()
@@ -62,7 +62,7 @@ func TestBatchCommitDoesNotStopReaders(t *testing.T) {
 
 	viewed := make(chan error, 1)
 	go func() {
-		viewed <- db.View(func(ro *ReadOnlyTx) error {
+		viewed <- db.sess().View(func(ro *ReadOnlyTx) error {
 			cnt := 0
 			var bad error
 			ro.Ascend("", func(k string, v []byte, _ uint64, _ HLC) bool {
@@ -94,7 +94,7 @@ func TestBatchCommitDoesNotStopReaders(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		_, err := db.Put("p", []byte("x"), 0)
+		_, err := db.sess().Put("p", []byte("x"), 0)
 		panicOn(err)
 		put.Store(true)
 	}()
@@ -107,7 +107,7 @@ func TestBatchCommitDoesNotStopReaders(t *testing.T) {
 	wg.Wait()
 
 	for _, k := range []string{"k000", "k050", "k099", "zz"} {
-		v, ok, _, _, err := db.Get(k)
+		v, ok, _, _, err := db.sess().Get(k)
 		if err != nil || !ok || string(v) != "new" {
 			t.Fatalf("after the commit, %s=%q %v %v, want new", k, v, ok, err)
 		}

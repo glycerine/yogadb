@@ -58,7 +58,7 @@ func TestFillAndAllowReadsUsesGBTarget(t *testing.T) {
 	}
 
 	lastKey := string(hexKeyBuf(make([]byte, cf.Profile.KeyLen), uint64(result.TotalOps-1), cf.Profile.KeyLen))
-	got, found, _, _, err := db.Get(lastKey)
+	got, found, _, _, err := db.NewSessionPerGoro().Get(lastKey)
 	if err != nil {
 		t.Fatal(err)
 	}

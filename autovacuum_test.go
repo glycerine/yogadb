@@ -18,22 +18,22 @@ func TestManualVacuumWithAutoVacuumOffDropsAllDeletedData(t *testing.T) {
 	for i := 0; i < n; i++ {
 		mustPut(t, db, fmt.Sprintf("drop-tomb-%04d", i), "small-inline-value")
 	}
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatalf("initial Sync: %v", err)
 	}
 	for i := 0; i < n; i++ {
 		mustDelete(t, db, fmt.Sprintf("drop-tomb-%04d", i))
 	}
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatalf("delete Sync: %v", err)
 	}
 
-	before := db.SessionMetrics()
-	stats, err := db.VacuumKV()
+	before := db.sess().MetricsSinceOpen()
+	stats, err := db.sess().VacuumKV()
 	if err != nil {
 		t.Fatalf("VacuumKV: %v", err)
 	}
-	after := db.SessionMetrics()
+	after := db.sess().MetricsSinceOpen()
 	t.Logf("before VacuumKV: liveKeys=%d kvLiveBytes=%d kvFootprint=%d", before.LiveKeyCount, before.KVBlocksTotalLiveBytes, before.KVBlocksOnDiskFootprintBytes)
 	t.Logf("VacuumKV stats: %v", stats)
 	t.Logf("after VacuumKV: liveKeys=%d kvLiveBytes=%d kvFootprint=%d", after.LiveKeyCount, after.KVBlocksTotalLiveBytes, after.KVBlocksOnDiskFootprintBytes)
@@ -60,10 +60,10 @@ func TestAutoVacuumRunsAfterDeleteThreshold(t *testing.T) {
 	for i := 0; i < n; i++ {
 		mustPut(t, db, fmt.Sprintf("auto-vac-%04d", i), "small-inline-value")
 	}
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatalf("initial Sync: %v", err)
 	}
-	if err := db.Update(func(tx *WriteTx) error {
+	if err := db.sess().Update(func(tx *WriteTx) error {
 		for i := 0; i < n; i++ {
 			if err := tx.Delete(fmt.Sprintf("auto-vac-%04d", i)); err != nil {
 				return err
@@ -76,7 +76,7 @@ func TestAutoVacuumRunsAfterDeleteThreshold(t *testing.T) {
 
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		m := db.SessionMetrics()
+		m := db.sess().MetricsSinceOpen()
 		if m.AutoVacuumRuns > 0 {
 			if m.AutoVacuumLastErr != "" {
 				t.Fatalf("AutoVacuumLastErr = %q", m.AutoVacuumLastErr)
@@ -103,10 +103,10 @@ func TestAutoVacuumDefaultDeletedThresholdSuppressesSmallDeletes(t *testing.T) {
 	for i := 0; i < n; i++ {
 		mustPut(t, db, fmt.Sprintf("auto-vac-small-%04d", i), "small-inline-value")
 	}
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatalf("initial Sync: %v", err)
 	}
-	if err := db.Update(func(tx *WriteTx) error {
+	if err := db.sess().Update(func(tx *WriteTx) error {
 		for i := 0; i < n; i++ {
 			if err := tx.Delete(fmt.Sprintf("auto-vac-small-%04d", i)); err != nil {
 				return err
@@ -118,7 +118,7 @@ func TestAutoVacuumDefaultDeletedThresholdSuppressesSmallDeletes(t *testing.T) {
 	}
 
 	time.Sleep(50 * time.Millisecond)
-	m := db.SessionMetrics()
+	m := db.sess().MetricsSinceOpen()
 	if m.AutoVacuumRuns != 0 {
 		t.Fatalf("AutoVacuumRuns=%d, want 0 for deletes below default 100MB threshold", m.AutoVacuumRuns)
 	}
@@ -139,15 +139,15 @@ func TestAutoVacuumReclaimsDeletedLargeValuesAndTombstones(t *testing.T) {
 	for i := 0; i < n; i++ {
 		mustPut(t, db, fmt.Sprintf("auto-vlog-%04d", i), large)
 	}
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatalf("initial Sync: %v", err)
 	}
-	beforeDelete := db.SessionMetrics()
+	beforeDelete := db.sess().MetricsSinceOpen()
 	if beforeDelete.VlogOnDiskFootprintBytes == 0 {
 		t.Fatal("expected non-empty VLOG before delete")
 	}
 
-	if err := db.Update(func(tx *WriteTx) error {
+	if err := db.sess().Update(func(tx *WriteTx) error {
 		for i := 0; i < n; i++ {
 			if err := tx.Delete(fmt.Sprintf("auto-vlog-%04d", i)); err != nil {
 				return err
@@ -160,7 +160,7 @@ func TestAutoVacuumReclaimsDeletedLargeValuesAndTombstones(t *testing.T) {
 
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		m := db.SessionMetrics()
+		m := db.sess().MetricsSinceOpen()
 		if m.AutoVacuumRuns > 0 {
 			if m.AutoVacuumLastErr != "" {
 				t.Fatalf("AutoVacuumLastErr = %q", m.AutoVacuumLastErr)
@@ -191,12 +191,12 @@ func TestAutoVacuumRunsAfterMergeDeleteThreshold(t *testing.T) {
 	for i := 0; i < n; i++ {
 		mustPut(t, db, fmt.Sprintf("auto-merge-vac-%04d", i), "small-inline-value")
 	}
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatalf("initial Sync: %v", err)
 	}
 	for i := 0; i < n; i++ {
 		key := fmt.Sprintf("auto-merge-vac-%04d", i)
-		err := db.Merge(key, func(old []byte, exists bool, oldVtyp uint64) (newValue []byte, doWrite bool, doDelete bool, newVtyp uint64) {
+		err := db.sess().Merge(key, func(old []byte, exists bool, oldVtyp uint64) (newValue []byte, doWrite bool, doDelete bool, newVtyp uint64) {
 			if !exists {
 				t.Fatalf("Merge(%q) saw exists=false", key)
 			}
@@ -209,7 +209,7 @@ func TestAutoVacuumRunsAfterMergeDeleteThreshold(t *testing.T) {
 
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		m := db.SessionMetrics()
+		m := db.sess().MetricsSinceOpen()
 		if m.AutoVacuumRuns > 0 {
 			if m.AutoVacuumLastErr != "" {
 				t.Fatalf("AutoVacuumLastErr = %q", m.AutoVacuumLastErr)
@@ -234,7 +234,7 @@ func TestAutoVacuumHandoffBeatsQueuedWriters(t *testing.T) {
 	for i := 0; i < n; i++ {
 		mustPut(t, db, fmt.Sprintf("handoff-victim-%04d", i), "small-inline-value")
 	}
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatalf("initial Sync: %v", err)
 	}
 
@@ -251,7 +251,7 @@ func TestAutoVacuumHandoffBeatsQueuedWriters(t *testing.T) {
 			defer wg.Done()
 			<-release
 			atomic.AddInt64(&started, 1)
-			_, err := db.Put(fmt.Sprintf("queued-writer-%04d", i), []byte("after-vacuum"), 0)
+			_, err := db.sess().Put(fmt.Sprintf("queued-writer-%04d", i), []byte("after-vacuum"), 0)
 			if err != nil {
 				t.Errorf("queued Put: %v", err)
 				return
@@ -262,7 +262,7 @@ func TestAutoVacuumHandoffBeatsQueuedWriters(t *testing.T) {
 		}()
 	}
 
-	tx, err := db.BeginUpdate()
+	tx, err := db.sess().BeginUpdate()
 	if err != nil {
 		t.Fatalf("BeginUpdate: %v", err)
 	}
@@ -310,12 +310,12 @@ func TestAutoVacuumHandoffBeatsQueuedWriters(t *testing.T) {
 func TestAutoVacuumWritesDoNotStopReaders(t *testing.T) {
 	db, _ := openTestDB(t, &Config{AutoVacuumPct: 0.5})
 	mustPut(t, db, "a", "1")
-	ro := db.BeginView()
+	ro := db.sess().BeginView()
 	done := make(chan error, 1)
 	go func() {
-		_, err := db.Put("b", []byte("2"), 0)
+		_, err := db.sess().Put("b", []byte("2"), 0)
 		if err == nil {
-			err = db.Delete("a")
+			err = db.sess().Delete("a")
 		}
 		done <- err
 	}()
@@ -364,13 +364,13 @@ func TestAutoVacuumKickLosesToClose(t *testing.T) {
 	for i := 0; i < n; i++ {
 		mustPut(t, db, fmt.Sprintf("auto-kick-close-%04d", i), "small-inline-value")
 	}
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatalf("initial Sync: %v", err)
 	}
 	hit := false
 	for i := 0; i < n && !hit; i++ {
 		key := fmt.Sprintf("auto-kick-close-%04d", i)
-		err := db.Merge(key, func(old []byte, exists bool, oldVtyp uint64) ([]byte, bool, bool, uint64) {
+		err := db.sess().Merge(key, func(old []byte, exists bool, oldVtyp uint64) ([]byte, bool, bool, uint64) {
 			return nil, false, true, 0
 		})
 		if err != nil {
@@ -389,7 +389,7 @@ func TestAutoVacuumKickLosesToClose(t *testing.T) {
 			t.Fatalf("the trigger's check never found a vacuum due")
 		}
 	}
-	if db.SessionMetrics().AutoVacuumRuns != 0 {
+	if db.sess().MetricsSinceOpen().AutoVacuumRuns != 0 {
 		t.Fatalf("a vacuum ran already: the test does not have its Close ahead of one")
 	}
 	db.Close()

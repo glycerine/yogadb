@@ -29,7 +29,7 @@ func TestBatchAlloc_BytesPerSetNearWhatItHolds(t *testing.T) {
 		var before, after runtime.MemStats
 		runtime.GC()
 		runtime.ReadMemStats(&before)
-		b := db.NewBatch()
+		b := db.sess().NewBatch()
 		for _, k := range keys[round*n : (round+1)*n] {
 			panicOn(b.SetBytes(k, val, 0))
 		}

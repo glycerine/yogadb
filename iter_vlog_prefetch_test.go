@@ -53,7 +53,7 @@ func TestScanReadsScatteredVLOGValuesInParallel(t *testing.T) {
 		db.vlog.fd = cf
 		defer func() { db.vlog.fd = cf.File }()
 		var cnt int
-		db.View(func(ro *ReadOnlyTx) error {
+		db.sess().View(func(ro *ReadOnlyTx) error {
 			cnt = run(ro)
 			return nil
 		})
@@ -113,7 +113,7 @@ func TestScanScatteredVLOGReadsStartNoGoroutines(t *testing.T) {
 	db, _ := loadScanTestDB(t, n)
 	defer db.Close()
 	scan := func() {
-		db.View(func(ro *ReadOnlyTx) error {
+		db.sess().View(func(ro *ReadOnlyTx) error {
 			it := ro.NewIter()
 			defer it.Close()
 			for it.SeekFirst(); it.Valid(); it.Next() {
@@ -155,7 +155,7 @@ func TestScanReadsNextScatteredBatchAhead(t *testing.T) {
 			t.Fatalf("FetchV %q = %q, want %q", it.Key(), v, want)
 		}
 	}
-	db.View(func(ro *ReadOnlyTx) error {
+	db.sess().View(func(ro *ReadOnlyTx) error {
 		it := ro.NewIter()
 		defer it.Close()
 		cnt := 0

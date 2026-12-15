@@ -36,7 +36,7 @@ func TestWatermarkCoversReturnedWrites(t *testing.T) {
 				k := fmt.Sprintf("k%02d-%04d", g, i%50)
 				switch i % 4 {
 				case 0, 1:
-					h, err := db.Put(k, []byte("v"), 0)
+					h, err := db.sess().Put(k, []byte("v"), 0)
 					panicOn(err)
 					check(h)
 				case 2:
@@ -44,15 +44,15 @@ func TestWatermarkCoversReturnedWrites(t *testing.T) {
 					// the clock read before the call.
 					c0 := db.hlc.Aload()
 					if g%2 == 0 {
-						panicOn(db.Delete(k))
+						panicOn(db.sess().Delete(k))
 					} else {
-						panicOn(db.Merge(k, func(old []byte, ok bool, vt uint64) ([]byte, bool, bool, uint64) {
+						panicOn(db.sess().Merge(k, func(old []byte, ok bool, vt uint64) ([]byte, bool, bool, uint64) {
 							return []byte("m"), true, false, 0
 						}))
 					}
 					check(c0)
 				case 3:
-					b := db.NewBatch()
+					b := db.sess().NewBatch()
 					panicOn(b.Set(k, []byte("b1"), 0))
 					panicOn(b.Set(k+"x", []byte("b2"), 0))
 					iv, err := b.Commit(false)
@@ -110,7 +110,7 @@ func TestWatermarkNeverPassesInFlightWrite(t *testing.T) {
 		go func(g int) {
 			defer wg.Done()
 			for i := 0; i < 500; i++ {
-				_, err := db.Put(fmt.Sprintf("k%d-%d", g, i%37), []byte("v"), 0)
+				_, err := db.sess().Put(fmt.Sprintf("k%d-%d", g, i%37), []byte("v"), 0)
 				panicOn(err)
 			}
 		}(g)

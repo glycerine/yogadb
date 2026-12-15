@@ -648,9 +648,8 @@ func (db *FlexDB) installSnapshot(st snapshotState, next *FlexDB) (err error) {
 	return nil
 }
 
-// EndSnapshot returns the absolute paths of the closed portable WAL segments
-// in replay order. The caller owns these files and removes them after transfer.
-func (db *FlexDB) EndSnapshot() (absPaths []string, err error) {
+// endDBSnapshot is the body of SessionPerGoro.EndSnapshot.
+func (db *FlexDB) endDBSnapshot() (absPaths []string, err error) {
 	if !db.snapshotLifetime.TryLock() {
 		return nil, ErrSnapshotEnding
 	}
@@ -801,9 +800,8 @@ func (db *FlexDB) EndSnapshot() (absPaths []string, err error) {
 	return exportPaths(db.Path, st), nil
 }
 
-// InjestSnapshotWAL durably applies a complete ordered export to its copied
-// BeginSnapshot database. Inputs remain caller-owned and may be removed on return.
-func (db *FlexDB) InjestSnapshotWAL(absPaths []string) (err error) {
+// injestSnapshotWAL is the body of SessionPerGoro.InjestSnapshotWAL.
+func (db *FlexDB) injestSnapshotWAL(absPaths []string) (err error) {
 	db.snapshotLifetime.Lock()
 	defer db.snapshotLifetime.Unlock()
 	var cleanupDir string

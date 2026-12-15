@@ -37,7 +37,7 @@ func viewScansThroughFlush(t *testing.T, appended bool) {
 	keys := map[string]bool{}
 	put := func(n int, key func(i int) string) {
 		for i := 0; i < n; i += 1000 {
-			b := db.NewBatch()
+			b := db.sess().NewBatch()
 			for j := i; j < min(n, i+1000); j++ {
 				k := key(j)
 				keys[k] = true
@@ -48,7 +48,7 @@ func viewScansThroughFlush(t *testing.T, appended bool) {
 		}
 	}
 	put(base, func(i int) string { return fmt.Sprintf("%016x", uint64(i)*10) })
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	if appended {
 		put(more, func(i int) string { return fmt.Sprintf("%016x", uint64(base+i)*10) })
 	} else {
@@ -68,7 +68,7 @@ func viewScansThroughFlush(t *testing.T, appended bool) {
 		defer wg.Done()
 		r := rand.New(rand.NewSource(2))
 		for !done.Load() {
-			_, _, _, _, err := db.Get(fmt.Sprintf("%016x", uint64(r.Intn(base))*10))
+			_, _, _, _, err := db.sess().Get(fmt.Sprintf("%016x", uint64(r.Intn(base))*10))
 			panicOn(err)
 		}
 	}()
@@ -85,7 +85,7 @@ func viewScansThroughFlush(t *testing.T, appended bool) {
 			defer vwg.Done()
 			for !done.Load() {
 				g0 := db.flushGroups.Load()
-				err := db.View(func(ro *ReadOnlyTx) error {
+				err := db.sess().View(func(ro *ReadOnlyTx) error {
 					n, last := 0, ""
 					var bad error
 					ro.Ascend("", func(k string, v []byte, _ uint64, _ HLC) bool {

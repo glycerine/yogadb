@@ -30,7 +30,7 @@ func testBatchSetBytesView(t *testing.T, readsFirst bool) {
 	keyBuf := make([]byte, 0, n*16)
 	vals := make([][]byte, n)
 	want := make([][]byte, n)
-	b := db.NewBatch()
+	b := db.sess().NewBatch()
 	for i := 0; i < n; i++ {
 		at := len(keyBuf)
 		keyBuf = fmt.Appendf(keyBuf, "view%05d", i)
@@ -66,7 +66,7 @@ func testBatchSetBytesView(t *testing.T, readsFirst bool) {
 	}
 	for i := 0; i < n; i++ {
 		key := fmt.Sprintf("view%05d", i)
-		got, found, _, _, err := db.Get(key)
+		got, found, _, _, err := db.sess().Get(key)
 		if err != nil || !found {
 			t.Fatalf("Get(%q): found=%v err=%v", key, found, err)
 		}
@@ -74,7 +74,7 @@ func testBatchSetBytesView(t *testing.T, readsFirst bool) {
 			t.Fatalf("Get(%q): value changed with the caller's buffer", key)
 		}
 	}
-	if db.LenExact() != n {
-		t.Fatalf("Len = %d, want %d", db.LenExact(), n)
+	if db.sess().LenExact() != n {
+		t.Fatalf("Len = %d, want %d", db.sess().LenExact(), n)
 	}
 }

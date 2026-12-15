@@ -36,7 +36,7 @@ func TestTx_UpdateBasic(t *testing.T) {
 	db, _ := openTestDB(t, nil)
 	mustPut(t, db, "k1", "v1")
 
-	err := db.Update(func(rwDB *WriteTx) error {
+	err := db.sess().Update(func(rwDB *WriteTx) error {
 		if _, err := rwDB.Put("k2", []byte("v2"), 0); err != nil {
 			return err
 		}
@@ -71,7 +71,7 @@ func TestTxPutReturnsMemWALBeginErrorBeforeApplyingWrite(t *testing.T) {
 	db.mt.memWalBuf = db.mt.memWalBuf[:memtableWalBufCap-1]
 	db.topMutRW.resumeWriters()
 
-	err = db.Update(func(rwDB *WriteTx) error {
+	err = db.sess().Update(func(rwDB *WriteTx) error {
 		_, err := rwDB.Put("wal-fail", []byte("value"), 0)
 		return err
 	})
@@ -83,7 +83,7 @@ func TestTxPutReturnsMemWALBeginErrorBeforeApplyingWrite(t *testing.T) {
 		t.Fatal("failed transaction write was applied to memtable")
 	}
 	db.AllowReads()
-	if value, found, _, _, err := db.Get("wal-fail"); err != nil || found {
+	if value, found, _, _, err := db.sess().Get("wal-fail"); err != nil || found {
 		t.Fatalf("Get after failed WAL begin = (%q, %v, %v), want not found with nil error", value, found, err)
 	}
 
@@ -97,7 +97,7 @@ func TestTxPutReturnsMemWALBeginErrorBeforeApplyingWrite(t *testing.T) {
 func TestTx_GreenMEMWALLazyBeginAfterCommit(t *testing.T) {
 	db, _ := openTestDB(t, &Config{DisableBackgroundFlush: true})
 
-	err := db.Update(func(rwDB *WriteTx) error {
+	err := db.sess().Update(func(rwDB *WriteTx) error {
 		return nil
 	})
 	if err != nil {
@@ -110,7 +110,7 @@ func TestTx_GreenMEMWALLazyBeginAfterCommit(t *testing.T) {
 		t.Fatalf("empty Update MEMWAL size = %d err=%v, want %d nil", got, err, memWalHeaderSize)
 	}
 
-	err = db.Update(func(rwDB *WriteTx) error {
+	err = db.sess().Update(func(rwDB *WriteTx) error {
 		if _, err := rwDB.Put("k", []byte("v"), 0); err != nil {
 			return err
 		}
@@ -125,7 +125,7 @@ func TestTx_GreenMEMWALLazyBeginAfterCommit(t *testing.T) {
 	// The next transaction starts by flushing the committed one, so its
 	// MEMWAL starts a new generation, written over the last in place: an
 	// empty transaction leaves no record of it, whatever the file's size.
-	if err := db.Update(func(rwDB *WriteTx) error { return nil }); err != nil {
+	if err := db.sess().Update(func(rwDB *WriteTx) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	if got := db.mt.memWalWriteOffset; got != memWalHeaderSize {
@@ -139,7 +139,7 @@ func TestTx_UpdateCallbackErrorRollsBackWrites(t *testing.T) {
 	mustPut(t, db, "delete-me", "old")
 
 	sentinel := errors.New("rollback sentinel")
-	err := db.Update(func(rwDB *WriteTx) error {
+	err := db.sess().Update(func(rwDB *WriteTx) error {
 		if _, err := rwDB.Put("temp", []byte("value"), 0); err != nil {
 			return err
 		}
@@ -167,7 +167,7 @@ func TestTx_UpdateCallbackErrorRollsBackWrites(t *testing.T) {
 func TestBeginUpdateCommitRollbackFirstWins(t *testing.T) {
 	db, _ := openTestDB(t, nil)
 
-	rwDB, err := db.BeginUpdate()
+	rwDB, err := db.sess().BeginUpdate()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +192,7 @@ func TestBeginUpdateCommitRollbackFirstWins(t *testing.T) {
 func TestBeginUpdateRollbackCommitFirstWins(t *testing.T) {
 	db, _ := openTestDB(t, nil)
 
-	rwDB, err := db.BeginUpdate()
+	rwDB, err := db.sess().BeginUpdate()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,11 +219,11 @@ func TestWriteTxClearTrueResetsRollbackBaselineAndContinues(t *testing.T) {
 	db.exclusiveTx = true // the fast path needs the database to itself
 	mustPut(t, db, "a", "1")
 	mustPut(t, db, "b", "2")
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatal(err)
 	}
 
-	err := db.Update(func(rwDB *WriteTx) error {
+	err := db.sess().Update(func(rwDB *WriteTx) error {
 		allGone, err := rwDB.Clear(true)
 		if err != nil {
 			return err
@@ -246,7 +246,7 @@ func TestWriteTxClearTrueResetsRollbackBaselineAndContinues(t *testing.T) {
 	mustMiss(t, db, "a")
 	mustMiss(t, db, "b")
 	mustMiss(t, db, "after-clear")
-	if got := db.LenExact(); got != 0 {
+	if got := db.sess().LenExact(); got != 0 {
 		t.Fatalf("Len after rollback from post-Clear(true) tx = %d, want 0", got)
 	}
 }
@@ -257,11 +257,11 @@ func TestWriteTxDeleteRangeAllGoneResetsRollbackBaselineAndContinues(t *testing.
 	mustPut(t, db, "a", "1")
 	mustPut(t, db, "b", "2")
 	mustPut(t, db, "c", "3")
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatal(err)
 	}
 
-	err := db.Update(func(rwDB *WriteTx) error {
+	err := db.sess().Update(func(rwDB *WriteTx) error {
 		n, allGone, err := rwDB.DeleteRange(true, "a", "z", true, true)
 		if err != nil {
 			return err
@@ -289,7 +289,7 @@ func TestWriteTxDeleteRangeAllGoneResetsRollbackBaselineAndContinues(t *testing.
 	mustMiss(t, db, "b")
 	mustMiss(t, db, "c")
 	mustGet(t, db, "after-delete-range", "x")
-	if got := db.LenExact(); got != 1 {
+	if got := db.sess().LenExact(); got != 1 {
 		t.Fatalf("Len after committed post-DeleteRange tx = %d, want 1", got)
 	}
 }
@@ -299,7 +299,7 @@ func TestTx_ViewBasic(t *testing.T) {
 	mustPut(t, db, "k1", "v1")
 	mustPut(t, db, "k2", "v2")
 
-	err := db.View(func(roDB *ReadOnlyTx) error {
+	err := db.sess().View(func(roDB *ReadOnlyTx) error {
 		val, ok, _, _, gerr := roDB.Get("k1")
 		panicOn(gerr)
 		if !ok || string(val) != "v1" {
@@ -326,7 +326,7 @@ func TestTx_UpdateSeesOwnWrites(t *testing.T) {
 	db, _ := openTestDB(t, nil)
 	mustPut(t, db, "k1", "v1")
 
-	err := db.Update(func(rwDB *WriteTx) error {
+	err := db.sess().Update(func(rwDB *WriteTx) error {
 		// Should see pre-existing key.
 		val, ok, _, _, gerr := rwDB.Get("k1")
 		panicOn(gerr)
@@ -383,7 +383,7 @@ func TestTx_ViewCannotMutate(t *testing.T) {
 
 	// ReadOnlyDB has no Put or Delete methods -- this is a compile-time
 	// guarantee. We just verify that Get works inside View.
-	err := db.View(func(roDB *ReadOnlyTx) error {
+	err := db.sess().View(func(roDB *ReadOnlyTx) error {
 		val, ok, _, _, gerr := roDB.Get("k1")
 		panicOn(gerr)
 		if !ok || string(val) != "v1" {
@@ -412,7 +412,7 @@ func TestTx_SerializedUpdates(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			errs[i] = db.Update(func(rwDB *WriteTx) error {
+			errs[i] = db.sess().Update(func(rwDB *WriteTx) error {
 				// Read current counter value.
 				val, ok, _, _, gerr := rwDB.Get("counter")
 				if gerr != nil {
@@ -442,7 +442,7 @@ func TestTx_SerializedUpdates(t *testing.T) {
 	}
 
 	// Because updates are serialized, counter should be exactly n.
-	val, ok, _, _, gerr := db.Get("counter")
+	val, ok, _, _, gerr := db.sess().Get("counter")
 	panicOn(gerr)
 	if !ok {
 		t.Fatal("counter not found after all updates")
@@ -459,7 +459,7 @@ func TestTx_UpdateIterator(t *testing.T) {
 	mustPut(t, db, "b", "2")
 	mustPut(t, db, "c", "3")
 
-	err := db.Update(func(rwDB *WriteTx) error {
+	err := db.sess().Update(func(rwDB *WriteTx) error {
 		it := rwDB.NewIter()
 		defer it.Close()
 
@@ -484,7 +484,7 @@ func TestTx_ViewIterator(t *testing.T) {
 	mustPut(t, db, "y", "20")
 	mustPut(t, db, "z", "30")
 
-	err := db.View(func(roDB *ReadOnlyTx) error {
+	err := db.sess().View(func(roDB *ReadOnlyTx) error {
 		it := roDB.NewIter()
 		defer it.Close()
 
@@ -510,7 +510,7 @@ func TestTx_MultipleIteratorsUpdate(t *testing.T) {
 	mustPut(t, db, "c", "3")
 	mustPut(t, db, "d", "4")
 
-	err := db.Update(func(rwDB *WriteTx) error {
+	err := db.sess().Update(func(rwDB *WriteTx) error {
 		it1 := rwDB.NewIter()
 		it2 := rwDB.NewIter()
 		defer it1.Close()
@@ -553,7 +553,7 @@ func TestTx_MultipleIteratorsView(t *testing.T) {
 	mustPut(t, db, "c", "3")
 	mustPut(t, db, "d", "4")
 
-	err := db.View(func(roDB *ReadOnlyTx) error {
+	err := db.sess().View(func(roDB *ReadOnlyTx) error {
 		it1 := roDB.NewIter()
 		it2 := roDB.NewIter()
 		defer it1.Close()
@@ -596,7 +596,7 @@ func TestTx_UpdateAscendDescend(t *testing.T) {
 	mustPut(t, db, "c", "3")
 	mustPut(t, db, "d", "4")
 
-	err := db.Update(func(rwDB *WriteTx) error {
+	err := db.sess().Update(func(rwDB *WriteTx) error {
 		// Ascend from "b".
 		var asc []string
 		rwDB.Ascend("b", func(key string, value []byte, vtyp uint64, hlc HLC) bool {
@@ -644,7 +644,7 @@ func TestTx_UpdateDeleteRange(t *testing.T) {
 	mustPut(t, db, "d", "4")
 	mustPut(t, db, "e", "5")
 
-	err := db.Update(func(rwDB *WriteTx) error {
+	err := db.sess().Update(func(rwDB *WriteTx) error {
 		// Delete range [b, d] inclusive.
 		n, _, err := rwDB.DeleteRange(false, "b", "d", true, true)
 		if err != nil {
@@ -672,7 +672,7 @@ func TestTx_ErrorPropagation(t *testing.T) {
 	sentinel := errors.New("test sentinel error")
 
 	// Update should propagate callback error.
-	err := db.Update(func(rwDB *WriteTx) error {
+	err := db.sess().Update(func(rwDB *WriteTx) error {
 		return sentinel
 	})
 	if !errors.Is(err, sentinel) {
@@ -680,7 +680,7 @@ func TestTx_ErrorPropagation(t *testing.T) {
 	}
 
 	// View should propagate callback error.
-	err = db.View(func(roDB *ReadOnlyTx) error {
+	err = db.sess().View(func(roDB *ReadOnlyTx) error {
 		return sentinel
 	})
 	if !errors.Is(err, sentinel) {

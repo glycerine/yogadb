@@ -22,16 +22,16 @@ func TestReloadSameDataWriteAmplificationBounded(t *testing.T) {
 		t.Fatal(err)
 	}
 	reloadSameData(t, db, keys)
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatalf("first load Sync: %v", err)
 	}
 	db.AllowReads()
-	firstLoad := db.SessionMetrics()
+	firstLoad := db.sess().MetricsSinceOpen()
 	t.Logf("first load metrics: writeAmp=%.3f kv128=%d memwal=%d redo=%d logical=%d total=%d",
 		firstLoad.WriteAmp, firstLoad.KV128BytesWritten, firstLoad.MemWALBytesWritten,
 		firstLoad.REDOLogBytesWritten, firstLoad.LogicalBytesWritten, firstLoad.TotalBytesWritten)
 
-	vacstat, err := db.VacuumKV()
+	vacstat, err := db.sess().VacuumKV()
 	if err != nil {
 		t.Fatalf("first load VacuumKV: %v", err)
 	}
@@ -44,11 +44,11 @@ func TestReloadSameDataWriteAmplificationBounded(t *testing.T) {
 		t.Fatal(err)
 	}
 	reloadSameData(t, db, keys)
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatalf("duplicate reload Sync: %v", err)
 	}
 	db.AllowReads()
-	duplicateLoad := db.SessionMetrics()
+	duplicateLoad := db.sess().MetricsSinceOpen()
 	t.Logf("duplicate reload metrics: writeAmp=%.3f kv128=%d memwal=%d redo=%d logical=%d total=%d",
 		duplicateLoad.WriteAmp, duplicateLoad.KV128BytesWritten, duplicateLoad.MemWALBytesWritten,
 		duplicateLoad.REDOLogBytesWritten, duplicateLoad.LogicalBytesWritten, duplicateLoad.TotalBytesWritten)
@@ -74,7 +74,7 @@ func reloadSameData(t *testing.T, db *FlexDB, keys []string) {
 	t.Helper()
 
 	const maxBatchCount = 1000
-	batch := db.NewBatch()
+	batch := db.sess().NewBatch()
 	defer batch.Close()
 	currentBatchCount := 0
 	for _, k := range keys {

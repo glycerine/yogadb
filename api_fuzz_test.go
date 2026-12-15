@@ -430,12 +430,12 @@ func apiFuzzRun(t *testing.T, seed uint64, memBudget int64) {
 		h.step(i, b)
 	}
 
-	if err := h.db.Sync(); err != nil {
+	if err := h.db.sess().Sync(); err != nil {
 		apiFuzzFatalIfNotQuota(t, err, "final Sync")
 		return
 	}
 	h.verifyModel("final")
-	if errs := h.db.CheckIntegrity(); len(errs) != 0 {
+	if errs := h.db.sess().CheckIntegrity(); len(errs) != 0 {
 		t.Fatalf("final CheckIntegrity found %d errors: %v", len(errs), errs)
 	}
 }
@@ -448,7 +448,7 @@ func (h *apiFuzzHarness) preAllowReads(data []byte) {
 		ops := h.randomOps(1+int((h.seed>>uint((b%8)*8))&7), true)
 		h.commitBatch(fmt.Sprintf("pre-AllowReads batch %d", b), ops, h.rng.Intn(4) == 0, h.rng.Intn(3) == 0)
 		if h.rng.Intn(3) == 0 {
-			if err := h.db.Sync(); err != nil {
+			if err := h.db.sess().Sync(); err != nil {
 				apiFuzzFatalIfNotQuota(h.t, err, "pre-AllowReads Sync")
 			}
 		}
@@ -456,7 +456,7 @@ func (h *apiFuzzHarness) preAllowReads(data []byte) {
 	}
 
 	if len(data) > 3 && data[2]&1 != 0 {
-		b := h.db.NewBatch()
+		b := h.db.sess().NewBatch()
 		_ = b.Set(apiFuzzKey(0), []byte("discarded"), 0)
 		b.Reset()
 		b.Close()
@@ -465,37 +465,37 @@ func (h *apiFuzzHarness) preAllowReads(data []byte) {
 
 func (h *apiFuzzHarness) expectBeforeAllowReadsPanics() {
 	checks := []func(){
-		func() { _, _, _, _, _ = h.db.Get(apiFuzzKey(h.rng.Intn(apiFuzzKeyCount))) },
-		func() { _, _ = h.db.GetKV(apiFuzzKey(h.rng.Intn(apiFuzzKeyCount))) },
-		func() { _, _, _ = h.db.Find(Exact, apiFuzzKey(h.rng.Intn(apiFuzzKeyCount))) },
-		func() { _ = h.db.LenApprox() },
-		func() { _, _ = h.db.LenApproxBigSmall() },
-		func() { _, _ = h.db.Put(apiFuzzKey(h.rng.Intn(apiFuzzKeyCount)), []byte("x"), 0) },
-		func() { _ = h.db.Delete(apiFuzzKey(h.rng.Intn(apiFuzzKeyCount))) },
-		func() { _, _, _ = h.db.DeleteRange(true, apiFuzzKey(0), apiFuzzKey(3), true, true) },
-		func() { _, _ = h.db.Clear(false) },
+		func() { _, _, _, _, _ = h.db.sess().Get(apiFuzzKey(h.rng.Intn(apiFuzzKeyCount))) },
+		func() { _, _ = h.db.sess().GetKV(apiFuzzKey(h.rng.Intn(apiFuzzKeyCount))) },
+		func() { _, _, _ = h.db.sess().Find(Exact, apiFuzzKey(h.rng.Intn(apiFuzzKeyCount))) },
+		func() { _ = h.db.sess().LenApprox() },
+		func() { _, _ = h.db.sess().LenApproxBigSmall() },
+		func() { _, _ = h.db.sess().Put(apiFuzzKey(h.rng.Intn(apiFuzzKeyCount)), []byte("x"), 0) },
+		func() { _ = h.db.sess().Delete(apiFuzzKey(h.rng.Intn(apiFuzzKeyCount))) },
+		func() { _, _, _ = h.db.sess().DeleteRange(true, apiFuzzKey(0), apiFuzzKey(3), true, true) },
+		func() { _, _ = h.db.sess().Clear(false) },
 		func() {
-			_ = h.db.Merge(apiFuzzKey(0), func([]byte, bool, uint64) ([]byte, bool, bool, uint64) {
+			_ = h.db.sess().Merge(apiFuzzKey(0), func([]byte, bool, uint64) ([]byte, bool, bool, uint64) {
 				return nil, false, false, 0
 			})
 		},
-		func() { _ = h.db.View(func(*ReadOnlyTx) error { return nil }) },
-		func() { _ = h.db.Update(func(*WriteTx) error { return nil }) },
+		func() { _ = h.db.sess().View(func(*ReadOnlyTx) error { return nil }) },
+		func() { _ = h.db.sess().Update(func(*WriteTx) error { return nil }) },
 		func() {
-			tx, err := h.db.BeginUpdate()
+			tx, err := h.db.sess().BeginUpdate()
 			if err == nil {
 				_ = tx.Rollback()
 			}
 		},
 		func() {
-			tx := h.db.BeginView()
+			tx := h.db.sess().BeginView()
 			if tx != nil {
 				tx.Close()
 			}
 		},
-		func() { _, _ = h.db.VacuumVLOG() },
-		func() { _, _ = h.db.VacuumKV() },
-		func() { _ = h.db.CheckIntegrity() },
+		func() { _, _ = h.db.sess().VacuumVLOG() },
+		func() { _, _ = h.db.sess().VacuumKV() },
+		func() { _ = h.db.sess().CheckIntegrity() },
 	}
 	n := 1 + h.rng.Intn(4)
 	for i := 0; i < n; i++ {
@@ -510,7 +510,7 @@ func (h *apiFuzzHarness) step(i int, b byte) {
 		key := apiFuzzKey(h.rng.Intn(apiFuzzKeyCount))
 		value := h.randomValue()
 		vtyp := h.randomVtyp()
-		if _, err := h.db.Put(key, value, vtyp); err != nil {
+		if _, err := h.db.sess().Put(key, value, vtyp); err != nil {
 			apiFuzzFatalIfNotQuota(h.t, err, "Put")
 			return
 		}
@@ -522,7 +522,7 @@ func (h *apiFuzzHarness) step(i int, b byte) {
 		h.maybeVerify("after Get")
 	case 2:
 		key := apiFuzzKey(h.rng.Intn(apiFuzzKeyCount))
-		if err := h.db.Delete(key); err != nil {
+		if err := h.db.sess().Delete(key); err != nil {
 			apiFuzzFatalIfNotQuota(h.t, err, "Delete")
 			return
 		}
@@ -551,7 +551,7 @@ func (h *apiFuzzHarness) step(i int, b byte) {
 	case 12:
 		h.exerciseIter()
 	case 13:
-		if err := h.db.Sync(); err != nil {
+		if err := h.db.sess().Sync(); err != nil {
 			apiFuzzFatalIfNotQuota(h.t, err, "Sync")
 			return
 		}
@@ -563,10 +563,10 @@ func (h *apiFuzzHarness) step(i int, b byte) {
 	case 16:
 		h.crashTransactionAtomicity()
 	case 17:
-		_ = h.db.SessionMetrics()
-		_ = h.db.CumulativeMetrics()
+		_ = h.db.sess().MetricsSinceOpen()
+		_ = h.db.sess().CumulativeMetrics()
 		if h.rng.Intn(3) == 0 {
-			if errs := h.db.CheckIntegrity(); len(errs) != 0 {
+			if errs := h.db.sess().CheckIntegrity(); len(errs) != 0 {
 				h.t.Fatalf("CheckIntegrity found %d errors: %v", len(errs), errs)
 			}
 		}
@@ -578,7 +578,7 @@ func (h *apiFuzzHarness) step(i int, b byte) {
 }
 
 func (h *apiFuzzHarness) commitBatch(phase string, ops []apiFuzzOp, doFsync bool, metrics bool) {
-	b := h.db.NewBatch()
+	b := h.db.sess().NewBatch()
 	pending := apiFuzzCloneModel(h.model)
 	for i, op := range ops {
 		if op.delete {
@@ -638,7 +638,7 @@ func (h *apiFuzzHarness) mergeOne() {
 	newValue := h.randomValue()
 	newVtyp := h.randomVtyp()
 	called := false
-	err := h.db.Merge(key, func(oldVal []byte, exists bool, oldVtyp uint64) ([]byte, bool, bool, uint64) {
+	err := h.db.sess().Merge(key, func(oldVal []byte, exists bool, oldVtyp uint64) ([]byte, bool, bool, uint64) {
 		called = true
 		if exists != wantExists {
 			h.t.Fatalf("Merge callback key=%q exists=%v want %v; model keys=%v",
@@ -689,7 +689,7 @@ func (h *apiFuzzHarness) deleteRange() {
 	endInclusive := h.rng.Intn(2) == 0
 	includeLarge := h.rng.Intn(3) != 0
 	before := apiFuzzCloneModel(h.model)
-	_, _, err := h.db.DeleteRange(includeLarge, beg, end, begInclusive, endInclusive)
+	_, _, err := h.db.sess().DeleteRange(includeLarge, beg, end, begInclusive, endInclusive)
 	if beg != "" && end != "" && beg > end {
 		if err == nil {
 			h.t.Fatalf("DeleteRange(%q,%q) succeeded with beg > end", beg, end)
@@ -712,7 +712,7 @@ func (h *apiFuzzHarness) deleteRange() {
 
 func (h *apiFuzzHarness) clear() {
 	includeLarge := h.rng.Intn(3) != 0
-	if _, err := h.db.Clear(includeLarge); err != nil {
+	if _, err := h.db.sess().Clear(includeLarge); err != nil {
 		apiFuzzFatalIfNotQuota(h.t, err, "Clear")
 		return
 	}
@@ -729,7 +729,7 @@ func (h *apiFuzzHarness) clear() {
 func (h *apiFuzzHarness) updateCommit() {
 	ops := h.randomOps(1+h.rng.Intn(8), false)
 	pending := apiFuzzCloneModel(h.model)
-	err := h.db.Update(func(tx *WriteTx) error {
+	err := h.db.sess().Update(func(tx *WriteTx) error {
 		_ = h.applyTxOps(tx, pending, ops, false)
 		h.exerciseWriteTxReaders(tx, pending)
 		return nil
@@ -747,7 +747,7 @@ func (h *apiFuzzHarness) updateRollback() {
 	before := apiFuzzCloneModel(h.model)
 	rollbackBaseline := before
 	sentinel := errors.New("api fuzz rollback")
-	err := h.db.Update(func(tx *WriteTx) error {
+	err := h.db.sess().Update(func(tx *WriteTx) error {
 		pending := apiFuzzCloneModel(h.model)
 		if baseline := h.applyTxOps(tx, pending, ops, false); baseline != nil {
 			rollbackBaseline = baseline
@@ -764,7 +764,7 @@ func (h *apiFuzzHarness) updateRollback() {
 }
 
 func (h *apiFuzzHarness) beginUpdateManual() {
-	tx, err := h.db.BeginUpdate()
+	tx, err := h.db.sess().BeginUpdate()
 	if err != nil {
 		apiFuzzFatalIfNotQuota(h.t, err, "BeginUpdate")
 		return
@@ -809,7 +809,7 @@ func (h *apiFuzzHarness) crashTransactionAtomicity() {
 	// Establish a durable baseline before simulating power loss. Without this,
 	// crash recovery may legitimately expose an older durable state that differs
 	// from the live model because unrelated earlier operations were unsynced.
-	if err := h.db.Sync(); err != nil {
+	if err := h.db.sess().Sync(); err != nil {
 		apiFuzzFatalIfNotQuota(h.t, err, "pre-crash Sync")
 		return
 	}
@@ -819,7 +819,7 @@ func (h *apiFuzzHarness) crashTransactionAtomicity() {
 	before := apiFuzzCloneModel(h.model)
 	after := apiFuzzCloneModel(h.model)
 
-	tx, err := h.db.BeginUpdate()
+	tx, err := h.db.sess().BeginUpdate()
 	if err != nil {
 		apiFuzzFatalIfNotQuota(h.t, err, "BeginUpdate crash probe")
 		return
@@ -842,7 +842,7 @@ func (h *apiFuzzHarness) crashTransactionAtomicity() {
 	}
 	h.verifyModel("after incomplete transaction rollback")
 
-	tx, err = h.db.BeginUpdate()
+	tx, err = h.db.sess().BeginUpdate()
 	if err != nil {
 		apiFuzzFatalIfNotQuota(h.t, err, "BeginUpdate committed crash probe")
 		return
@@ -1167,7 +1167,7 @@ func (h *apiFuzzHarness) expectRODescendRange(ro *ReadOnlyTx, model *apiFuzzMode
 }
 
 func (h *apiFuzzHarness) exerciseView() {
-	err := h.db.View(func(ro *ReadOnlyTx) error {
+	err := h.db.sess().View(func(ro *ReadOnlyTx) error {
 		if ro.LenExact() != int64(h.model.Len()) {
 			h.t.Fatalf("ro.Len=%d want %d", ro.LenExact(), h.model.Len())
 		}
@@ -1255,7 +1255,7 @@ func (h *apiFuzzHarness) exerciseView() {
 }
 
 func (h *apiFuzzHarness) beginView() {
-	ro := h.db.BeginView()
+	ro := h.db.sess().BeginView()
 	defer ro.Close()
 	key := apiFuzzKey(h.rng.Intn(apiFuzzKeyCount))
 	h.expectROGet(ro, key)
@@ -1285,7 +1285,7 @@ func (h *apiFuzzHarness) exerciseFind() {
 		case 3:
 			smod |= SKIP_VALUES
 		}
-		kvc, exact, err := h.db.Find(smod, key)
+		kvc, exact, err := h.db.sess().Find(smod, key)
 		if err != nil {
 			apiFuzzFatalIfNotQuota(h.t, err, "Find")
 			return
@@ -1300,7 +1300,7 @@ func (h *apiFuzzHarness) exerciseFind() {
 			kvc.Close()
 		}
 	}
-	kvc, err := h.db.GetKV(key)
+	kvc, err := h.db.sess().GetKV(key)
 	if err != nil {
 		apiFuzzFatalIfNotQuota(h.t, err, "GetKV")
 		return
@@ -1309,7 +1309,7 @@ func (h *apiFuzzHarness) exerciseFind() {
 	h.checkKVC("GetKV", kvc, want, wantFound, false)
 	if kvc != nil {
 		if kvc.Large() {
-			val, vtyp, _, err := h.db.FetchLarge(&kvc.KV)
+			val, vtyp, _, err := h.db.sess().FetchLarge(&kvc.KV)
 			if err != nil {
 				h.t.Fatalf("FetchLarge: %v", err)
 			}
@@ -1324,7 +1324,7 @@ func (h *apiFuzzHarness) exerciseFind() {
 }
 
 func (h *apiFuzzHarness) exerciseIter() {
-	err := h.db.View(func(ro *ReadOnlyTx) error {
+	err := h.db.sess().View(func(ro *ReadOnlyTx) error {
 		keys := apiFuzzSortedKeys(h.model)
 		it := ro.NewIter()
 		defer it.Close()
@@ -1404,12 +1404,12 @@ func (h *apiFuzzHarness) exerciseIter() {
 
 func (h *apiFuzzHarness) vacuum() {
 	if h.rng.Intn(2) == 0 {
-		if _, err := h.db.VacuumVLOG(); err != nil {
+		if _, err := h.db.sess().VacuumVLOG(); err != nil {
 			apiFuzzFatalIfNotQuota(h.t, err, "VacuumVLOG")
 			return
 		}
 	}
-	if _, err := h.db.VacuumKV(); err != nil {
+	if _, err := h.db.sess().VacuumKV(); err != nil {
 		apiFuzzFatalIfNotQuota(h.t, err, "VacuumKV")
 		return
 	}
@@ -1418,7 +1418,7 @@ func (h *apiFuzzHarness) vacuum() {
 
 func (h *apiFuzzHarness) reopen() {
 	if h.rng.Intn(2) == 0 {
-		if err := h.db.Sync(); err != nil {
+		if err := h.db.sess().Sync(); err != nil {
 			apiFuzzFatalIfNotQuota(h.t, err, "reopen Sync")
 			return
 		}
@@ -1463,7 +1463,7 @@ func apiFuzzVerifyModel(t *testing.T, db *FlexDB, model *apiFuzzModel, phase str
 	t.Helper()
 	wantKeys := apiFuzzSortedKeys(model)
 	var gotKeys []string
-	if err := db.View(func(ro *ReadOnlyTx) error {
+	if err := db.sess().View(func(ro *ReadOnlyTx) error {
 		it := ro.NewIter()
 		defer it.Close()
 		for it.SeekFirst(); it.Valid(); it.Next() {
@@ -1493,7 +1493,7 @@ func apiFuzzVerifyModel(t *testing.T, db *FlexDB, model *apiFuzzModel, phase str
 	}
 	for i := 0; i < apiFuzzKeyCount; i++ {
 		key := apiFuzzKey(i)
-		got, found, gotVtyp, _, err := db.Get(key)
+		got, found, gotVtyp, _, err := db.sess().Get(key)
 		if err != nil {
 			t.Fatalf("%s Get(%q): %v", phase, key, err)
 		}
@@ -1506,11 +1506,11 @@ func apiFuzzVerifyModel(t *testing.T, db *FlexDB, model *apiFuzzModel, phase str
 				phase, key, len(got), gotVtyp, len(want.value), want.vtyp)
 		}
 	}
-	if got := db.LenExact(); got != int64(model.Len()) {
+	if got := db.sess().LenExact(); got != int64(model.Len()) {
 		t.Fatalf("%s Len=%d want %d; iterator keys=%v model keys=%v", phase, got, model.Len(), gotKeys, wantKeys)
 	}
 	wantBig, wantSmall := apiFuzzBigSmall(model)
-	gotBig, gotSmall := db.LenBigSmallExact()
+	gotBig, gotSmall := db.sess().LenBigSmallExact()
 	if gotBig != wantBig || gotSmall != wantSmall {
 		t.Fatalf("%s LenBigSmall=(%d,%d) want (%d,%d); iterator keys=%v model keys=%v",
 			phase, gotBig, gotSmall, wantBig, wantSmall, gotKeys, wantKeys)
@@ -1518,7 +1518,7 @@ func apiFuzzVerifyModel(t *testing.T, db *FlexDB, model *apiFuzzModel, phase str
 }
 
 func (h *apiFuzzHarness) expectGet(context, key string) {
-	got, found, gotVtyp, _, err := h.db.Get(key)
+	got, found, gotVtyp, _, err := h.db.sess().Get(key)
 	if err != nil {
 		apiFuzzFatalIfNotQuota(h.t, err, context)
 		return

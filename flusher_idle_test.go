@@ -22,11 +22,11 @@ func TestIdleFlusherLeavesViewsAlone(t *testing.T) {
 	const wait = 3 * time.Second
 	fill := func(t *testing.T, db *FlexDB) {
 		for i := 0; i < 100; i++ {
-			if _, err := db.Put(fmt.Sprintf("k%03d", i), []byte("v"), 0); err != nil {
+			if _, err := db.sess().Put(fmt.Sprintf("k%03d", i), []byte("v"), 0); err != nil {
 				t.Fatalf("Put: %v", err)
 			}
 		}
-		if err := db.Sync(); err != nil {
+		if err := db.sess().Sync(); err != nil {
 			t.Fatalf("Sync: %v", err)
 		}
 		if db.frozen != nil || !db.mt.empty.Load() {
@@ -51,7 +51,7 @@ func TestIdleFlusherLeavesViewsAlone(t *testing.T) {
 	t.Run("tick", func(t *testing.T) {
 		db, _ := openTestDB(t, &Config{DisableBackgroundFlush: true})
 		fill(t, db)
-		ro := db.BeginView()
+		ro := db.sess().BeginView()
 		defer ro.Close()
 		inTime, err := within(ro, db.doFlush)
 		if err != nil {
@@ -68,13 +68,13 @@ func TestIdleFlusherLeavesViewsAlone(t *testing.T) {
 	t.Run("tick-snapshot", func(t *testing.T) {
 		db, _ := openTestDB(t, &Config{DisableBackgroundFlush: true})
 		fill(t, db)
-		if _, err := db.BeginSnapshot(); err != nil {
+		if _, err := db.sess().BeginSnapshot(); err != nil {
 			t.Fatalf("BeginSnapshot: %v", err)
 		}
 		if err := db.doFlush(); err != nil { // publishes the root
 			t.Fatalf("doFlush: %v", err)
 		}
-		ro := db.BeginView()
+		ro := db.sess().BeginView()
 		defer ro.Close()
 		inTime, err := within(ro, db.doFlush)
 		if err != nil {
@@ -94,13 +94,13 @@ func TestIdleFlusherLeavesViewsAlone(t *testing.T) {
 			f    func() error
 		}{
 			{"a second View", func() error {
-				return db.View(func(ro *ReadOnlyTx) error {
+				return db.sess().View(func(ro *ReadOnlyTx) error {
 					_, _, _, _, err := ro.Get("k007")
 					return err
 				})
 			}},
 			{"a Batch commit", func() error {
-				b := db.NewBatch()
+				b := db.sess().NewBatch()
 				defer b.Close()
 				if err := b.Set("k007", []byte("w"), 0); err != nil {
 					return err
@@ -110,7 +110,7 @@ func TestIdleFlusherLeavesViewsAlone(t *testing.T) {
 			}},
 		}
 		for _, op := range ops {
-			ro := db.BeginView()
+			ro := db.sess().BeginView()
 			time.Sleep(50 * time.Millisecond) // some ticks
 			inTime, err := within(ro, op.f)
 			ro.Close()
@@ -121,7 +121,7 @@ func TestIdleFlusherLeavesViewsAlone(t *testing.T) {
 				t.Fatalf("%s waited %v, until the open View closed: an idle flusher was in its way", op.name, wait)
 			}
 			// Nothing to flush again for the next one.
-			if err := db.Sync(); err != nil {
+			if err := db.sess().Sync(); err != nil {
 				t.Fatalf("Sync: %v", err)
 			}
 		}

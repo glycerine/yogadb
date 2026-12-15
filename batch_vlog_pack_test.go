@@ -59,7 +59,7 @@ func TestBatch_VLOGValuesReadableAndDurable(t *testing.T) {
 				for r := 0; r < rounds; r++ {
 					for i := 0; i < n; i++ {
 						key := fmt.Sprintf("k%d-%05d", r, i)
-						got, found, _, _, err := db.Get(key)
+						got, found, _, _, err := db.sess().Get(key)
 						if err != nil || !found {
 							t.Fatalf("Get(%q): found=%v err=%v", key, found, err)
 						}
@@ -70,7 +70,7 @@ func TestBatch_VLOGValuesReadableAndDurable(t *testing.T) {
 				}
 			}
 			for r := 0; r < rounds; r++ {
-				b := db.NewBatch()
+				b := db.sess().NewBatch()
 				for i := 0; i < n; i++ {
 					panicOn(b.Set(fmt.Sprintf("k%d-%05d", r, i), batchVlogPackValue(r, i), 0))
 				}
@@ -89,7 +89,7 @@ func TestBatch_VLOGValuesReadableAndDurable(t *testing.T) {
 			}
 			db2.AllowReads()
 			check(db2, rounds)
-			if errs := db2.CheckIntegrity(); len(errs) != 0 {
+			if errs := db2.sess().CheckIntegrity(); len(errs) != 0 {
 				t.Fatalf("CheckIntegrity after crash: %v", errs)
 			}
 			db2.Close()

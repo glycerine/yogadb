@@ -37,13 +37,13 @@ func runWriteBench(args []string) {
 	case "zipf":
 		db.AllowReads()
 		// Zipfian writes — each goroutine gets its own Zipfian generator.
-		RunParallel("write-zipf", cf.Threads, cf.Count, func(workerID int, rng *rand.Rand, db *yogadb.FlexDB, ops int64) int64 {
+		RunParallel("write-zipf", cf.Threads, cf.Count, func(workerID int, rng *rand.Rand, s *yogadb.SessionPerGoro, ops int64) int64 {
 			zipf := NewZipfian(rng, 0, maxKey)
 			keyBuf := make([]byte, p.KeyLen)
 			success := int64(0)
 			for i := int64(0); i < ops; i++ {
 				k := string(hexKeyBuf(keyBuf, zipf.Next(), p.KeyLen))
-				if _, err := db.Put(k, val, 0); err == nil {
+				if _, err := s.Put(k, val, 0); err == nil {
 					success++
 				}
 			}
@@ -53,13 +53,13 @@ func runWriteBench(args []string) {
 	case "czipf":
 		db.AllowReads()
 		// Clustered Zipfian writes — aggregated hot spots.
-		RunParallel("write-czipf", cf.Threads, cf.Count, func(workerID int, rng *rand.Rand, db *yogadb.FlexDB, ops int64) int64 {
+		RunParallel("write-czipf", cf.Threads, cf.Count, func(workerID int, rng *rand.Rand, s *yogadb.SessionPerGoro, ops int64) int64 {
 			czipf := NewClusteredZipfian(rng, 0, maxKey, 1000)
 			keyBuf := make([]byte, p.KeyLen)
 			success := int64(0)
 			for i := int64(0); i < ops; i++ {
 				k := string(hexKeyBuf(keyBuf, czipf.Next(), p.KeyLen))
-				if _, err := db.Put(k, val, 0); err == nil {
+				if _, err := s.Put(k, val, 0); err == nil {
 					success++
 				}
 			}

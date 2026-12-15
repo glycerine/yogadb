@@ -48,7 +48,7 @@ func TestYCSBAllowReadsFsyncCountAfter100MBFill(t *testing.T) {
 	}
 	db.AllowReads()
 
-	metricsBatch := db.NewBatch()
+	metricsBatch := db.NewSessionPerGoro().NewBatch()
 	_, m, err := metricsBatch.CommitGetMetrics(false)
 	metricsBatch.Close()
 	if err != nil {

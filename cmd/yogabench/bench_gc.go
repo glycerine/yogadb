@@ -44,13 +44,13 @@ func runGCBench(args []string) {
 	switch cf.Dist {
 	case "zipf":
 		RunParallel("gc-overwrite-zipf", 4, overwriteOps,
-			func(workerID int, rng *rand.Rand, db *yogadb.FlexDB, ops int64) int64 {
+			func(workerID int, rng *rand.Rand, s *yogadb.SessionPerGoro, ops int64) int64 {
 				zipf := NewZipfian(rng, 0, maxKey)
 				keyBuf := make([]byte, p.KeyLen)
 				success := int64(0)
 				for i := int64(0); i < ops; i++ {
 					k := string(hexKeyBuf(keyBuf, zipf.Next(), p.KeyLen))
-					if _, err := db.Put(k, val, 0); err == nil {
+					if _, err := s.Put(k, val, 0); err == nil {
 						success++
 					}
 				}
@@ -59,13 +59,13 @@ func runGCBench(args []string) {
 
 	case "czipf":
 		RunParallel("gc-overwrite-czipf", 4, overwriteOps,
-			func(workerID int, rng *rand.Rand, db *yogadb.FlexDB, ops int64) int64 {
+			func(workerID int, rng *rand.Rand, s *yogadb.SessionPerGoro, ops int64) int64 {
 				czipf := NewClusteredZipfian(rng, 0, maxKey, 1000)
 				keyBuf := make([]byte, p.KeyLen)
 				success := int64(0)
 				for i := int64(0); i < ops; i++ {
 					k := string(hexKeyBuf(keyBuf, czipf.Next(), p.KeyLen))
-					if _, err := db.Put(k, val, 0); err == nil {
+					if _, err := s.Put(k, val, 0); err == nil {
 						success++
 					}
 				}

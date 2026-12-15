@@ -33,7 +33,7 @@ func TestBatch_VLOGValueBuffersReused(t *testing.T) {
 	commit := func() {
 		var a, b runtime.MemStats
 		runtime.ReadMemStats(&a)
-		bt := db.NewBatch()
+		bt := db.sess().NewBatch()
 		for i := 0; i < perBatch; i++ {
 			panicOn(bt.SetBytes(keys[k], vals[k%len(vals)], 0))
 			k++
@@ -69,7 +69,7 @@ func TestBatch_ReusedValueBuffersKeepValues(t *testing.T) {
 	want := map[string][]byte{}
 	k := 0
 	for round := 0; round < 12; round++ {
-		b := db.NewBatch()
+		b := db.sess().NewBatch()
 		for i := 0; i < 1500; i++ {
 			var v []byte
 			switch {
@@ -90,13 +90,13 @@ func TestBatch_ReusedValueBuffersKeepValues(t *testing.T) {
 	check := func(when string) {
 		t.Helper()
 		for key, v := range want {
-			got, ok, _, _, err := db.Get(key)
+			got, ok, _, _, err := db.sess().Get(key)
 			if err != nil || !ok || string(got) != string(v) {
 				t.Fatalf("%s: Get(%q) = %d bytes, found %v, err %v; want the %d bytes committed", when, key, len(got), ok, err, len(v))
 			}
 		}
 		n := 0
-		db.View(func(ro *ReadOnlyTx) error {
+		db.sess().View(func(ro *ReadOnlyTx) error {
 			it := ro.NewIter()
 			defer it.Close()
 			for it.SeekFirst(); it.Valid(); it.Next() {
@@ -113,6 +113,6 @@ func TestBatch_ReusedValueBuffersKeepValues(t *testing.T) {
 		}
 	}
 	check("in the memtable")
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	check("after a flush")
 }

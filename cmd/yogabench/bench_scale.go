@@ -40,13 +40,13 @@ func runScaleWriteBench(args []string) {
 		opsPerThread := cf.Count / int64(nt)
 
 		RunParallel(fmt.Sprintf("scale-write-t%d", nt), nt, opsPerThread*int64(nt),
-			func(workerID int, rng *rand.Rand, db *yogadb.FlexDB, ops int64) int64 {
+			func(workerID int, rng *rand.Rand, s *yogadb.SessionPerGoro, ops int64) int64 {
 				zipf := NewZipfian(rng, 0, maxKey)
 				keyBuf := make([]byte, p.KeyLen)
 				success := int64(0)
 				for i := int64(0); i < ops; i++ {
 					k := string(hexKeyBuf(keyBuf, zipf.Next(), p.KeyLen))
-					if _, err := db.Put(k, val, 0); err == nil {
+					if _, err := s.Put(k, val, 0); err == nil {
 						success++
 					}
 				}
@@ -84,14 +84,14 @@ func runScaleReadBench(args []string) {
 
 	// Warmup
 	fmt.Println("--- Warmup ---")
-	RunParallel("warmup", 1, cf.Count/64, func(workerID int, rng *rand.Rand, db *yogadb.FlexDB, ops int64) int64 {
+	RunParallel("warmup", 1, cf.Count/64, func(workerID int, rng *rand.Rand, s *yogadb.SessionPerGoro, ops int64) int64 {
 		zipf := NewZipfian(rng, 0, maxKey)
 		keyBuf := make([]byte, p.KeyLen)
 		val := makeValue(p.ValLen)
 		success := int64(0)
 		for i := int64(0); i < ops; i++ {
 			k := string(hexKeyBuf(keyBuf, zipf.Next(), p.KeyLen))
-			if _, err := db.Put(k, val, 0); err == nil {
+			if _, err := s.Put(k, val, 0); err == nil {
 				success++
 			}
 		}
@@ -101,13 +101,13 @@ func runScaleReadBench(args []string) {
 	// Point read scalability
 	for _, nt := range threads {
 		RunTimed(fmt.Sprintf("scale-get-t%d", nt), nt, cf.Duration,
-			func(workerID int, rng *rand.Rand, db *yogadb.FlexDB, ops int64) int64 {
+			func(workerID int, rng *rand.Rand, s *yogadb.SessionPerGoro, ops int64) int64 {
 				zipf := NewZipfian(rng, 0, maxKey)
 				keyBuf := make([]byte, p.KeyLen)
 				success := int64(0)
 				for i := int64(0); i < ops; i++ {
 					k := string(hexKeyBuf(keyBuf, zipf.Next(), p.KeyLen))
-					if _, found, _, _, _ := db.Get(k); found {
+					if _, found, _, _, _ := s.Get(k); found {
 						success++
 					}
 				}
@@ -118,13 +118,13 @@ func runScaleReadBench(args []string) {
 	// Scan scalability (scan length 50)
 	for _, nt := range threads {
 		RunTimed(fmt.Sprintf("scale-scan50-t%d", nt), nt, cf.Duration,
-			func(workerID int, rng *rand.Rand, db *yogadb.FlexDB, ops int64) int64 {
+			func(workerID int, rng *rand.Rand, s *yogadb.SessionPerGoro, ops int64) int64 {
 				zipf := NewZipfian(rng, 0, maxKey)
 				keyBuf := make([]byte, p.KeyLen)
 				success := int64(0)
 				for i := int64(0); i < ops; i++ {
 					k := string(hexKeyBuf(keyBuf, zipf.Next(), p.KeyLen))
-					db.View(func(ro *yogadb.ReadOnlyTx) error {
+					s.View(func(ro *yogadb.ReadOnlyTx) error {
 						it := ro.NewIter()
 						it.Seek(k)
 						for j := 0; j < 50; j++ {

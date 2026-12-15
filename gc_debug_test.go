@@ -29,11 +29,11 @@ func TestGC_DebugDiskGrowth(t *testing.T) {
 	for r := 0; r <= 9; r++ {
 		for i, k := range keys {
 			val := fmt.Sprintf("val-round%d-%06d-padding-data-here", r, i)
-			if _, err := db.Put(k, []byte(val), 0); err != nil {
+			if _, err := db.sess().Put(k, []byte(val), 0); err != nil {
 				t.Fatal(err)
 			}
 		}
-		db.Sync()
+		db.sess().Sync()
 
 		// List files and sizes
 		entries, _ := fs.ReadDir(dir)

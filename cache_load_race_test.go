@@ -17,7 +17,7 @@ func TestIntervalCache_ConcurrentColdReadersSeeAllKeys(t *testing.T) {
 	for i := 0; i < n; i++ {
 		mustPut(t, db, fmt.Sprintf("k%06d", i), "value")
 	}
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatal(err)
 	}
 	db.Close()
@@ -34,7 +34,7 @@ func TestIntervalCache_ConcurrentColdReadersSeeAllKeys(t *testing.T) {
 					return
 				default:
 				}
-				db.Put(fmt.Sprintf("w%06d", i), []byte("x"), 0)
+				db.sess().Put(fmt.Sprintf("w%06d", i), []byte("x"), 0)
 			}
 		}()
 		var wg sync.WaitGroup
@@ -46,7 +46,7 @@ func TestIntervalCache_ConcurrentColdReadersSeeAllKeys(t *testing.T) {
 				for j := 0; j < 300; j++ {
 					lo := (g*7919 + j*104729) % (n - 50)
 					c := 0
-					db.View(func(tx *ReadOnlyTx) error {
+					db.sess().View(func(tx *ReadOnlyTx) error {
 						tx.AscendRange(fmt.Sprintf("k%06d", lo), fmt.Sprintf("k%06d", lo+50), func(string, []byte, uint64, HLC) bool {
 							c++
 							return true

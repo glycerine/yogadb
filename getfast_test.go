@@ -26,11 +26,11 @@ func TestGetFastReadAfterReturn(t *testing.T) {
 	key := func(i int) string { return fmt.Sprintf("key%05d", i) }
 	var ret [n]atomic.Int64
 	for i := 0; i < n; i++ {
-		_, err := db.Put(key(i), []byte("1"), 0)
+		_, err := db.sess().Put(key(i), []byte("1"), 0)
 		panicOn(err)
 		ret[i].Store(1)
 	}
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 
 	var stop atomic.Bool
 	var wg sync.WaitGroup
@@ -48,7 +48,7 @@ func TestGetFastReadAfterReturn(t *testing.T) {
 				if done {
 					fast.Add(1)
 				} else {
-					v, ok, _, _, err = db.Get(key(i))
+					v, ok, _, _, err = db.sess().Get(key(i))
 				}
 				if err != nil || !ok {
 					errs <- fmt.Errorf("Get(%s): ok %v err %v", key(i), ok, err)
@@ -82,12 +82,12 @@ func TestGetFastReadAfterReturn(t *testing.T) {
 			if j%3 == 0 {
 				val += big // longer rows: intervals split
 			}
-			_, err := db.Put(key(i), []byte(val), 0)
+			_, err := db.sess().Put(key(i), []byte(val), 0)
 			panicOn(err)
 			ret[i].Store(v)
 		}
 		if round%4 == 3 {
-			panicOn(db.Sync())
+			panicOn(db.sess().Sync())
 		}
 	}
 	stop.Store(true)
@@ -121,14 +121,14 @@ func TestViewGetNotBlockedByWriters(t *testing.T) {
 	defer db.Close()
 	db.AllowReads()
 	for i := 0; i < 2000; i++ {
-		_, err := db.Put(fmt.Sprintf("k%05d", i), []byte("v"), 0)
+		_, err := db.sess().Put(fmt.Sprintf("k%05d", i), []byte("v"), 0)
 		panicOn(err)
 	}
-	panicOn(db.Sync())
-	_, err = db.Put("m", []byte("mem"), 0)
+	panicOn(db.sess().Sync())
+	_, err = db.sess().Put("m", []byte("mem"), 0)
 	panicOn(err)
 	L := &db.topMutRW
-	panicOn(db.View(func(ro *ReadOnlyTx) error {
+	panicOn(db.sess().View(func(ro *ReadOnlyTx) error {
 		L.lockFlush()
 		L.sweepR()
 		ks := &db.mt.shards[memShardOf(xxhash.Sum64String("m"))].ks
@@ -177,10 +177,10 @@ func TestFetchLargeNotBlockedByFlusher(t *testing.T) {
 	for i := range big {
 		big[i] = byte('a' + i%26)
 	}
-	_, err = db.Put("big", big, 0)
+	_, err = db.sess().Put("big", big, 0)
 	panicOn(err)
-	panicOn(db.Sync())
-	kvc, _, err := db.Find(Exact, "big")
+	panicOn(db.sess().Sync())
+	kvc, _, err := db.sess().Find(Exact, "big")
 	panicOn(err)
 	if kvc == nil || !kvc.Large() {
 		t.Fatalf("no large value")
@@ -191,7 +191,7 @@ func TestFetchLargeNotBlockedByFlusher(t *testing.T) {
 	L.sweepR()
 	done := make(chan []byte, 1)
 	go func() {
-		v, _, _, err := db.FetchLarge(&kvc.KV)
+		v, _, _, err := db.sess().FetchLarge(&kvc.KV)
 		panicOn(err)
 		done <- v
 	}()
@@ -220,11 +220,11 @@ func TestOrderedFindNotBlockedByFlusher(t *testing.T) {
 	defer db.Close()
 	db.AllowReads()
 	for i := 0; i < 2000; i++ {
-		_, err := db.Put(fmt.Sprintf("k%05d", i), []byte("v"), 0)
+		_, err := db.sess().Put(fmt.Sprintf("k%05d", i), []byte("v"), 0)
 		panicOn(err)
 	}
-	panicOn(db.Sync())
-	_, err = db.Put("k00100x", []byte("mem"), 0)
+	panicOn(db.sess().Sync())
+	_, err = db.sess().Put("k00100x", []byte("mem"), 0)
 	panicOn(err)
 	L := &db.topMutRW
 	L.lockFlush()
@@ -236,7 +236,7 @@ func TestOrderedFindNotBlockedByFlusher(t *testing.T) {
 			smod SearchModifier
 			key  string
 		}{{GTE, "k00100w"}, {GT, "k00100x"}, {LT, "k00100y"}} {
-			kvc, _, err := db.Find(q.smod, q.key)
+			kvc, _, err := db.sess().Find(q.smod, q.key)
 			panicOn(err)
 			if kvc == nil {
 				done <- res{"missing", ""}
@@ -276,21 +276,21 @@ func TestExactFindNotBlockedByFlusher(t *testing.T) {
 	defer db.Close()
 	db.AllowReads()
 	for i := 0; i < 2000; i++ {
-		_, err := db.Put(fmt.Sprintf("k%05d", i), []byte("v"), 0)
+		_, err := db.sess().Put(fmt.Sprintf("k%05d", i), []byte("v"), 0)
 		panicOn(err)
 	}
 	big := make([]byte, 1000)
 	for i := range big {
 		big[i] = byte('a' + i%26)
 	}
-	_, err = db.Put("big", big, 0)
+	_, err = db.sess().Put("big", big, 0)
 	panicOn(err)
-	panicOn(db.Sync())
-	_, err = db.Put("k00100x", []byte("mem"), 0)
+	panicOn(db.sess().Sync())
+	_, err = db.sess().Put("k00100x", []byte("mem"), 0)
 	panicOn(err)
 	// Warm: the lower-layer reads are cache hits.
 	for _, k := range []string{"k00101", "big", "k00100y"} {
-		kvc, _, err := db.Find(Exact, k)
+		kvc, _, err := db.sess().Find(Exact, k)
 		panicOn(err)
 		kvc.Close()
 	}
@@ -301,7 +301,7 @@ func TestExactFindNotBlockedByFlusher(t *testing.T) {
 	done := make(chan string, len(keys))
 	go func() {
 		for _, k := range keys {
-			kvc, err := db.GetKV(k)
+			kvc, err := db.sess().GetKV(k)
 			panicOn(err)
 			if kvc == nil {
 				done <- "missing"
@@ -340,24 +340,24 @@ func TestReadsTakeNoStripe(t *testing.T) {
 	defer db.Close()
 	db.AllowReads()
 	for i := 0; i < 2000; i++ {
-		_, err := db.Put(fmt.Sprintf("k%05d", i), []byte("v"), 0)
+		_, err := db.sess().Put(fmt.Sprintf("k%05d", i), []byte("v"), 0)
 		panicOn(err)
 	}
-	panicOn(db.Sync())
-	_, err = db.Put("k00100x", []byte("mem"), 0)
+	panicOn(db.sess().Sync())
+	_, err = db.sess().Put("k00100x", []byte("mem"), 0)
 	panicOn(err)
 	read := func() {
 		for i := 0; i < 2000; i += 7 {
-			_, _, _, _, err := db.Get(fmt.Sprintf("k%05d", i))
+			_, _, _, _, err := db.sess().Get(fmt.Sprintf("k%05d", i))
 			panicOn(err)
-			kvc, _, err := db.Find(Exact, fmt.Sprintf("k%05d", i))
+			kvc, _, err := db.sess().Find(Exact, fmt.Sprintf("k%05d", i))
 			panicOn(err)
 			kvc.Close()
-			kvc, _, err = db.Find(GT, fmt.Sprintf("k%05d", i))
+			kvc, _, err = db.sess().Find(GT, fmt.Sprintf("k%05d", i))
 			panicOn(err)
 			kvc.Close()
 		}
-		panicOn(db.View(func(ro *ReadOnlyTx) error {
+		panicOn(db.sess().View(func(ro *ReadOnlyTx) error {
 			it := ro.NewIter()
 			defer it.Close()
 			n := 0
@@ -389,14 +389,14 @@ func TestLargePutNotBlockedByFlusher(t *testing.T) {
 	for i := range big {
 		big[i] = byte('a' + i%26)
 	}
-	_, err = db.Put("warm", big, 0)
+	_, err = db.sess().Put("warm", big, 0)
 	panicOn(err)
 	L := &db.topMutRW
 	L.lockFlush()
 	L.sweepR()
 	done := make(chan error, 1)
 	go func() {
-		_, err := db.Put("big", big, 0)
+		_, err := db.sess().Put("big", big, 0)
 		done <- err
 	}()
 	var ok bool
@@ -412,7 +412,7 @@ func TestLargePutNotBlockedByFlusher(t *testing.T) {
 		panicOn(<-done)
 		t.Fatalf("a large Put waited for the flusher's sweep")
 	}
-	v, found, _, _, err := db.Get("big")
+	v, found, _, _, err := db.sess().Get("big")
 	panicOn(err)
 	if !found || string(v) != string(big) {
 		t.Fatalf("big: %d bytes, found %v", len(v), found)
@@ -428,12 +428,12 @@ func TestMergeNotBlockedByFlusher(t *testing.T) {
 	defer db.Close()
 	db.AllowReads()
 	for i := 0; i < 2000; i++ {
-		_, err := db.Put(fmt.Sprintf("k%05d", i), []byte("1"), 0)
+		_, err := db.sess().Put(fmt.Sprintf("k%05d", i), []byte("1"), 0)
 		panicOn(err)
 	}
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	for _, k := range []string{"k00100", "k00200"} { // warm their intervals
-		_, _, _, _, err := db.Get(k)
+		_, _, _, _, err := db.sess().Get(k)
 		panicOn(err)
 	}
 	L := &db.topMutRW
@@ -448,7 +448,7 @@ func TestMergeNotBlockedByFlusher(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		for _, k := range []string{"k00100", "k00200", "absent"} {
-			if err := db.Merge(k, incr); err != nil {
+			if err := db.sess().Merge(k, incr); err != nil {
 				done <- err
 				return
 			}
@@ -469,7 +469,7 @@ func TestMergeNotBlockedByFlusher(t *testing.T) {
 		t.Fatalf("a Merge waited for the flusher's sweep")
 	}
 	for k, want := range map[string]string{"k00100": "1+", "k00200": "1+", "absent": "new"} {
-		v, _, _, _, err := db.Get(k)
+		v, _, _, _, err := db.sess().Get(k)
 		panicOn(err)
 		if string(v) != want {
 			t.Fatalf("%s: %q, want %q", k, v, want)

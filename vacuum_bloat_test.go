@@ -64,7 +64,7 @@ func TestVacuumKVOverwriteTinyCachePreservesAnchorTags(t *testing.T) {
 	}
 	forceTinyIntervalCache(db)
 
-	batch := db.NewBatch()
+	batch := db.sess().NewBatch()
 	for i, k := range keys {
 		if err := batch.Set(k, []byte(k), 0); err != nil {
 			t.Fatal(err)
@@ -79,7 +79,7 @@ func TestVacuumKVOverwriteTinyCachePreservesAnchorTags(t *testing.T) {
 		t.Fatal(err)
 	}
 	batch.Close()
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatalf("initial Sync: %v", err)
 	}
 	db.Close()
@@ -90,16 +90,16 @@ func TestVacuumKVOverwriteTinyCachePreservesAnchorTags(t *testing.T) {
 	}
 	forceTinyIntervalCache(db)
 	db.AllowReads()
-	if _, err := db.VacuumVLOG(); err != nil {
+	if _, err := db.sess().VacuumVLOG(); err != nil {
 		t.Fatalf("VacuumVLOG: %v", err)
 	}
 	mustCheckIntegrity(t, db)
-	if _, err := db.VacuumKV(); err != nil {
+	if _, err := db.sess().VacuumKV(); err != nil {
 		t.Fatalf("VacuumKV: %v", err)
 	}
 	mustCheckIntegrity(t, db)
 
-	batch = db.NewBatch()
+	batch = db.sess().NewBatch()
 	for i, k := range keys {
 		if err := batch.Set(k, []byte(k), 0); err != nil {
 			t.Fatalf("rewrite Set(%q): %v", k, err)
@@ -114,7 +114,7 @@ func TestVacuumKVOverwriteTinyCachePreservesAnchorTags(t *testing.T) {
 		t.Fatalf("final rewrite Commit: %v", err)
 	}
 	batch.Close()
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatalf("rewrite Sync: %v", err)
 	}
 	mustCheckIntegrity(t, db)
@@ -146,7 +146,7 @@ func TestVacuumThenOverwrite_DiskSizeBounded(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	batch := db.NewBatch()
+	batch := db.sess().NewBatch()
 	for i, k := range keys {
 		if err := batch.Set(k, []byte(k), 0); err != nil {
 			t.Fatal(err)
@@ -161,7 +161,7 @@ func TestVacuumThenOverwrite_DiskSizeBounded(t *testing.T) {
 		t.Fatal(err)
 	}
 	batch.Close()
-	db.Sync()
+	db.sess().Sync()
 	db.AllowReads()
 	db.Close()
 
@@ -172,7 +172,7 @@ func TestVacuumThenOverwrite_DiskSizeBounded(t *testing.T) {
 	}
 	db.AllowReads()
 
-	vstats, err := db.VacuumVLOG()
+	vstats, err := db.sess().VacuumVLOG()
 	if err != nil {
 		t.Fatalf("VacuumVLOG: %v", err)
 	}
@@ -180,7 +180,7 @@ func TestVacuumThenOverwrite_DiskSizeBounded(t *testing.T) {
 
 	mustCheckIntegrity(t, db)
 
-	kstats, err := db.VacuumKV()
+	kstats, err := db.sess().VacuumKV()
 	if err != nil {
 		t.Fatalf("VacuumKV: %v", err)
 	}
@@ -193,7 +193,7 @@ func TestVacuumThenOverwrite_DiskSizeBounded(t *testing.T) {
 	// Round 0 establishes the post-vacuum baseline.
 	var sizeAfterRound0 int64
 	for r := 0; r <= 4; r++ {
-		batch := db.NewBatch()
+		batch := db.sess().NewBatch()
 		for i, k := range keys {
 			if err := batch.Set(k, []byte(k), 0); err != nil {
 				t.Fatalf("round %d Set(%q): %v", r, k, err)
@@ -208,10 +208,10 @@ func TestVacuumThenOverwrite_DiskSizeBounded(t *testing.T) {
 			t.Fatalf("round %d final Commit: %v", r, err)
 		}
 		batch.Close()
-		db.Sync()
+		db.sess().Sync()
 		db.AllowReads()
 
-		m := db.SessionMetrics()
+		m := db.sess().MetricsSinceOpen()
 		uc := atomic.LoadInt64(&db.ff.updateCount)
 		ug := atomic.LoadInt64(&db.ff.updateGarbageBytes)
 		ic := atomic.LoadInt64(&db.ff.insertCount)
@@ -230,7 +230,7 @@ func TestVacuumThenOverwrite_DiskSizeBounded(t *testing.T) {
 				m.KVBlocksTotalLiveBytes, m.TotalFreeBytesInBlocks, m.BlocksInUse, uc, ug, ic, ib)
 		}
 
-		errs := db.CheckIntegrity()
+		errs := db.sess().CheckIntegrity()
 		if len(errs) > 0 {
 			for _, e := range errs {
 				t.Logf("round %d integrity error: %v", r, e)

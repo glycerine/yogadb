@@ -15,13 +15,13 @@ func TestGetMissInEmptyLowerIsFast(t *testing.T) {
 		mustPut(t, db, memOrderKey(2*i), "v")
 	}
 	// The first miss loads the empty interval's cache entry.
-	db.Get(memOrderKey(-1))
+	db.sess().Get(memOrderKey(-1))
 	s0 := db.stripeReads.Load()
 	for i := 0; i < 1000; i++ {
-		if _, found, _, _, err := db.Get(memOrderKey(2*i + 1)); err != nil || found {
+		if _, found, _, _, err := db.sess().Get(memOrderKey(2*i + 1)); err != nil || found {
 			t.Fatalf("Get of absent key %d: found %v err %v", 2*i+1, found, err)
 		}
-		if _, found, _, _, err := db.Get(memOrderKey(2 * i)); err != nil || !found {
+		if _, found, _, _, err := db.sess().Get(memOrderKey(2 * i)); err != nil || !found {
 			t.Fatalf("Get of key %d: found %v err %v", 2*i, found, err)
 		}
 	}

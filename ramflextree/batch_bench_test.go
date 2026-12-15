@@ -43,13 +43,13 @@ func BenchmarkDeleteRange(b *testing.B) {
 
 				// Each iteration: insert all keys, then DeleteRange.
 				for i := 0; i < b.N; i++ {
-					batch := db.NewBatch()
+					batch := db.sess().NewBatch()
 					for k := 0; k < totalKeys; k++ {
 						batch.Set(string(keys[k]), vals[k], 0)
 					}
 					batch.Commit(false)
 
-					n, _, err := db.DeleteRange(true, string(startKey), string(endKey), true, true)
+					n, _, err := db.sess().DeleteRange(true, string(startKey), string(endKey), true, true)
 					if err != nil {
 						b.Fatal(err)
 					}
@@ -77,7 +77,7 @@ func BenchmarkBatchPutDeleteCycle(b *testing.B) {
 			var totalTombstones int64
 			for i := 0; i < b.N; i++ {
 				// Batch put
-				batch := db.NewBatch()
+				batch := db.sess().NewBatch()
 				for k := 0; k < batchSize; k++ {
 					key := fmt.Sprintf("c%08d_%08d", i, k)
 					val := fmt.Sprintf("v%08d", k)
@@ -90,7 +90,7 @@ func BenchmarkBatchPutDeleteCycle(b *testing.B) {
 				// Delete first half
 				startKey := fmt.Sprintf("c%08d_%08d", i, 0)
 				endKey := fmt.Sprintf("c%08d_%08d", i, batchSize/2-1)
-				n, _, err := db.DeleteRange(true, startKey, endKey, true, true)
+				n, _, err := db.sess().DeleteRange(true, startKey, endKey, true, true)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -149,7 +149,7 @@ func BenchmarkYogaDB_BigRandomRWBatch(b *testing.B) {
 				b.ResetTimer()
 				t0 := time.Now()
 				ki := 0
-				batch := db.NewBatch()
+				batch := db.sess().NewBatch()
 				needCommit := false
 				for i := 0; i < b.N; i++ {
 
@@ -169,7 +169,7 @@ func BenchmarkYogaDB_BigRandomRWBatch(b *testing.B) {
 					b.ResetTimer()
 					t0 = time.Now()
 					for cid := range dup {
-						val, found, _, _ := db.Get(cid)
+						val, found, _, _ := db.sess().Get(cid)
 						if found {
 							sval := string(val)
 							if sval != cid {
@@ -179,12 +179,12 @@ func BenchmarkYogaDB_BigRandomRWBatch(b *testing.B) {
 					}
 				}
 
-				db.Sync()
+				db.sess().Sync()
 				elap := time.Since(t0)
 				ourRate := float64(int64(elap)) / float64(totalOps)
 				b.StopTimer()
 
-				m := db.SessionMetrics()
+				m := db.sess().MetricsSinceOpen()
 
 				rateName := "our_GET_ns/op"
 				if write == 1 {
@@ -222,13 +222,13 @@ func BenchmarkYogaDB_Put(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		db.Put(string(keys[i]), value, 0)
+		db.sess().Put(string(keys[i]), value, 0)
 	}
 	b.StopTimer()
 
-	db.Sync()
+	db.sess().Sync()
 
-	m := db.SessionMetrics()
+	m := db.sess().MetricsSinceOpen()
 
 	b.ReportMetric(float64(logicalBytes), "logical_bytes")
 	b.ReportMetric(m.WriteAmp, "yoga_write_amp")
@@ -269,7 +269,7 @@ func BenchmarkYogaDB_Batch(b *testing.B) {
 			b.ResetTimer()
 			ki := 0
 			for i := 0; i < b.N; i++ {
-				batch := db.NewBatch()
+				batch := db.sess().NewBatch()
 				for j := 0; j < batchSize; j++ {
 					batch.Set(string(keys[ki]), value, 0)
 					ki++
@@ -279,9 +279,9 @@ func BenchmarkYogaDB_Batch(b *testing.B) {
 			}
 			b.StopTimer()
 
-			db.Sync()
+			db.sess().Sync()
 
-			m := db.SessionMetrics()
+			m := db.sess().MetricsSinceOpen()
 
 			b.ReportMetric(float64(logicalBytes), "logical_bytes")
 			b.ReportMetric(float64(batchSize), "batch_size")

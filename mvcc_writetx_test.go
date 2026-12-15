@@ -26,14 +26,14 @@ func updateDoesNotStopReaders(t *testing.T, commit bool) {
 	const n = 100
 	key := func(i int) string { return fmt.Sprintf("k%03d", i) }
 	for i := 0; i < n; i++ {
-		_, err := db.Put(key(i), []byte("old"), 0)
+		_, err := db.sess().Put(key(i), []byte("old"), 0)
 		panicOn(err)
 	}
 	inTx, release := make(chan struct{}), make(chan struct{})
 	rollback := errors.New("roll back")
 	done := make(chan error, 1)
 	go func() {
-		done <- db.Update(func(rw *WriteTx) error {
+		done <- db.sess().Update(func(rw *WriteTx) error {
 			for i := 0; i < n; i++ {
 				if _, err := rw.Put(key(i), []byte("new"), 0); err != nil {
 					return err
@@ -74,7 +74,7 @@ func updateDoesNotStopReaders(t *testing.T, commit bool) {
 	readOld := func(what string) {
 		got := make(chan error, 1)
 		go func() {
-			v, ok, _, _, err := db.Get(key(50))
+			v, ok, _, _, err := db.sess().Get(key(50))
 			if err == nil && (!ok || string(v) != "old") {
 				err = fmt.Errorf("%s: a Get read %q %v, want old", what, v, ok)
 			}
@@ -97,7 +97,7 @@ func updateDoesNotStopReaders(t *testing.T, commit bool) {
 	viewIn, viewOut := make(chan struct{}), make(chan error, 1)
 	viewGo := make(chan struct{})
 	go func() {
-		viewOut <- db.View(func(ro *ReadOnlyTx) error {
+		viewOut <- db.sess().View(func(ro *ReadOnlyTx) error {
 			close(viewIn)
 			<-viewGo
 			cnt := 0
@@ -127,7 +127,7 @@ func updateDoesNotStopReaders(t *testing.T, commit bool) {
 	putDone := make(chan struct{})
 	go func() {
 		defer close(putDone)
-		_, err := db.Put("p", []byte("x"), 0)
+		_, err := db.sess().Put("p", []byte("x"), 0)
 		panicOn(err)
 		put.Store(true)
 	}()
@@ -155,15 +155,15 @@ func updateDoesNotStopReaders(t *testing.T, commit bool) {
 		want = "new"
 	}
 	for _, k := range []string{key(0), key(50), key(99)} {
-		v, ok, _, _, err := db.Get(k)
+		v, ok, _, _, err := db.sess().Get(k)
 		if err != nil || !ok || string(v) != want {
 			t.Fatalf("after the transaction, %s=%q %v %v, want %s", k, v, ok, err, want)
 		}
 	}
-	if _, ok, _, _, _ := db.Get("zz"); ok != commit {
+	if _, ok, _, _, _ := db.sess().Get("zz"); ok != commit {
 		t.Fatalf("after the transaction, zz found=%v, want %v", ok, commit)
 	}
-	if v, ok, _, _, _ := db.Get("p"); !ok || string(v) != "x" {
+	if v, ok, _, _, _ := db.sess().Get("p"); !ok || string(v) != "x" {
 		t.Fatalf("the Put made during the transaction is lost: %q %v", v, ok)
 	}
 }
@@ -176,10 +176,10 @@ func TestSharedTxClearTombstones(t *testing.T) {
 	for _, k := range []string{"a", "b", "c"} {
 		mustPut(t, db, k, "v")
 	}
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	mustPut(t, db, "d", "v") // one in the memtable too
 	stop := errors.New("roll back")
-	err := db.Update(func(rw *WriteTx) error {
+	err := db.sess().Update(func(rw *WriteTx) error {
 		allGone, err := rw.Clear(true)
 		if err != nil {
 			return err
@@ -201,10 +201,10 @@ func TestSharedTxClearTombstones(t *testing.T) {
 	for _, k := range []string{"a", "b", "c", "d"} {
 		mustGet(t, db, k, "v")
 	}
-	if n := db.LenExact(); n != 4 {
+	if n := db.sess().LenExact(); n != 4 {
 		t.Fatalf("after the rollback, Len = %d, want 4", n)
 	}
-	panicOn(db.Update(func(rw *WriteTx) error {
+	panicOn(db.sess().Update(func(rw *WriteTx) error {
 		_, err := rw.Clear(true)
 		return err
 	}))

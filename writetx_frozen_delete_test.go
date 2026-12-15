@@ -94,14 +94,14 @@ func writeTxRangeDeleteBelowFrozen(t *testing.T, byView bool,
 	model := map[string][]byte{}
 	put := func(key string, v []byte) {
 		t.Helper()
-		if _, err := db.Put(key, v, 0); err != nil {
+		if _, err := db.sess().Put(key, v, 0); err != nil {
 			t.Fatalf("Put(%q): %v", key, err)
 		}
 		model[key] = v
 	}
 	remove := func(key string) {
 		t.Helper()
-		if err := db.Delete(key); err != nil {
+		if err := db.sess().Delete(key); err != nil {
 			t.Fatalf("Delete(%q): %v", key, err)
 		}
 		delete(model, key)
@@ -121,7 +121,7 @@ func writeTxRangeDeleteBelowFrozen(t *testing.T, byView bool,
 			put(key('g', i), large(key('g', i), 0))
 		}
 	}
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
 	if db.frozen != nil || !db.mt.empty.Load() {
@@ -144,7 +144,7 @@ func writeTxRangeDeleteBelowFrozen(t *testing.T, byView bool,
 	L := &db.topMutRW
 	var ro *ReadOnlyTx
 	if byView {
-		ro = db.BeginView()
+		ro = db.sess().BeginView()
 	} else {
 		L.viewGate.Lock()
 	}
@@ -159,7 +159,7 @@ func writeTxRangeDeleteBelowFrozen(t *testing.T, byView bool,
 	}
 	defer letGo()
 
-	tx, err := db.BeginUpdate()
+	tx, err := db.sess().BeginUpdate()
 	if err != nil {
 		t.Fatalf("BeginUpdate: %v", err)
 	}
@@ -267,22 +267,22 @@ func writeTxRangeDeleteBelowFrozen(t *testing.T, byView bool,
 		t.Helper()
 		check(what,
 			func(k string) ([]byte, bool, error) {
-				v, found, _, _, err := db.Get(k)
+				v, found, _, _, err := db.sess().Get(k)
 				return v, found, err
 			},
 			func() (keys []string, err error) {
-				err = db.View(func(ro *ReadOnlyTx) error {
+				err = db.sess().View(func(ro *ReadOnlyTx) error {
 					keys, err = scanIter(ro.NewIter())
 					return err
 				})
 				return
 			})
-		if got := db.LenExact(); got != int64(len(want)) {
+		if got := db.sess().LenExact(); got != int64(len(want)) {
 			t.Fatalf("%s: LenExact=%d, want %d", what, got, len(want))
 		}
 	}
 	dbCheck("after Commit")
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
 	dbCheck("after Sync")

@@ -26,7 +26,7 @@ func flushAllocPerKey(t *testing.T, base, more int, appended, chunked bool) (byt
 	rng := rand.New(rand.NewSource(1))
 	put := func(n int, key func(i int) string) {
 		for i := 0; i < n; i += 1000 {
-			b := db.NewBatch()
+			b := db.sess().NewBatch()
 			for j := i; j < min(n, i+1000); j++ {
 				panicOn(b.Set(key(j), repeatTail64(rng, bigLen(256)), 0))
 			}
@@ -35,7 +35,7 @@ func flushAllocPerKey(t *testing.T, base, more int, appended, chunked bool) (byt
 		}
 	}
 	put(base, func(i int) string { return fmt.Sprintf("%016x", uint64(i)*10) })
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	if appended {
 		put(more, func(i int) string { return fmt.Sprintf("%016x", uint64(base+i)*10) })
 	} else {
@@ -72,7 +72,7 @@ func flushAllocPerKey(t *testing.T, base, more int, appended, chunked bool) (byt
 	} else {
 		runtime.GC()
 		runtime.ReadMemStats(&a)
-		panicOn(db.Sync())
+		panicOn(db.sess().Sync())
 		runtime.ReadMemStats(&b)
 	}
 	bytesPerKey = float64(b.TotalAlloc-a.TotalAlloc) / float64(more)

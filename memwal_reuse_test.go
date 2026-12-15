@@ -25,7 +25,7 @@ func memwalReuseOpen(t *testing.T, fs vfs.FS, dir string) *FlexDB {
 // would set "a" back.
 func memwalReuseSetA(t *testing.T, db *FlexDB, v string) {
 	t.Helper()
-	b := db.NewBatch()
+	b := db.sess().NewBatch()
 	panicOn(b.Set("a", []byte(v), 0))
 	if _, err := b.Commit(true); err != nil {
 		t.Fatal(err)
@@ -48,7 +48,7 @@ func memwalReuseCheckAfterCrash(t *testing.T, fs *vfs.MemFS, dir, want string) {
 	crashed := fs.CrashClone(vfs.CrashCloneCfg{UnsyncedDataPercent: 0})
 	db2 := memwalReuseOpen(t, crashed, dir)
 	defer db2.Close()
-	v, found, _, _, err := db2.Get("a")
+	v, found, _, _, err := db2.sess().Get("a")
 	if err != nil || !found || string(v) != want {
 		t.Fatalf(`after the crash, "a" = %q (found=%v, err=%v), want %q: a stale MEMWAL record was replayed`, v, found, err, want)
 	}
@@ -73,12 +73,12 @@ func TestMEMWAL_ReusedInPlaceAfterCheckpoint(t *testing.T) {
 	memwalReuseSetA(t, db, "v1")
 	memwalReuseSetA(t, db, "v2")
 	before := memwalReuseSize(t, fs, walPath)
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatal(err)
 	}
 	memwalReuseSetA(t, db, "v1b")
 	memwalReuseSetA(t, db, "v2b")
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatal(err)
 	}
 	if after := memwalReuseSize(t, fs, walPath); after < before {

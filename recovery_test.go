@@ -175,7 +175,7 @@ func verifyDurability(t *testing.T, db *FlexDB, syncedKVs map[string]string) {
 	t.Helper()
 	db.AllowReads()
 	for k, want := range syncedKVs {
-		got, found, _, _, gerr := db.Get(k)
+		got, found, _, _, gerr := db.sess().Get(k)
 		panicOn(gerr)
 		if want == "" {
 			// deleted key: should not be found (we use "" as tombstone sentinel)
@@ -202,7 +202,7 @@ func verifyNoPhantomKeys(t *testing.T, db *FlexDB, syncedKVs map[string]string) 
 	// a range of plausible keys.
 	for i := 0; i < 1000; i++ {
 		key := fmt.Sprintf("key%04d", i)
-		got, found, _, _, gerr := db.Get(key)
+		got, found, _, _, gerr := db.sess().Get(key)
 		panicOn(gerr)
 		if !found {
 			continue
@@ -334,7 +334,7 @@ func TestRecovery_LogRedoReplays20ByteGreenMEMWALBatchCommit(t *testing.T) {
 	smallVal := []byte("small value only in the twenty byte WAL")
 	largeVal := bytes.Repeat([]byte("L"), vlogInlineThreshold+17)
 
-	b := db.NewBatch()
+	b := db.sess().NewBatch()
 	if err := b.Set("wal-small", smallVal, 0); err != nil {
 		t.Fatalf("Batch.Set small: %v", err)
 	}
@@ -362,7 +362,7 @@ func TestRecovery_LogRedoReplays20ByteGreenMEMWALBatchCommit(t *testing.T) {
 	defer db2.Close()
 	db2.AllowReads()
 
-	got, found, _, _, err := db2.Get("wal-small")
+	got, found, _, _, err := db2.sess().Get("wal-small")
 	if err != nil {
 		t.Fatalf("Get wal-small: %v", err)
 	}
@@ -370,7 +370,7 @@ func TestRecovery_LogRedoReplays20ByteGreenMEMWALBatchCommit(t *testing.T) {
 		t.Fatalf("wal-small after recovery: found=%v got=%q want=%q", found, got, smallVal)
 	}
 
-	got, found, _, _, err = db2.Get("wal-large")
+	got, found, _, _, err = db2.sess().Get("wal-large")
 	if err != nil {
 		t.Fatalf("Get wal-large: %v", err)
 	}
@@ -378,7 +378,7 @@ func TestRecovery_LogRedoReplays20ByteGreenMEMWALBatchCommit(t *testing.T) {
 		t.Fatalf("wal-large after recovery: found=%v gotLen=%d wantLen=%d", found, len(got), len(largeVal))
 	}
 
-	got, found, _, _, err = db2.Get("wal-nil")
+	got, found, _, _, err = db2.sess().Get("wal-nil")
 	if err != nil {
 		t.Fatalf("Get wal-nil: %v", err)
 	}
@@ -386,7 +386,7 @@ func TestRecovery_LogRedoReplays20ByteGreenMEMWALBatchCommit(t *testing.T) {
 		t.Fatalf("wal-nil after recovery: found=%v got=%#v, want canonical nil zero-length value", found, got)
 	}
 
-	got, found, _, _, err = db2.Get("wal-empty")
+	got, found, _, _, err = db2.sess().Get("wal-empty")
 	if err != nil {
 		t.Fatalf("Get wal-empty: %v", err)
 	}
@@ -394,7 +394,7 @@ func TestRecovery_LogRedoReplays20ByteGreenMEMWALBatchCommit(t *testing.T) {
 		t.Fatalf("wal-empty after recovery: found=%v got=%#v, want canonical nil zero-length value", found, got)
 	}
 
-	if n := db2.LenExact(); n != 4 {
+	if n := db2.sess().LenExact(); n != 4 {
 		t.Fatalf("Len after WAL recovery = %d, want 4", n)
 	}
 }
@@ -423,7 +423,7 @@ func TestRecovery_LogRedoReplaysMaxKeyBoundaryRecords(t *testing.T) {
 		{name: "large", key: string(bytes.Repeat([]byte{'c'}, MaxKeySize)), value: bytes.Repeat([]byte("L"), vlogInlineThreshold+17)},
 	}
 
-	b := db.NewBatch()
+	b := db.sess().NewBatch()
 	for _, tc := range cases {
 		if err := b.Set(tc.key, tc.value, 0); err != nil {
 			t.Fatalf("Batch.Set max key %s: %v", tc.name, err)
@@ -445,7 +445,7 @@ func TestRecovery_LogRedoReplaysMaxKeyBoundaryRecords(t *testing.T) {
 	db2.AllowReads()
 
 	for _, tc := range cases {
-		got, found, _, _, err := db2.Get(tc.key)
+		got, found, _, _, err := db2.sess().Get(tc.key)
 		if err != nil {
 			t.Fatalf("Get max key %s: %v", tc.name, err)
 		}
@@ -508,14 +508,14 @@ func TestRecovery_LogRedoStopsAtGenerationEndButReportsCorruptRecord(t *testing.
 		defer db.Close()
 		db.AllowReads()
 
-		got, found, _, _, err := db.Get("good")
+		got, found, _, _, err := db.sess().Get("good")
 		if err != nil {
 			t.Fatalf("Get good: %v", err)
 		}
 		if !found || string(got) != "value" {
 			t.Fatalf("good after torn-tail recovery: found=%v got=%q", found, got)
 		}
-		if _, found, _, _, err := db.Get("tail"); err != nil || found {
+		if _, found, _, _, err := db.sess().Get("tail"); err != nil || found {
 			t.Fatalf("tail after torn-tail recovery: found=%v err=%v, want miss", found, err)
 		}
 	})
@@ -555,11 +555,11 @@ func TestRecovery_LogRedoStopsAtGenerationEndButReportsCorruptRecord(t *testing.
 			}
 			defer db.Close()
 			db.AllowReads()
-			if _, found, _, _, err := db.Get("before"); err != nil || !found {
+			if _, found, _, _, err := db.sess().Get("before"); err != nil || !found {
 				t.Fatalf("before: found=%v err=%v, want replayed", found, err)
 			}
 			for _, k := range []string{"bad", "old", "after"} {
-				if _, found, _, _, err := db.Get(k); err != nil || found {
+				if _, found, _, _, err := db.sess().Get(k); err != nil || found {
 					t.Fatalf("%s: found=%v err=%v, want not replayed", k, found, err)
 				}
 			}
@@ -612,7 +612,7 @@ func TestRecovery_LogRedoGreenMEMWALTransactionAtomicity(t *testing.T) {
 			{"tx-a", "A"},
 			{"tx-b", "B"},
 		} {
-			got, found, _, _, err := db.Get(tc.key)
+			got, found, _, _, err := db.sess().Get(tc.key)
 			if err != nil {
 				t.Fatalf("Get %s: %v", tc.key, err)
 			}
@@ -645,7 +645,7 @@ func TestRecovery_LogRedoGreenMEMWALTransactionAtomicity(t *testing.T) {
 		defer db.Close()
 		db.AllowReads()
 
-		got, found, _, _, err := db.Get("standalone")
+		got, found, _, _, err := db.sess().Get("standalone")
 		if err != nil {
 			t.Fatalf("Get standalone: %v", err)
 		}
@@ -653,7 +653,7 @@ func TestRecovery_LogRedoGreenMEMWALTransactionAtomicity(t *testing.T) {
 			t.Fatalf("standalone after recovery: found=%v got=%q", found, got)
 		}
 		for _, key := range []string{"tx-a", "tx-b"} {
-			if _, found, _, _, err := db.Get(key); err != nil || found {
+			if _, found, _, _, err := db.sess().Get(key); err != nil || found {
 				t.Fatalf("%s after incomplete transaction recovery: found=%v err=%v, want miss", key, found, err)
 			}
 		}
@@ -675,7 +675,7 @@ func TestRecovery_WriteTxUpdateUsesGreenMEMWALCommitMarkers(t *testing.T) {
 	defer db.Close()
 	db.AllowReads()
 
-	err = db.Update(func(rwDB *WriteTx) error {
+	err = db.sess().Update(func(rwDB *WriteTx) error {
 		if _, err := rwDB.Put("tx-a", []byte("A"), 0); err != nil {
 			return err
 		}
@@ -710,7 +710,7 @@ func TestRecovery_WriteTxUpdateUsesGreenMEMWALCommitMarkers(t *testing.T) {
 		{"tx-a", "A"},
 		{"tx-b", "B"},
 	} {
-		got, found, _, _, err := db2.Get(tc.key)
+		got, found, _, _, err := db2.sess().Get(tc.key)
 		if err != nil {
 			t.Fatalf("Get %s: %v", tc.key, err)
 		}
@@ -735,14 +735,14 @@ func TestRecovery_IncompleteRealWriteTxIsDiscarded(t *testing.T) {
 	defer db.Close()
 	db.AllowReads()
 
-	if _, err := db.Put("base", []byte("ok"), 0); err != nil {
+	if _, err := db.sess().Put("base", []byte("ok"), 0); err != nil {
 		t.Fatalf("Put base: %v", err)
 	}
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatalf("Sync base: %v", err)
 	}
 
-	tx, err := db.BeginUpdate()
+	tx, err := db.sess().BeginUpdate()
 	if err != nil {
 		t.Fatalf("BeginUpdate: %v", err)
 	}
@@ -790,7 +790,7 @@ func TestRecovery_PostAllowReadsBatchCommitUsesRecoverableCompactMEMWAL(t *testi
 	db.AllowReads()
 
 	large := []byte(makeTestValue(vlogInlineThreshold + 80))
-	b := db.NewBatch()
+	b := db.sess().NewBatch()
 	if err := b.Set("small-a", []byte("A"), 11); err != nil {
 		t.Fatalf("Set small-a: %v", err)
 	}
@@ -824,14 +824,14 @@ func TestRecovery_PostAllowReadsBatchCommitUsesRecoverableCompactMEMWAL(t *testi
 	defer db2.Close()
 	db2.AllowReads()
 
-	got, found, vtyp, _, err := db2.Get("small-a")
+	got, found, vtyp, _, err := db2.sess().Get("small-a")
 	if err != nil {
 		t.Fatalf("Get small-a: %v", err)
 	}
 	if !found || string(got) != "A" || vtyp != 11 {
 		t.Fatalf("small-a after compact batch WAL recovery: found=%v got=%q vtyp=%d", found, got, vtyp)
 	}
-	got, found, vtyp, _, err = db2.Get("large-b")
+	got, found, vtyp, _, err = db2.sess().Get("large-b")
 	if err != nil {
 		t.Fatalf("Get large-b: %v", err)
 	}
@@ -855,14 +855,14 @@ func TestRecovery_BackgroundFlushPersistsDirtyCacheBeforeWALReset(t *testing.T) 
 	defer db.Close()
 	db.AllowReads()
 
-	if _, err := db.Put("k", []byte("old"), 0); err != nil {
+	if _, err := db.sess().Put("k", []byte("old"), 0); err != nil {
 		t.Fatalf("Put old: %v", err)
 	}
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatalf("Sync old: %v", err)
 	}
 
-	if _, err := db.Put("k", []byte("new"), 0); err != nil {
+	if _, err := db.sess().Put("k", []byte("new"), 0); err != nil {
 		t.Fatalf("Put new: %v", err)
 	}
 
@@ -882,7 +882,7 @@ func TestRecovery_BackgroundFlushPersistsDirtyCacheBeforeWALReset(t *testing.T) 
 	defer db2.Close()
 	db2.AllowReads()
 
-	got, found, _, _, err := db2.Get("k")
+	got, found, _, _, err := db2.sess().Get("k")
 	if err != nil {
 		t.Fatalf("Get k: %v", err)
 	}
@@ -910,11 +910,11 @@ func TestRecovery_DurabilityAfterSync(t *testing.T) {
 	for i := 0; i < 100; i++ {
 		k := fmt.Sprintf("key%04d", i)
 		v := fmt.Sprintf("value%04d", i)
-		_, err := db.Put(k, []byte(v), 0)
+		_, err := db.sess().Put(k, []byte(v), 0)
 		panicOn(err)
 		synced[k] = v
 	}
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	db.Close()
 
 	// Crash and recover.
@@ -942,11 +942,11 @@ func TestRecovery_NoPhantomData(t *testing.T) {
 	for i := 0; i < 50; i++ {
 		k := fmt.Sprintf("key%04d", i)
 		v := fmt.Sprintf("val%04d", i)
-		_, err := db.Put(k, []byte(v), 0)
+		_, err := db.sess().Put(k, []byte(v), 0)
 		panicOn(err)
 		synced[k] = v
 	}
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	db.Close()
 
 	db2, _ := crashAndRecover(t, fs, dir, nil)
@@ -970,16 +970,16 @@ func TestRecovery_DeleteDurability(t *testing.T) {
 	db.AllowReads()
 
 	// Put, sync, then delete, sync.
-	_, err = db.Put("delme", []byte("hello"), 0)
+	_, err = db.sess().Put("delme", []byte("hello"), 0)
 	panicOn(err)
-	panicOn(db.Sync())
-	panicOn(db.Delete("delme"))
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
+	panicOn(db.sess().Delete("delme"))
+	panicOn(db.sess().Sync())
 
 	// Also put a key that stays.
-	_, err = db.Put("keeper", []byte("world"), 0)
+	_, err = db.sess().Put("keeper", []byte("world"), 0)
 	panicOn(err)
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	db.Close()
 
 	db2, _ := crashAndRecover(t, fs, dir, nil)
@@ -987,13 +987,13 @@ func TestRecovery_DeleteDurability(t *testing.T) {
 	db2.AllowReads()
 
 	// "delme" should not be found.
-	if _, found, _, _, gerr := db2.Get("delme"); gerr != nil {
+	if _, found, _, _, gerr := db2.sess().Get("delme"); gerr != nil {
 		t.Fatal(gerr)
 	} else if found {
 		t.Fatalf("key 'delme' should not be found after delete+sync+crash")
 	}
 	// "keeper" should be found.
-	v, found, _, _, gerr := db2.Get("keeper")
+	v, found, _, _, gerr := db2.sess().Get("keeper")
 	panicOn(gerr)
 	if !found || string(v) != "world" {
 		t.Fatalf("key 'keeper': expected 'world', got %q found=%v", string(v), found)
@@ -1015,20 +1015,20 @@ func TestRecovery_SyncedDeleteDoesNotReplayStaleCommittedWAL(t *testing.T) {
 	defer db.Close()
 	db.AllowReads()
 
-	if _, err := db.Put("k", []byte("old"), 0); err != nil {
+	if _, err := db.sess().Put("k", []byte("old"), 0); err != nil {
 		t.Fatalf("Put old: %v", err)
 	}
 	if err := db.mt.logSync(); err != nil {
 		t.Fatalf("sync WAL containing old put: %v", err)
 	}
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatalf("Sync old put: %v", err)
 	}
 
-	if err := db.Delete("k"); err != nil {
+	if err := db.sess().Delete("k"); err != nil {
 		t.Fatalf("Delete k: %v", err)
 	}
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatalf("Sync delete: %v", err)
 	}
 
@@ -1060,13 +1060,13 @@ func TestRecovery_ClearAllDurablyRemovesOldFiles(t *testing.T) {
 	defer db.Close()
 	db.AllowReads()
 
-	if _, err := db.Put("old", []byte("value"), 0); err != nil {
+	if _, err := db.sess().Put("old", []byte("value"), 0); err != nil {
 		t.Fatalf("Put old: %v", err)
 	}
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatalf("Sync old: %v", err)
 	}
-	allGone, err := db.Clear(true)
+	allGone, err := db.sess().Clear(true)
 	if err != nil {
 		t.Fatalf("Clear(true): %v", err)
 	}
@@ -1104,7 +1104,7 @@ func TestRecovery_RedoRecoveredCommittedWriteTxRecomputesCounts(t *testing.T) {
 	defer db.Close()
 	db.AllowReads()
 
-	tx, err := db.BeginUpdate()
+	tx, err := db.sess().BeginUpdate()
 	if err != nil {
 		t.Fatalf("BeginUpdate: %v", err)
 	}
@@ -1132,10 +1132,10 @@ func TestRecovery_RedoRecoveredCommittedWriteTxRecomputesCounts(t *testing.T) {
 	db2.AllowReads()
 
 	mustGet(t, db2, "a", "small")
-	if got := db2.LenExact(); got != 2 {
+	if got := db2.sess().LenExact(); got != 2 {
 		t.Fatalf("Len after redo recovery = %d, want 2", got)
 	}
-	big, small := db2.LenBigSmallExact()
+	big, small := db2.sess().LenBigSmallExact()
 	if big != 1 || small != 1 {
 		t.Fatalf("LenBigSmall after redo recovery = (%d,%d), want (1,1)", big, small)
 	}
@@ -1156,25 +1156,25 @@ func TestRecovery_SyncAfterVacuumKVDurablyPublishesRename(t *testing.T) {
 	defer db.Close()
 	db.AllowReads()
 
-	if _, err := db.Put("keep", []byte("value"), 0); err != nil {
+	if _, err := db.sess().Put("keep", []byte("value"), 0); err != nil {
 		t.Fatalf("Put keep: %v", err)
 	}
-	if _, err := db.Put("drop", []byte("old"), 0); err != nil {
+	if _, err := db.sess().Put("drop", []byte("old"), 0); err != nil {
 		t.Fatalf("Put drop: %v", err)
 	}
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatalf("Sync puts: %v", err)
 	}
-	if err := db.Delete("drop"); err != nil {
+	if err := db.sess().Delete("drop"); err != nil {
 		t.Fatalf("Delete drop: %v", err)
 	}
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatalf("Sync delete: %v", err)
 	}
-	if _, err := db.VacuumKV(); err != nil {
+	if _, err := db.sess().VacuumKV(); err != nil {
 		t.Fatalf("VacuumKV: %v", err)
 	}
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatalf("Sync after VacuumKV: %v", err)
 	}
 
@@ -1206,9 +1206,9 @@ func TestRecovery_ProgressAfterRecovery(t *testing.T) {
 	}
 	db.AllowReads()
 
-	_, err = db.Put("before", []byte("crash"), 0)
+	_, err = db.sess().Put("before", []byte("crash"), 0)
 	panicOn(err)
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	db.Close()
 
 	db2, _ := crashAndRecover(t, fs, dir, nil)
@@ -1216,22 +1216,22 @@ func TestRecovery_ProgressAfterRecovery(t *testing.T) {
 	db2.AllowReads()
 
 	// New operations after recovery should work.
-	_, err = db2.Put("after", []byte("recovery"), 0)
+	_, err = db2.sess().Put("after", []byte("recovery"), 0)
 	panicOn(err)
-	v, found, _, _, gerr := db2.Get("after")
+	v, found, _, _, gerr := db2.sess().Get("after")
 	panicOn(gerr)
 	if !found || string(v) != "recovery" {
 		t.Fatalf("post-recovery Put/Get failed: found=%v val=%q", found, string(v))
 	}
-	panicOn(db2.Delete("after"))
-	if _, found, _, _, gerr := db2.Get("after"); gerr != nil {
+	panicOn(db2.sess().Delete("after"))
+	if _, found, _, _, gerr := db2.sess().Get("after"); gerr != nil {
 		t.Fatal(gerr)
 	} else if found {
 		t.Fatalf("post-recovery Delete failed: key still found")
 	}
 
 	// Pre-crash data still accessible.
-	v, found, _, _, gerr = db2.Get("before")
+	v, found, _, _, gerr = db2.sess().Get("before")
 	panicOn(gerr)
 	if !found || string(v) != "crash" {
 		t.Fatalf("pre-crash key not found after recovery: found=%v val=%q", found, string(v))
@@ -1256,10 +1256,10 @@ func TestRecovery_RecoveryTerminates(t *testing.T) {
 	for i := 0; i < 500; i++ {
 		k := fmt.Sprintf("key%04d", i)
 		v := fmt.Sprintf("value%04d_padding_to_make_it_larger_%d", i, i*31)
-		_, err := db.Put(k, []byte(v), 0)
+		_, err := db.sess().Put(k, []byte(v), 0)
 		panicOn(err)
 	}
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	db.Close()
 
 	crashedFS := fs.CrashClone(vfs.CrashCloneCfg{UnsyncedDataPercent: 0})
@@ -1303,29 +1303,29 @@ func TestRecovery_KeyCountConsistency(t *testing.T) {
 	for i := 0; i < nKeys; i++ {
 		k := fmt.Sprintf("key%04d", i)
 		v := fmt.Sprintf("val%04d", i)
-		_, err := db.Put(k, []byte(v), 0)
+		_, err := db.sess().Put(k, []byte(v), 0)
 		panicOn(err)
 	}
 	// Delete some.
 	nDel := 50
 	for i := 0; i < nDel; i++ {
 		k := fmt.Sprintf("key%04d", i)
-		panicOn(db.Delete(k))
+		panicOn(db.sess().Delete(k))
 	}
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	db.Close()
 
 	db2, _ := crashAndRecover(t, fs, dir, nil)
 	defer db2.Close()
 	db2.AllowReads()
 
-	reportedLen := db2.LenExact()
+	reportedLen := db2.sess().LenExact()
 
 	// Count by probing all keys.
 	var actualCount int64
 	for i := 0; i < nKeys; i++ {
 		k := fmt.Sprintf("key%04d", i)
-		_, found, _, _, gerr := db2.Get(k)
+		_, found, _, _, gerr := db2.sess().Get(k)
 		panicOn(gerr)
 		if found {
 			actualCount++
@@ -1355,14 +1355,14 @@ func TestRecovery_UnsyncedDataLoss(t *testing.T) {
 	db.AllowReads()
 
 	// Synced data.
-	_, err = db.Put("synced_key", []byte("synced_val"), 0)
+	_, err = db.sess().Put("synced_key", []byte("synced_val"), 0)
 	panicOn(err)
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 
 	// Un-synced data (no Sync after these Puts).
 	for i := 0; i < 10; i++ {
 		k := fmt.Sprintf("unsynced%04d", i)
-		_, err = db.Put(k, []byte("ephemeral"), 0)
+		_, err = db.sess().Put(k, []byte("ephemeral"), 0)
 		panicOn(err)
 	}
 	// Deliberately do NOT call db.Sync() here.
@@ -1373,7 +1373,7 @@ func TestRecovery_UnsyncedDataLoss(t *testing.T) {
 	db2.AllowReads()
 
 	// Synced data must survive.
-	v, found, _, _, gerr := db2.Get("synced_key")
+	v, found, _, _, gerr := db2.sess().Get("synced_key")
 	panicOn(gerr)
 	if !found || string(v) != "synced_val" {
 		t.Fatalf("synced key lost after crash! found=%v val=%q", found, string(v))
@@ -1384,7 +1384,7 @@ func TestRecovery_UnsyncedDataLoss(t *testing.T) {
 	// We just verify the DB is operational.
 	for i := 0; i < 10; i++ {
 		k := fmt.Sprintf("unsynced%04d", i)
-		_, _, _, _, _ = db2.Get(k) // must not panic or hang
+		_, _, _, _, _ = db2.sess().Get(k) // must not panic or hang
 	}
 }
 
@@ -1425,7 +1425,7 @@ func TestRecovery_LinearizabilitySingleKey(t *testing.T) {
 
 		// PUT
 		callTime := time.Now().UnixNano()
-		_, err := db.Put(theKey, []byte(val), 0)
+		_, err := db.sess().Put(theKey, []byte(val), 0)
 		panicOn(err)
 		returnTime := time.Now().UnixNano()
 
@@ -1444,7 +1444,7 @@ func TestRecovery_LinearizabilitySingleKey(t *testing.T) {
 			go func(clientId int) {
 				defer wg.Done()
 				callT := time.Now().UnixNano()
-				got, found, _, _, gerr := db.Get(theKey)
+				got, found, _, _, gerr := db.sess().Get(theKey)
 				panicOn(gerr)
 				returnT := time.Now().UnixNano()
 
@@ -1462,7 +1462,7 @@ func TestRecovery_LinearizabilitySingleKey(t *testing.T) {
 	}
 
 	// Sync so data is durable, then check pre-crash linearizability.
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	checkLinzOps(t, snapshotOps(&opsMu, &ops))
 
 	// Close (simulates orderly shutdown before crash clone).
@@ -1480,7 +1480,7 @@ func TestRecovery_LinearizabilitySingleKey(t *testing.T) {
 	// Record this as a new operation in the continuing history.
 	{
 		callT := time.Now().UnixNano()
-		got, found, _, _, gerr := db2.Get(theKey)
+		got, found, _, _, gerr := db2.sess().Get(theKey)
 		panicOn(gerr)
 		returnT := time.Now().UnixNano()
 		if !found || string(got) != lastVal {
@@ -1500,7 +1500,7 @@ func TestRecovery_LinearizabilitySingleKey(t *testing.T) {
 		val := fmt.Sprintf("v%d", step)
 
 		callTime := time.Now().UnixNano()
-		_, err := db2.Put(theKey, []byte(val), 0)
+		_, err := db2.sess().Put(theKey, []byte(val), 0)
 		panicOn(err)
 		returnTime := time.Now().UnixNano()
 
@@ -1518,7 +1518,7 @@ func TestRecovery_LinearizabilitySingleKey(t *testing.T) {
 			go func(clientId int) {
 				defer wg.Done()
 				callT := time.Now().UnixNano()
-				got, found, _, _, gerr := db2.Get(theKey)
+				got, found, _, _, gerr := db2.sess().Get(theKey)
 				panicOn(gerr)
 				returnT := time.Now().UnixNano()
 
@@ -1606,7 +1606,7 @@ func TestRecovery_LinearizabilityMultiKey(t *testing.T) {
 					// PUT
 					val := fmt.Sprintf("s%d_c%d", step, clientId)
 					callT := time.Now().UnixNano()
-					_, err := db.Put(key, []byte(val), 0)
+					_, err := db.sess().Put(key, []byte(val), 0)
 					returnT := time.Now().UnixNano()
 					if err != nil {
 						t.Errorf("Put failed: %v", err)
@@ -1622,7 +1622,7 @@ func TestRecovery_LinearizabilityMultiKey(t *testing.T) {
 				} else {
 					// GET
 					callT := time.Now().UnixNano()
-					got, found, _, _, gerr := db.Get(key)
+					got, found, _, _, gerr := db.sess().Get(key)
 					panicOn(gerr)
 					returnT := time.Now().UnixNano()
 					recordOp(&opsMu, &ops, porc.Operation{
@@ -1638,7 +1638,7 @@ func TestRecovery_LinearizabilityMultiKey(t *testing.T) {
 		wg.Wait()
 	}
 
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	checkLinzOps(t, snapshotOps(&opsMu, &ops))
 	db.Close()
 
@@ -1651,7 +1651,7 @@ func TestRecovery_LinearizabilityMultiKey(t *testing.T) {
 	// These reads extend the Porcupine history.
 	for _, key := range keys {
 		callT := time.Now().UnixNano()
-		got, found, _, _, gerr := db2.Get(key)
+		got, found, _, _, gerr := db2.sess().Get(key)
 		panicOn(gerr)
 		returnT := time.Now().UnixNano()
 		recordOp(&opsMu, &ops, porc.Operation{
@@ -1676,7 +1676,7 @@ func TestRecovery_LinearizabilityMultiKey(t *testing.T) {
 				if ch.doPut {
 					val := fmt.Sprintf("s%d_c%d", step, clientId)
 					callT := time.Now().UnixNano()
-					_, err := db2.Put(key, []byte(val), 0)
+					_, err := db2.sess().Put(key, []byte(val), 0)
 					returnT := time.Now().UnixNano()
 					if err != nil {
 						t.Errorf("Put failed: %v", err)
@@ -1691,7 +1691,7 @@ func TestRecovery_LinearizabilityMultiKey(t *testing.T) {
 					})
 				} else {
 					callT := time.Now().UnixNano()
-					got, found, _, _, gerr := db2.Get(key)
+					got, found, _, _, gerr := db2.sess().Get(key)
 					panicOn(gerr)
 					returnT := time.Now().UnixNano()
 					recordOp(&opsMu, &ops, porc.Operation{
@@ -1730,11 +1730,11 @@ func TestRecovery_CrashDuringRecovery(t *testing.T) {
 	for i := 0; i < 100; i++ {
 		k := fmt.Sprintf("key%04d", i)
 		v := fmt.Sprintf("val%04d", i)
-		_, err := db.Put(k, []byte(v), 0)
+		_, err := db.sess().Put(k, []byte(v), 0)
 		panicOn(err)
 		synced[k] = v
 	}
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	db.Close()
 
 	// First crash clone (simulates crash at runtime).
@@ -1751,7 +1751,7 @@ func TestRecovery_CrashDuringRecovery(t *testing.T) {
 		t.Fatalf("first recovery failed: %v", err)
 	}
 	// Sync the recovered state so recovery artifacts are durable.
-	panicOn(db2.Sync())
+	panicOn(db2.sess().Sync())
 	db2.Close()
 
 	// Second crash clone of the recovered FS (simulates crash right
@@ -1812,7 +1812,7 @@ func TestRecovery_RepeatedCrashCycles(t *testing.T) {
 		// Read all keys after recovery (extends history).
 		for _, key := range keys {
 			callT := time.Now().UnixNano()
-			got, found, _, _, gerr := db.Get(key)
+			got, found, _, _, gerr := db.sess().Get(key)
 			panicOn(gerr)
 			returnT := time.Now().UnixNano()
 			recordOp(&opsMu, &ops, porc.Operation{
@@ -1830,7 +1830,7 @@ func TestRecovery_RepeatedCrashCycles(t *testing.T) {
 			val := fmt.Sprintf("c%d_s%d", cycle, step)
 
 			callT := time.Now().UnixNano()
-			_, err := db.Put(key, []byte(val), 0)
+			_, err := db.sess().Put(key, []byte(val), 0)
 			panicOn(err)
 			returnT := time.Now().UnixNano()
 			recordOp(&opsMu, &ops, porc.Operation{
@@ -1843,7 +1843,7 @@ func TestRecovery_RepeatedCrashCycles(t *testing.T) {
 
 			// Read it back.
 			callT = time.Now().UnixNano()
-			got, found, _, _, gerr := db.Get(key)
+			got, found, _, _, gerr := db.sess().Get(key)
 			panicOn(gerr)
 			returnT = time.Now().UnixNano()
 			recordOp(&opsMu, &ops, porc.Operation{
@@ -1855,7 +1855,7 @@ func TestRecovery_RepeatedCrashCycles(t *testing.T) {
 			})
 		}
 
-		panicOn(db.Sync())
+		panicOn(db.sess().Sync())
 		db.Close()
 
 		// Crash and prepare for next cycle.
@@ -1901,7 +1901,7 @@ func TestRecovery_ConcurrentWritersCrash(t *testing.T) {
 			for i := 0; i < numOps; i++ {
 				k := fmt.Sprintf("w%d_k%04d", writerID, i)
 				v := fmt.Sprintf("w%d_v%04d", writerID, i)
-				if _, err := db.Put(k, []byte(v), 0); err != nil {
+				if _, err := db.sess().Put(k, []byte(v), 0); err != nil {
 					t.Errorf("writer %d: Put failed: %v", writerID, err)
 					return
 				}
@@ -1912,7 +1912,7 @@ func TestRecovery_ConcurrentWritersCrash(t *testing.T) {
 	wg.Wait()
 
 	// Sync everything - all writes become durable.
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	for w := 0; w < numWriters; w++ {
 		for i := 0; i < numOps; i++ {
 			k := fmt.Sprintf("w%d_k%04d", w, i)
@@ -2000,7 +2000,7 @@ func (kt *keyTracker) validate(t *testing.T, db *FlexDB) {
 	defer kt.mu.Unlock()
 
 	for key, entry := range kt.entries {
-		got, found, _, _, gerr := db.Get(key)
+		got, found, _, _, gerr := db.sess().Get(key)
 		panicOn(gerr)
 		switch entry.state {
 		case ksSet:
@@ -2147,7 +2147,7 @@ func runStressWorkers(
 
 				opSyncMu.RLock()
 				tracker.markMaybeSet(key, val)
-				_, err := db.Put(key, []byte(val), 0)
+				_, err := db.sess().Put(key, []byte(val), 0)
 				opSyncMu.RUnlock()
 				if err != nil {
 					return // DB may be closed/crashed
@@ -2156,7 +2156,7 @@ func runStressWorkers(
 
 				if cfg.syncInterval > 0 && opCount%cfg.syncInterval == 0 {
 					opSyncMu.Lock()
-					err := db.Sync()
+					err := db.sess().Sync()
 					if err == nil {
 						tracker.promoteAllToSet()
 					}
@@ -2186,7 +2186,7 @@ func runStressWorkers(
 				default:
 				}
 				key := fmt.Sprintf("w%d_k%04d", readerID%cfg.numWriters, readerID%cfg.numKeys)
-				_, _, _, _, _ = db.Get(key) // result doesn't matter; just exercising reads
+				_, _, _, _, _ = db.sess().Get(key) // result doesn't matter; just exercising reads
 			}
 		}(r)
 	}
@@ -2355,10 +2355,10 @@ func TestRecoveryStress_LargeDataset(t *testing.T) {
 			key := fmt.Sprintf("lk%05d", i)
 			val := makeValue(key, round*numKeys+i, valueSize)
 			tracker.markMaybeSet(key, val)
-			_, err := db.Put(key, []byte(val), 0)
+			_, err := db.sess().Put(key, []byte(val), 0)
 			panicOn(err)
 		}
-		panicOn(db.Sync())
+		panicOn(db.sess().Sync())
 		tracker.promoteAllToSet()
 	}
 	db.Close()
@@ -2374,7 +2374,7 @@ func TestRecoveryStress_LargeDataset(t *testing.T) {
 	tracker.validate(t, db2)
 
 	// Also verify Len.
-	if got := db2.LenExact(); got != numKeys {
+	if got := db2.sess().LenExact(); got != numKeys {
 		t.Errorf("Len() = %d, expected %d", got, numKeys)
 	}
 }
@@ -2453,10 +2453,10 @@ func TestRecoveryStress_UnsyncedDataPartial(t *testing.T) {
 		key := fmt.Sprintf("pk%04d", i)
 		val := fmt.Sprintf("synced_val_%04d", i)
 		tracker.markMaybeSet(key, val)
-		_, err := db.Put(key, []byte(val), 0)
+		_, err := db.sess().Put(key, []byte(val), 0)
 		panicOn(err)
 	}
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	tracker.promoteAllToSet()
 
 	// Write more without syncing (these become ksMaybeSet).
@@ -2464,7 +2464,7 @@ func TestRecoveryStress_UnsyncedDataPartial(t *testing.T) {
 		key := fmt.Sprintf("pk%04d", i)
 		val := fmt.Sprintf("unsynced_val_%04d", i)
 		tracker.markMaybeSet(key, val)
-		_, err := db.Put(key, []byte(val), 0)
+		_, err := db.sess().Put(key, []byte(val), 0)
 		panicOn(err)
 	}
 	// Deliberately no Sync here.
@@ -2490,9 +2490,9 @@ func TestRecoveryStress_UnsyncedDataPartial(t *testing.T) {
 	tracker.validate(t, db2)
 
 	// Also verify the DB is operational post-recovery.
-	_, err = db2.Put("post_recovery", []byte("works"), 0)
+	_, err = db2.sess().Put("post_recovery", []byte("works"), 0)
 	panicOn(err)
-	got, found, _, _, gerr := db2.Get("post_recovery")
+	got, found, _, _, gerr := db2.sess().Get("post_recovery")
 	panicOn(gerr)
 	if !found || string(got) != "works" {
 		t.Fatalf("post-recovery Put/Get failed")
@@ -2525,10 +2525,10 @@ func TestRecoveryStress_CrashNearSync(t *testing.T) {
 				key := fmt.Sprintf("ns%04d", i)
 				val := fmt.Sprintf("base_%04d", i)
 				tracker.markMaybeSet(key, val)
-				_, err := db.Put(key, []byte(val), 0)
+				_, err := db.sess().Put(key, []byte(val), 0)
 				panicOn(err)
 			}
-			panicOn(db.Sync())
+			panicOn(db.sess().Sync())
 			tracker.promoteAllToSet()
 
 			// Write more data that we'll try to sync.
@@ -2536,14 +2536,14 @@ func TestRecoveryStress_CrashNearSync(t *testing.T) {
 				key := fmt.Sprintf("ns%04d", i)
 				val := fmt.Sprintf("newsync_%04d", i)
 				tracker.markMaybeSet(key, val)
-				_, err := db.Put(key, []byte(val), 0)
+				_, err := db.sess().Put(key, []byte(val), 0)
 				panicOn(err)
 			}
 
 			// Start Sync in a goroutine, immediately crash clone.
 			syncDone := make(chan error, 1)
 			go func() {
-				syncDone <- db.Sync()
+				syncDone <- db.sess().Sync()
 			}()
 
 			// Take crash clone immediately - Sync may or may not have completed.

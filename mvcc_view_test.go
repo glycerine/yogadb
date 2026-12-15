@@ -18,7 +18,7 @@ func TestPutReturnsWhileViewOpen(t *testing.T) {
 	panicOn(err)
 	defer db.Close()
 	db.AllowReads()
-	_, err = db.Put("a", []byte("1"), 0)
+	_, err = db.sess().Put("a", []byte("1"), 0)
 	panicOn(err)
 
 	inView := make(chan struct{})
@@ -26,7 +26,7 @@ func TestPutReturnsWhileViewOpen(t *testing.T) {
 	viewDone := make(chan struct{})
 	go func() {
 		defer close(viewDone)
-		panicOn(db.View(func(ro *ReadOnlyTx) error {
+		panicOn(db.sess().View(func(ro *ReadOnlyTx) error {
 			close(inView)
 			<-leave
 			// Written after the View began: not seen.
@@ -42,9 +42,9 @@ func TestPutReturnsWhileViewOpen(t *testing.T) {
 	<-inView
 	putDone := make(chan error, 1)
 	go func() {
-		_, err := db.Put("b", []byte("2"), 0)
+		_, err := db.sess().Put("b", []byte("2"), 0)
 		if err == nil {
-			_, err = db.Put("a", []byte("3"), 0)
+			_, err = db.sess().Put("a", []byte("3"), 0)
 		}
 		putDone <- err
 	}()
@@ -90,13 +90,13 @@ func TestViewScanUnderWriters(t *testing.T) {
 				i := (c * 37) % keysPer
 				switch c % 5 {
 				case 4:
-					panicOn(db.Delete(key(w, i)))
+					panicOn(db.sess().Delete(key(w, i)))
 					returned[w][i].Store(-1)
 				case 3:
 					// A Batch: keys i and i+1 of this writer, and a pair
 					// key, all with counter c.
 					j := (i + 1) % keysPer
-					b := db.NewBatch()
+					b := db.sess().NewBatch()
 					v := []byte(strconv.Itoa(c))
 					panicOn(b.Set(key(w, i), v, 0))
 					panicOn(b.Set(key(w, j), v, 0))
@@ -107,7 +107,7 @@ func TestViewScanUnderWriters(t *testing.T) {
 					returned[w][i].Store(int64(c))
 					returned[w][j].Store(int64(c))
 				default:
-					_, err := db.Put(key(w, i), []byte(strconv.Itoa(c)), 0)
+					_, err := db.sess().Put(key(w, i), []byte(strconv.Itoa(c)), 0)
 					panicOn(err)
 					returned[w][i].Store(int64(c))
 				}
@@ -135,7 +135,7 @@ func TestViewScanUnderWriters(t *testing.T) {
 				before[w][i] = returned[w][i].Load()
 			}
 		}
-		failed = db.View(func(ro *ReadOnlyTx) error {
+		failed = db.sess().View(func(ro *ReadOnlyTx) error {
 			first := scan(ro)
 			time.Sleep(time.Millisecond) // let the writers move on
 			second := scan(ro)
@@ -203,7 +203,7 @@ func TestViewScanUnderWriters(t *testing.T) {
 // by Find and then by Get, never go back.
 func TestOrderedFindUnderWriters(t *testing.T) {
 	db, _ := openTestDB(t, nil)
-	_, err := db.Put("k", []byte("0"), 0)
+	_, err := db.sess().Put("k", []byte("0"), 0)
 	panicOn(err)
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
@@ -216,7 +216,7 @@ func TestOrderedFindUnderWriters(t *testing.T) {
 				return
 			default:
 			}
-			b := db.NewBatch()
+			b := db.sess().NewBatch()
 			panicOn(b.Set("k", []byte(strconv.Itoa(n)), 0))
 			panicOn(b.Set(fmt.Sprintf("x%08d", n*7919%100003), []byte("x"), 0))
 			panicOn(b.Set(fmt.Sprintf("a%08d", n), []byte("a"), 0))
@@ -250,7 +250,7 @@ func TestOrderedFindUnderWriters(t *testing.T) {
 					smod SearchModifier
 					key  string
 				}{{GTE, "j"}, {GT, "jz"}, {LTE, "kz"}, {LT, "l"}} {
-					kvc, exact, err := db.Find(q.smod, q.key)
+					kvc, exact, err := db.sess().Find(q.smod, q.key)
 					if err != nil || kvc == nil || exact || kvc.Key != "k" {
 						failed.Store(fmt.Sprintf("Find(%v, %q) = %v exact=%v err=%v, want k", q.smod, q.key, kvc, exact, err))
 						return
@@ -262,7 +262,7 @@ func TestOrderedFindUnderWriters(t *testing.T) {
 					}
 					finds.Add(1)
 				}
-				v, ok, _, _, err := db.Get("k")
+				v, ok, _, _, err := db.sess().Get("k")
 				if err != nil || !ok || !see("Get", v) {
 					if failed.Load() == nil {
 						failed.Store(fmt.Sprintf("Get k = %q %v %v", v, ok, err))
@@ -290,17 +290,17 @@ func TestOrderedFindUnderWriters(t *testing.T) {
 // View is open.
 func TestPutInsideView(t *testing.T) {
 	db, _ := openTestDB(t, &Config{DisableBackgroundFlush: true})
-	_, err := db.Put("a", []byte("1"), 0)
+	_, err := db.sess().Put("a", []byte("1"), 0)
 	panicOn(err)
 	flushed := make(chan error, 1)
-	panicOn(db.View(func(ro *ReadOnlyTx) error {
+	panicOn(db.sess().View(func(ro *ReadOnlyTx) error {
 		for i := 0; i < 100; i++ {
-			_, err := db.Put(fmt.Sprintf("k%03d", i), []byte("v"), 0)
+			_, err := db.sess().Put(fmt.Sprintf("k%03d", i), []byte("v"), 0)
 			panicOn(err)
 		}
-		_, err := db.Put("a", []byte("2"), 0)
+		_, err := db.sess().Put("a", []byte("2"), 0)
 		panicOn(err)
-		panicOn(db.Delete("k000"))
+		panicOn(db.sess().Delete("k000"))
 		go func() { flushed <- db.doFlush() }()
 		// The View registered before the rotation: the install waits
 		// for it, and the rotation does not.
@@ -329,11 +329,11 @@ func TestPutInsideView(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the flush did not finish after the View")
 	}
-	v, ok, _, _, err := db.Get("a")
+	v, ok, _, _, err := db.sess().Get("a")
 	if err != nil || !ok || string(v) != "2" {
 		t.Fatalf("after the View, a=%q %v %v", v, ok, err)
 	}
-	if _, ok, _, _, _ := db.Get("k000"); ok {
+	if _, ok, _, _, _ := db.sess().Get("k000"); ok {
 		t.Fatal("k000 deleted inside the View is back")
 	}
 }

@@ -57,9 +57,10 @@ func main() {
 	db, err := yogadb.OpenFlexDB(dbPath, cfg)
 	panicOn(err)
 	db.AllowReads()
+	ses := db.NewSessionPerGoro() // this goroutine's session
 
 	if cmdCfg.StatsOnly {
-		errs := db.CheckIntegrity()
+		errs := ses.CheckIntegrity()
 		for i, err := range errs {
 			fmt.Printf("[integrity error %02d]: %v\n", i, err)
 		}
@@ -85,10 +86,11 @@ func main() {
 }
 
 func (c *YviewConfig) justShowAll(db *yogadb.FlexDB, dbPath string) {
+	ses := db.NewSessionPerGoro()
 	saw := 0
 	var keyb, valb int64
 	buf := make([]byte, 0, 4<<20)
-	db.View(func(roDB *yogadb.ReadOnlyTx) error {
+	ses.View(func(roDB *yogadb.ReadOnlyTx) error {
 		it := roDB.NewIter()
 
 		for it.SeekFirst(); it.Valid(); it.Next() {

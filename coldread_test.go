@@ -18,14 +18,14 @@ func TestColdReadsNotBlockedByFlusher(t *testing.T) {
 	db.AllowReads()
 	const n = 200000
 	key := func(i int) string { return fmt.Sprintf("k%06d", i) }
-	b := db.NewBatch()
+	b := db.sess().NewBatch()
 	for i := 0; i < n; i++ {
 		panicOn(b.Set(key(i), []byte(key(i)+"-0123456789-0123456789-0123456789"), 0))
 	}
 	_, err = b.Commit(false)
 	panicOn(err)
 	b.Close()
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	db.Close()
 
 	db, err = OpenFlexDB(dir, cfg)
@@ -77,14 +77,14 @@ func TestColdReadsNotBlockedByFlusher(t *testing.T) {
 	}
 	try("a cold Get", func() error {
 		k := cold[len(cold)/2]
-		v, found, _, _, err := db.Get(k)
+		v, found, _, _, err := db.sess().Get(k)
 		if err == nil && (!found || string(v) != k+"-0123456789-0123456789-0123456789") {
 			err = fmt.Errorf("Get %q: %q %v", k, v, found)
 		}
 		return err
 	})
 	try("a cold scan", func() error {
-		tx := db.BeginView()
+		tx := db.sess().BeginView()
 		defer tx.Close()
 		it := tx.NewIter()
 		defer it.Close()

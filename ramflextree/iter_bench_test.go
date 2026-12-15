@@ -17,16 +17,16 @@ func Benchmark_Iter_YogaDB_Ascend(b *testing.B) {
 
 	// Insert all keys, reporting insert time.
 	t0 := time.Now()
-	batch := db.NewBatch()
+	batch := db.sess().NewBatch()
 	for i, k := range keys {
 		batch.Set(string(k), k, 0)
 		if (i+1)%10000 == 0 {
 			batch.Commit(false)
-			batch = db.NewBatch()
+			batch = db.sess().NewBatch()
 		}
 	}
 	batch.Commit(false)
-	db.Sync()
+	db.sess().Sync()
 
 	slices.SortFunc(keys, bytes.Compare)
 
@@ -37,7 +37,7 @@ func Benchmark_Iter_YogaDB_Ascend(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		t0 := time.Now()
-		db.View(func(roDB *ReadOnlyTx) error {
+		db.sess().View(func(roDB *ReadOnlyTx) error {
 			it := roDB.NewIter()
 			it.SeekFirst()
 			count := 0
@@ -67,16 +67,16 @@ func Benchmark_Iter_YogaDB_Descend(b *testing.B) {
 
 	// Insert all keys, reporting insert time.
 	t0 := time.Now()
-	batch := db.NewBatch()
+	batch := db.sess().NewBatch()
 	for i, k := range keys {
 		batch.Set(string(k), k, 0)
 		if (i+1)%10000 == 0 {
 			batch.Commit(false)
-			batch = db.NewBatch()
+			batch = db.sess().NewBatch()
 		}
 	}
 	batch.Commit(false)
-	db.Sync()
+	db.sess().Sync()
 
 	slices.SortFunc(keys, bytes.Compare)
 	slices.Reverse(keys) // compare to Descending
@@ -88,7 +88,7 @@ func Benchmark_Iter_YogaDB_Descend(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		t0 := time.Now()
-		db.View(func(roDB *ReadOnlyTx) error {
+		db.sess().View(func(roDB *ReadOnlyTx) error {
 			it := roDB.NewIter()
 			it.SeekLast()
 			count := 0

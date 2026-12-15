@@ -46,10 +46,10 @@ func TestVLOGCompressionLevels(t *testing.T) {
 		panicOn(err)
 		before := db.vlog.size()
 		for i := 0; i < 100; i++ {
-			_, err := db.Put(key(i), vals[i], 0)
+			_, err := db.sess().Put(key(i), vals[i], 0)
 			panicOn(err)
 		}
-		b := db.NewBatch()
+		b := db.sess().NewBatch()
 		for i := 100; i < len(vals); i++ {
 			panicOn(b.Set(key(i), vals[i], 0))
 		}
@@ -66,7 +66,7 @@ func TestVLOGCompressionLevels(t *testing.T) {
 		check := func(what string) {
 			t.Helper()
 			for i := range vals {
-				got, ok, _, _, err := db.Get(key(i))
+				got, ok, _, _, err := db.sess().Get(key(i))
 				panicOn(err)
 				if !ok || !bytes.Equal(got, vals[i]) {
 					t.Fatalf("%d %s: key %d read back wrong", c, what, i)
@@ -74,7 +74,7 @@ func TestVLOGCompressionLevels(t *testing.T) {
 			}
 		}
 		check("written")
-		_, err = db.VacuumVLOG()
+		_, err = db.sess().VacuumVLOG()
 		panicOn(err)
 		if db.vlog.codec != wantCodec {
 			t.Fatalf("%d: vacuum left codec %d, want %d", c, db.vlog.codec, wantCodec)

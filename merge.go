@@ -673,19 +673,16 @@ func (db *FlexDB) mergeReloadBulkXLocked() error {
 	return err
 }
 
-// MergeFrom merges every raw KV record from src into db. If both databases
-// contain the same key, the higher HLC wins; on equal HLC, src wins. Tombstones
-// are ordinary timestamped records: a tombstone deletes another record only
-// when the tombstone wins the HLC conflict.
-func (db *FlexDB) MergeFrom(src *FlexDB) (*MergeStats, error) {
-	return db.MergeFromWithOptions(src, MergeOptions{})
+// mergeFrom is the body of SessionPerGoro.MergeFrom.
+func (db *FlexDB) mergeFrom(src *FlexDB) (*MergeStats, error) {
+	return db.mergeFromWithOptions(src, MergeOptions{})
 }
 
 // All merges acquire the two handles in open order, including opposing merges.
 var nextMergeOrder atomic.Uint64
 
-// MergeFromWithOptions is MergeFrom with explicit conflict-resolution options.
-func (db *FlexDB) MergeFromWithOptions(src *FlexDB, opts MergeOptions) (*MergeStats, error) {
+// mergeFromWithOptions is the body of SessionPerGoro.MergeFromWithOptions.
+func (db *FlexDB) mergeFromWithOptions(src *FlexDB, opts MergeOptions) (*MergeStats, error) {
 	db.requireReadsAllowed()
 	src.requireReadsAllowed()
 	if db == src {

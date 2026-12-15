@@ -29,11 +29,11 @@ func TestVacuumVLOGDuringLargePuts(t *testing.T) {
 				v := big(k, w*rounds+i)
 				mu.Lock() // one writer of a key at a time, so last is the answer
 				if i%3 == 0 {
-					panicOn(db.Merge(key, func([]byte, bool, uint64) ([]byte, bool, bool, uint64) {
+					panicOn(db.sess().Merge(key, func([]byte, bool, uint64) ([]byte, bool, bool, uint64) {
 						return v, true, false, 0
 					}))
 				} else {
-					_, err := db.Put(key, v, 0)
+					_, err := db.sess().Put(key, v, 0)
 					panicOn(err)
 				}
 				last[key] = v
@@ -53,7 +53,7 @@ func TestVacuumVLOGDuringLargePuts(t *testing.T) {
 				return
 			default:
 			}
-			_, err := db.VacuumVLOG()
+			_, err := db.sess().VacuumVLOG()
 			panicOn(err)
 			n++
 		}
@@ -65,7 +65,7 @@ func TestVacuumVLOGDuringLargePuts(t *testing.T) {
 		t.Logf("only %d vacuums ran during the writes", n)
 	}
 	for key, want := range last {
-		got, ok, _, _, err := db.Get(key)
+		got, ok, _, _, err := db.sess().Get(key)
 		if err != nil || !ok || !bytes.Equal(got, want) {
 			t.Fatalf("%s: got %q ok=%v err=%v, want %q", key, got, ok, err, want)
 		}
@@ -80,22 +80,22 @@ func TestVacuumVLOGBetweenValueAheadAndPut(t *testing.T) {
 	db, _ := openTestDB(t, nil)
 	v1 := bytes.Repeat([]byte("one|"), 50)
 	v2 := bytes.Repeat([]byte("two|"), 50)
-	_, err := db.Put("k", v1, 0)
+	_, err := db.sess().Put("k", v1, 0)
 	panicOn(err)
-	_, err = db.Put("k", v2, 0) // v1 is now garbage
+	_, err = db.sess().Put("k", v2, 0) // v1 is now garbage
 	panicOn(err)
 	v3 := bytes.Repeat([]byte("three|"), 40)
 	var once sync.Once
 	testHookValueAhead = func() {
 		once.Do(func() {
-			_, err := db.VacuumVLOG()
+			_, err := db.sess().VacuumVLOG()
 			panicOn(err)
 		})
 	}
 	defer func() { testHookValueAhead = nil }()
-	_, err = db.Put("k", v3, 0)
+	_, err = db.sess().Put("k", v3, 0)
 	panicOn(err)
-	got, ok, _, _, err := db.Get("k")
+	got, ok, _, _, err := db.sess().Get("k")
 	if err != nil || !ok || !bytes.Equal(got, v3) {
 		t.Fatalf("after a vacuum between the value's append and the Put: got %q ok=%v err=%v, want %q", got, ok, err, v3)
 	}

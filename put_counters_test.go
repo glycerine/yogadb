@@ -32,7 +32,7 @@ func TestPutDoesNoFlexSpaceReadsForKeyCounters(t *testing.T) {
 	panicOn(err)
 	defer db.Close()
 	keys := generateBenchKeysNseed(300_000, 11)
-	b := db.NewBatch()
+	b := db.sess().NewBatch()
 	for _, k := range keys {
 		panicOn(b.SetBytes(k, k, 0))
 	}
@@ -49,11 +49,11 @@ func TestPutDoesNoFlexSpaceReadsForKeyCounters(t *testing.T) {
 		k := string(keys[(i*7919)%len(keys)])
 		switch i % 3 {
 		case 0: // small overwrite
-			_, err = db.Put(k, []byte("v"+k), 0)
+			_, err = db.sess().Put(k, []byte("v"+k), 0)
 		case 1: // large overwrite
-			_, err = db.Put(k, []byte(fmt.Sprintf("%s|%0100d", k, i)), 0)
+			_, err = db.sess().Put(k, []byte(fmt.Sprintf("%s|%0100d", k, i)), 0)
 		case 2: // delete
-			err = db.Delete(k)
+			err = db.sess().Delete(k)
 		}
 		panicOn(err)
 	}
@@ -68,14 +68,14 @@ func TestPutDoesNoFlexSpaceReadsForKeyCounters(t *testing.T) {
 		}
 	}
 	want := int64(len(keys) - deletes)
-	if got := db.LenExact(); got != want {
+	if got := db.sess().LenExact(); got != want {
 		t.Fatalf("Len() = %d, want %d", got, want)
 	}
 }
 
 // bruteCounts counts live keys by iterating (ground truth).
 func bruteCounts(db *FlexDB) (live, big, small int64) {
-	db.View(func(ro *ReadOnlyTx) error {
+	db.sess().View(func(ro *ReadOnlyTx) error {
 		it := ro.NewIter()
 		defer it.Close()
 		for it.SeekFirst(); it.Valid(); it.Next() {
@@ -83,7 +83,7 @@ func bruteCounts(db *FlexDB) (live, big, small int64) {
 		}
 		return nil
 	})
-	db.View(func(ro *ReadOnlyTx) error {
+	db.sess().View(func(ro *ReadOnlyTx) error {
 		ro.Ascend("", func(key string, value []byte, vtyp uint64, hlc HLC) bool {
 			if len(value) > vlogInlineThreshold {
 				big++
@@ -100,20 +100,20 @@ func bruteCounts(db *FlexDB) (live, big, small int64) {
 func checkCounts(t *testing.T, db *FlexDB, when string) {
 	t.Helper()
 	live, big, small := bruteCounts(db)
-	if got := db.LenExact(); got != live {
+	if got := db.sess().LenExact(); got != live {
 		t.Fatalf("%s: Len()=%d, brute=%d", when, got, live)
 	}
-	gb, gs := db.LenBigSmallExact()
+	gb, gs := db.sess().LenBigSmallExact()
 	if gb != big || gs != small {
 		t.Fatalf("%s: LenBigSmall()=(%d,%d), brute=(%d,%d)", when, gb, gs, big, small)
 	}
-	db.View(func(ro *ReadOnlyTx) error {
+	db.sess().View(func(ro *ReadOnlyTx) error {
 		if ro.LenExact() != live {
 			t.Fatalf("%s: ro.LenExact()=%d, brute=%d", when, ro.LenExact(), live)
 		}
 		return nil
 	})
-	if m := db.SessionMetrics(); m.LiveKeyCount != live {
+	if m := db.sess().MetricsSinceOpen(); m.LiveKeyCount != live {
 		t.Fatalf("%s: SessionMetrics LiveKeyCount=%d, brute=%d", when, m.LiveKeyCount, live)
 	}
 }
@@ -137,11 +137,11 @@ func TestKeyCountersExactAcrossTransitions(t *testing.T) {
 		if i%2 == 0 {
 			v = large(key(i), 0)
 		}
-		_, err := db.Put(key(i), v, 0)
+		_, err := db.sess().Put(key(i), v, 0)
 		panicOn(err)
 	}
 	checkCounts(t, db, "initial memtable")
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	checkCounts(t, db, "after first sync")
 
 	// Mixed transitions against flushed versions, with an exact-count read
@@ -152,17 +152,17 @@ func TestKeyCountersExactAcrossTransitions(t *testing.T) {
 		var err error
 		switch (i + g) % 6 {
 		case 0:
-			_, err = db.Put(k, small(k, g), 0) // -> small
+			_, err = db.sess().Put(k, small(k, g), 0) // -> small
 		case 1:
-			_, err = db.Put(k, large(k, g), 0) // -> big
+			_, err = db.sess().Put(k, large(k, g), 0) // -> big
 		case 2:
-			err = db.Delete(k) // -> tombstone
+			err = db.sess().Delete(k) // -> tombstone
 		case 3:
-			err = db.Delete(fmt.Sprintf("absent%06d", i)) // tombstone for never-existing key
+			err = db.sess().Delete(fmt.Sprintf("absent%06d", i)) // tombstone for never-existing key
 		case 4:
-			_, err = db.Put(fmt.Sprintf("new%06d-%d", i, g), small(k, g), 0) // brand-new key
+			_, err = db.sess().Put(fmt.Sprintf("new%06d-%d", i, g), small(k, g), 0) // brand-new key
 		case 5:
-			_, err = db.Put(k, nil, 0) // -> live zero-length value
+			_, err = db.sess().Put(k, nil, 0) // -> live zero-length value
 		}
 		panicOn(err)
 	}
@@ -174,13 +174,13 @@ func TestKeyCountersExactAcrossTransitions(t *testing.T) {
 		op(i, 2) // revisits some keys already rewritten (now in memtable)
 	}
 	checkCounts(t, db, "more pending after a resolving read")
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	checkCounts(t, db, "after second sync")
 
 	// A rolled-back write transaction must leave counters unchanged.
-	before := db.LenExact()
+	before := db.sess().LenExact()
 	errRollback := errors.New("rollback")
-	err = db.Update(func(tx *WriteTx) error {
+	err = db.sess().Update(func(tx *WriteTx) error {
 		for i := 1; i < n; i += 7 {
 			if _, err := tx.Put(key(i), large(key(i), 9), 0); err != nil {
 				return err
@@ -196,7 +196,7 @@ func TestKeyCountersExactAcrossTransitions(t *testing.T) {
 	if !errors.Is(err, errRollback) {
 		t.Fatalf("Update err = %v", err)
 	}
-	if got := db.LenExact(); got != before {
+	if got := db.sess().LenExact(); got != before {
 		t.Fatalf("after rollback Len()=%d, want %d", got, before)
 	}
 	checkCounts(t, db, "after rollback")
@@ -223,10 +223,10 @@ func TestKeyCountersConcurrentReaders(t *testing.T) {
 	db.AllowReads()
 	const n = 20000
 	for i := 0; i < n; i++ {
-		_, err := db.Put(fmt.Sprintf("key%06d", i), []byte("v"), 0)
+		_, err := db.sess().Put(fmt.Sprintf("key%06d", i), []byte("v"), 0)
 		panicOn(err)
 	}
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	var wg sync.WaitGroup
 	stop := make(chan struct{})
 	for r := 0; r < 4; r++ {
@@ -239,11 +239,11 @@ func TestKeyCountersConcurrentReaders(t *testing.T) {
 					return
 				default:
 				}
-				if got := db.LenExact(); got != n {
+				if got := db.sess().LenExact(); got != n {
 					t.Errorf("Len()=%d, want %d", got, n)
 					return
 				}
-				db.View(func(ro *ReadOnlyTx) error {
+				db.sess().View(func(ro *ReadOnlyTx) error {
 					if b, s := ro.LenBigSmallExact(); b+s != n {
 						t.Errorf("LenBigSmall sum=%d, want %d", b+s, n)
 					}
@@ -254,7 +254,7 @@ func TestKeyCountersConcurrentReaders(t *testing.T) {
 	}
 	for g := 0; g < 3; g++ {
 		for i := 0; i < n; i++ {
-			_, err := db.Put(fmt.Sprintf("key%06d", i), []byte(fmt.Sprintf("v%d", g)), 0)
+			_, err := db.sess().Put(fmt.Sprintf("key%06d", i), []byte(fmt.Sprintf("v%d", g)), 0)
 			panicOn(err)
 		}
 	}
@@ -276,7 +276,7 @@ func TestFlushAppliesDeferredCountsWithoutLookupPass(t *testing.T) {
 	defer db.Close()
 	keys := generateBenchKeysNseed(20_000, 12)
 	large := func(k []byte, gen int) []byte { return []byte(fmt.Sprintf("%s|%0100d", k, gen)) }
-	b := db.NewBatch()
+	b := db.sess().NewBatch()
 	for i, k := range keys {
 		if i%2 == 0 {
 			panicOn(b.SetBytes(k, k, 0))
@@ -287,7 +287,7 @@ func TestFlushAppliesDeferredCountsWithoutLookupPass(t *testing.T) {
 	_, err = b.Commit(false)
 	panicOn(err)
 	db.AllowReads()
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 
 	var lookups atomic.Int64
 	testHookPendingLookup = func(n int) { lookups.Add(int64(n)) }
@@ -298,19 +298,19 @@ func TestFlushAppliesDeferredCountsWithoutLookupPass(t *testing.T) {
 		var err error
 		switch i % 4 {
 		case 0:
-			_, err = db.Put(k, []byte("s"+k), 0)
+			_, err = db.sess().Put(k, []byte("s"+k), 0)
 		case 1:
-			_, err = db.Put(k, large(keys[i], 1), 0)
+			_, err = db.sess().Put(k, large(keys[i], 1), 0)
 		case 2:
-			err = db.Delete(k)
+			err = db.sess().Delete(k)
 		case 3:
-			err = db.Merge(k, func(old []byte, exists bool, _ uint64) ([]byte, bool, bool, uint64) {
+			err = db.sess().Merge(k, func(old []byte, exists bool, _ uint64) ([]byte, bool, bool, uint64) {
 				return append([]byte("m"), old...), true, false, 0
 			})
 		}
 		panicOn(err)
 	}
-	b = db.NewBatch()
+	b = db.sess().NewBatch()
 	for i := 600; i < 1200; i++ {
 		if i%2 == 0 {
 			panicOn(b.SetBytes(keys[i], []byte("b"), 0))
@@ -321,13 +321,13 @@ func TestFlushAppliesDeferredCountsWithoutLookupPass(t *testing.T) {
 	b.Delete(string(keys[1200]))
 	_, err = b.Commit(false)
 	panicOn(err)
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	if n := lookups.Load(); n != 0 {
 		t.Fatalf("flush did a separate lookup pass over %d deferred keys; want corrections from the flush merge", n)
 	}
 	testHookPendingLookup = nil
 	checkCounts(t, db, "after flush")
-	if got, want := db.LenExact(), int64(len(keys)-150-1); got != want {
+	if got, want := db.sess().LenExact(), int64(len(keys)-150-1); got != want {
 		t.Fatalf("Len() = %d, want %d", got, want)
 	}
 }

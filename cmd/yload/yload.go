@@ -37,6 +37,7 @@ func main() {
 	}
 	db, err := yogadb.OpenFlexDB(dbPath, cfg)
 	panicOn(err)
+	ses := db.NewSessionPerGoro() // this goroutine's session
 
 	t0 := time.Now()
 
@@ -49,7 +50,7 @@ func main() {
 			// do it first.
 			if true {
 				fmt.Fprintf(os.Stderr, "starting db.VacuumVLOG()...\n")
-				stats, err := db.VacuumVLOG()
+				stats, err := ses.VacuumVLOG()
 				fmt.Fprintf(os.Stderr, "db.VacuumVLOG() gave err='%v'; stats = '%v'\n", err, stats)
 			}
 
@@ -59,14 +60,14 @@ func main() {
 			//for stats.BytesReclaimed > 0 {
 			if true {
 				fmt.Fprintf(os.Stderr, "starting db.VacuumKV()...\n")
-				stats, err := db.VacuumKV()
+				stats, err := ses.VacuumKV()
 				fmt.Fprintf(os.Stderr, "db.VacuumKV() gave err='%v'; stats = '%v'\n", err, stats)
 				panicOn(err)
 			}
 			//}
 			if false {
 				fmt.Fprintf(os.Stderr, "starting db.VacuumVLOG()...\n")
-				stats, err := db.VacuumVLOG()
+				stats, err := ses.VacuumVLOG()
 				fmt.Fprintf(os.Stderr, "db.VacuumVLOG() gave err='%v'; stats = '%v'\n", err, stats)
 			}
 		}
@@ -75,7 +76,7 @@ func main() {
 
 			if false {
 				fmt.Fprintf(os.Stderr, "starting end-of-session db.VacuumKV()...\n")
-				stats, err := db.VacuumKV()
+				stats, err := ses.VacuumKV()
 				fmt.Fprintf(os.Stderr, "end of end-of-session db.VacuumKV() gave err='%v'; stats = '%v'\n", err, stats)
 				panicOn(err)
 			}
@@ -99,7 +100,7 @@ func main() {
 
 	// Configuration for batching
 	const maxBatchCount = 1000
-	batch := db.NewBatch()
+	batch := ses.NewBatch()
 	defer batch.Close()
 	currentBatchCount := 0
 
@@ -113,7 +114,7 @@ func main() {
 
 	if false {
 		fmt.Fprintf(os.Stderr, "%v DOING START TIME db.VacuumKV()...\n", ts())
-		stats, err := db.VacuumKV()
+		stats, err := ses.VacuumKV()
 		fmt.Fprintf(os.Stderr, "%v END OF START TIME db.VacuumKV() gave err='%v'; stats = '%v'\n", ts(), err, stats)
 		panicOn(err)
 	}
@@ -154,7 +155,7 @@ func main() {
 	}
 	// needed? Yes, if Commit(false) above! one fdatasync at the end:
 	//vv("load_yogadb about to call db.Sync()")
-	db.Sync()
+	ses.Sync()
 	db.AllowReads()
 	//vv("load_yogadb back from db.Sync()")
 
@@ -162,7 +163,7 @@ func main() {
 		// write back out, to check completeness (no data is lost) and sorted-ness (proper order).
 		t1 := time.Now()
 		saw := 0
-		db.View(func(roDB *yogadb.ReadOnlyTx) error {
+		ses.View(func(roDB *yogadb.ReadOnlyTx) error {
 			roDB.Ascend("", func(key string, value []byte, vtyp uint64, hlc yogadb.HLC) bool {
 				os.Stdout.Write([]byte(key))
 				if len(value) > 0 {
@@ -182,9 +183,10 @@ func main() {
 
 func justShowAll(db *yogadb.FlexDB, dbPath string) {
 	db.AllowReads()
+	ses := db.NewSessionPerGoro()
 	saw := 0
 	buf := make([]byte, 0, 4<<20)
-	db.View(func(roDB *yogadb.ReadOnlyTx) error {
+	ses.View(func(roDB *yogadb.ReadOnlyTx) error {
 		roDB.Ascend("", func(key string, value []byte, vtyp uint64, hlc yogadb.HLC) bool {
 			need := 2 + len(key) + len(value)
 			if len(buf)+need <= cap(buf) {

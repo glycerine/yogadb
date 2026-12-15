@@ -39,14 +39,14 @@ func TestTotalLocs(t *testing.T) {
 	const n = 200000
 	key := func(i int) string { return fmt.Sprintf("k%06d", i) }
 	val := func(i, r int) string { return fmt.Sprintf("%s-%d-0123456789-0123456789", key(i), r) }
-	b := db.NewBatch()
+	b := db.sess().NewBatch()
 	for i := 0; i < n; i++ {
 		panicOn(b.Set(key(i), []byte(val(i, 0)), 0))
 	}
 	_, err = b.Commit(false)
 	panicOn(err)
 	b.Close()
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	db.Close()
 
 	db, err = OpenFlexDB(dir, cfg)
@@ -63,7 +63,7 @@ func TestTotalLocs(t *testing.T) {
 	}
 	check("after open")
 	scan := func(r int) {
-		tx := db.BeginView()
+		tx := db.sess().BeginView()
 		it := tx.NewIter()
 		i := 0
 		for it.Seek(""); it.Valid(); it.Next() {
@@ -79,13 +79,13 @@ func TestTotalLocs(t *testing.T) {
 	check("after a full scan")
 	// Rewrite a slice of the keys, flush, and read everything again.
 	for i := 0; i < n; i += 50 {
-		_, err := db.Put(key(i), []byte(val(i, 1)), 0)
+		_, err := db.sess().Put(key(i), []byte(val(i, 1)), 0)
 		panicOn(err)
 	}
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	check("after a flush")
 	for i := 0; i < n; i += 7 {
-		v, ok, _, _, err := db.Get(key(i))
+		v, ok, _, _, err := db.sess().Get(key(i))
 		panicOn(err)
 		r := 0
 		if i%50 == 0 {
@@ -132,14 +132,14 @@ func TestEvictionPublishes(t *testing.T) {
 	const n = 20000
 	key := func(i int) string { return fmt.Sprintf("k%06d", i) }
 	val := func(i, r int) string { return fmt.Sprintf("%s-%d-0123456789", key(i), r) }
-	b := db.NewBatch()
+	b := db.sess().NewBatch()
 	for i := 0; i < n; i++ {
 		panicOn(b.Set(key(i), []byte(val(i, 0)), 0))
 	}
 	_, err = b.Commit(false)
 	panicOn(err)
 	b.Close()
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	db.Close()
 
 	db, err = OpenFlexDB(dir, cfg)
@@ -176,10 +176,10 @@ func TestEvictionPublishes(t *testing.T) {
 			_, _, _ = db.lowerMiss(key(i))
 		}
 		for i := 0; i < n; i += 10 {
-			_, err := db.Put(key(i), []byte(val(i, r)), 0)
+			_, err := db.sess().Put(key(i), []byte(val(i, r)), 0)
 			panicOn(err)
 		}
-		panicOn(db.Sync())
+		panicOn(db.sess().Sync())
 		evictAll(db)
 		if _, _, ne := checkTotalLocs(db); r == 2 && ne != 0 {
 			t.Errorf("round 2: %d intervals written in place, then evicted, not located", ne)
@@ -211,14 +211,14 @@ func TestWriterLoadsLocated(t *testing.T) {
 	const n = 20000
 	key := func(i int) string { return fmt.Sprintf("k%06d", i) }
 	val := func(i, r int) string { return fmt.Sprintf("%s-%d-0123456789", key(i), r) }
-	b := db.NewBatch()
+	b := db.sess().NewBatch()
 	for i := 0; i < n; i++ {
 		panicOn(b.Set(key(i), []byte(val(i, 0)), 0))
 	}
 	_, err = b.Commit(false)
 	panicOn(err)
 	b.Close()
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	db.Close()
 
 	db, err = OpenFlexDB(dir, cfg)
@@ -237,10 +237,10 @@ func TestWriterLoadsLocated(t *testing.T) {
 	// publish (their entries kept no location), and every value reads
 	// back right.
 	for i := 0; i < n; i += 10 {
-		_, err := db.Put(key(i), []byte(val(i, 1)), 0)
+		_, err := db.sess().Put(key(i), []byte(val(i, 1)), 0)
 		panicOn(err)
 	}
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	evictAll(db)
 	db.publishLocs()
 	if c, l, ne := checkTotalLocs(db); ne != 0 {
@@ -254,7 +254,7 @@ func TestWriterLoadsLocated(t *testing.T) {
 		// The first key of each interval misses (and caches it).
 		kv, ok, handled := db.lowerMiss(key(i))
 		if !handled {
-			kv.Value, ok, _, _, _ = db.Get(key(i))
+			kv.Value, ok, _, _, _ = db.sess().Get(key(i))
 		}
 		if !ok || string(kv.Value) != val(i, want) {
 			t.Fatalf("%s = %q %v %v, want %q", key(i), kv.Value, ok, handled, val(i, want))

@@ -18,10 +18,10 @@ func lowerMissDBCache(t *testing.T, n int, cacheMB uint64) *FlexDB {
 	panicOn(err)
 	db.AllowReads()
 	for i := 0; i < n; i++ {
-		_, err := db.Put(fmt.Sprintf("k%06d0", i), []byte(fmt.Sprintf("v%d", i)), 0)
+		_, err := db.sess().Put(fmt.Sprintf("k%06d0", i), []byte(fmt.Sprintf("v%d", i)), 0)
 		panicOn(err)
 	}
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	evictAllClean(db)
 	return db
 }
@@ -122,10 +122,10 @@ func TestLowerMissRacesFlushes(t *testing.T) {
 	pad := string(make([]byte, 40))
 	for round := 0; round < 30; round++ {
 		for i := 0; i < 2000; i++ {
-			_, err := db.Put(fmt.Sprintf("k%06d%d", rng.Intn(n), 1+rng.Intn(9)), []byte("w"+pad), 0)
+			_, err := db.sess().Put(fmt.Sprintf("k%06d%d", rng.Intn(n), 1+rng.Intn(9)), []byte("w"+pad), 0)
 			panicOn(err)
 		}
-		panicOn(db.Sync())
+		panicOn(db.sess().Sync())
 		if round%3 == 2 {
 			evictAllClean(db)
 		}
@@ -251,16 +251,16 @@ func TestLowerMissDoesNotCacheRewrittenRows(t *testing.T) {
 	const key = "k0001000"
 	db.testHookInstallRead = func() {
 		db.testHookInstallRead = nil
-		_, err := db.Put(key, []byte("w100"), 0)
+		_, err := db.sess().Put(key, []byte("w100"), 0)
 		panicOn(err)
-		panicOn(db.Sync())
+		panicOn(db.sess().Sync())
 		evictAllClean(db)
 	}
 	db.lowerMiss(key)
 	if db.testHookInstallRead != nil {
 		t.Fatalf("lowerMiss did not get to its install")
 	}
-	v, ok, _, _, err := db.Get(key)
+	v, ok, _, _, err := db.sess().Get(key)
 	panicOn(err)
 	if !ok || string(v) != "w100" {
 		t.Fatalf("Get after the rewrite: %q ok %v, want w100", v, ok)

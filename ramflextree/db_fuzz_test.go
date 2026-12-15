@@ -49,12 +49,12 @@ func FuzzFlexDBVtypRoundTrip(f *testing.F) {
 			if rec.viaBatch {
 				continue
 			}
-			if err := db.Put(rec.key, rec.value, rec.vtyp); err != nil {
+			if err := db.sess().Put(rec.key, rec.value, rec.vtyp); err != nil {
 				t.Fatalf("Put(%q, len=%d, vtyp=%#x): %v", rec.key, len(rec.value), rec.vtyp, err)
 			}
 		}
 
-		batch := db.NewBatch()
+		batch := db.sess().NewBatch()
 		for _, rec := range records {
 			if !rec.viaBatch {
 				continue
@@ -68,7 +68,7 @@ func FuzzFlexDBVtypRoundTrip(f *testing.F) {
 		}
 
 		assertDBVtypFuzzRecords(t, db, records, "before Sync")
-		if err := db.Sync(); err != nil {
+		if err := db.sess().Sync(); err != nil {
 			t.Fatalf("Sync: %v", err)
 		}
 		assertDBVtypFuzzRecords(t, db, records, "after Sync")
@@ -79,7 +79,7 @@ func assertDBVtypFuzzRecords(t *testing.T, db *FlexDB, records []dbVtypFuzzRecor
 	t.Helper()
 
 	for _, rec := range records {
-		got, found, gotVtyp, err := db.Get(rec.key)
+		got, found, gotVtyp, err := db.sess().Get(rec.key)
 		if err != nil {
 			t.Fatalf("%s Get(%q): %v", phase, rec.key, err)
 		}
@@ -100,7 +100,7 @@ func assertDBVtypFuzzRecords(t *testing.T, db *FlexDB, records []dbVtypFuzzRecor
 	}
 	seen := make(map[string]bool, len(records))
 
-	if err := db.View(func(roDB *ReadOnlyTx) error {
+	if err := db.sess().View(func(roDB *ReadOnlyTx) error {
 		it := roDB.NewIter()
 		defer it.Close()
 

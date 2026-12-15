@@ -137,12 +137,12 @@ func testVLOGCompressDBRoundTrip(t *testing.T, codec CompressCodec) {
 		k := fmt.Sprintf("p%05d", i)
 		v := repeatTail64(rng, bigLen(256))
 		put(k, v)
-		if _, err := db.Put(k, v, 0); err != nil {
+		if _, err := db.sess().Put(k, v, 0); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for round := 0; round < 3; round++ { // big batches: ~2.5MB each
-		b := db.NewBatch()
+		b := db.sess().NewBatch()
 		for i := 0; i < 10000; i++ {
 			k := fmt.Sprintf("b%05d", i)
 			v := repeatTail64(rng, bigLen(256))
@@ -157,7 +157,7 @@ func testVLOGCompressDBRoundTrip(t *testing.T, codec CompressCodec) {
 		}
 	}
 	// One more batch of incompressible values: they must round-trip raw.
-	b := db.NewBatch()
+	b := db.sess().NewBatch()
 	for i := 0; i < 100; i++ {
 		k := fmt.Sprintf("r%05d", i)
 		v := randomBytes(rng, bigLen(300))
@@ -167,19 +167,19 @@ func testVLOGCompressDBRoundTrip(t *testing.T, codec CompressCodec) {
 	if _, err := b.Commit(false); err != nil {
 		t.Fatal(err)
 	}
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 
 	check := func(when string) {
 		t.Helper()
 		for k, v := range want {
-			got, found, _, _, err := db.Get(k)
+			got, found, _, _, err := db.sess().Get(k)
 			if err != nil || !found || !bytes.Equal(got, v) {
 				t.Fatalf("%s: Get(%q) found=%v err=%v equal=%v", when, k, found, err, bytes.Equal(got, v))
 			}
 		}
 		for _, desc := range []bool{false, true} {
 			n := 0
-			panicOn(db.View(func(ro *ReadOnlyTx) error {
+			panicOn(db.sess().View(func(ro *ReadOnlyTx) error {
 				fn := func(key string, value []byte, vtyp uint64, hlc HLC) bool {
 					if !bytes.Equal(value, want[key]) {
 						t.Fatalf("%s: scan(desc=%v) %q differs", when, desc, key)
@@ -210,7 +210,7 @@ func testVLOGCompressDBRoundTrip(t *testing.T, codec CompressCodec) {
 	check("after reopen")
 
 	// Overwrite half the batch keys, then vacuum.
-	b = db.NewBatch()
+	b = db.sess().NewBatch()
 	for i := 0; i < 10000; i += 2 {
 		k := fmt.Sprintf("b%05d", i)
 		v := repeatTail64(rng, bigLen(256))
@@ -221,7 +221,7 @@ func testVLOGCompressDBRoundTrip(t *testing.T, codec CompressCodec) {
 		t.Fatal(err)
 	}
 	check("after overwrite")
-	stats, err := db.VacuumVLOG()
+	stats, err := db.sess().VacuumVLOG()
 	panicOn(err)
 	if stats.NewVLOGSize >= stats.OldVLOGSize {
 		t.Fatalf("vacuum did not shrink: %d -> %d", stats.OldVLOGSize, stats.NewVLOGSize)
@@ -229,7 +229,7 @@ func testVLOGCompressDBRoundTrip(t *testing.T, codec CompressCodec) {
 	check("after vacuum")
 	// A garbage-free VLOG is left alone: the live entries' stored sizes
 	// account for every byte.
-	stats, err = db.VacuumVLOG()
+	stats, err = db.sess().VacuumVLOG()
 	panicOn(err)
 	if stats.NewVLOGSize != stats.OldVLOGSize || stats.BytesReclaimed != 0 {
 		t.Fatalf("second vacuum rewrote a garbage-free VLOG: %+v", stats)

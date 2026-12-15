@@ -12,7 +12,7 @@ func TestFind_Exact(t *testing.T) {
 	populateFindTestDB(t, db)
 
 	// Exact match: existing key.
-	kvc, exact, err := db.Find(Exact, "key003")
+	kvc, exact, err := db.sess().Find(Exact, "key003")
 	panicOn(err)
 	if kvc == nil || !exact {
 		t.Fatalf("Exact key003: kvc=%v exact=%v, want non-nil true", kvc, exact)
@@ -29,7 +29,7 @@ func TestFind_Exact(t *testing.T) {
 	}
 
 	// Exact match: missing key.
-	kvc2, exact2, err2 := db.Find(Exact, "key999")
+	kvc2, exact2, err2 := db.sess().Find(Exact, "key999")
 	if err2 != nil {
 		t.Fatal(err2)
 	}
@@ -44,7 +44,7 @@ func TestFind_GTE(t *testing.T) {
 	populateFindTestDB(t, db)
 
 	// GTE on existing key -> exact match.
-	kvc, exact, err := db.Find(GTE, "key003")
+	kvc, exact, err := db.sess().Find(GTE, "key003")
 	panicOn(err)
 	if kvc == nil || !exact {
 		t.Fatalf("GTE key003: kvc=%v exact=%v, want non-nil true", kvc, exact)
@@ -55,7 +55,7 @@ func TestFind_GTE(t *testing.T) {
 	kvc.Close()
 
 	// GTE on gap key -> next key.
-	kvc2, exact2, err := db.Find(GTE, "key002a")
+	kvc2, exact2, err := db.sess().Find(GTE, "key002a")
 	panicOn(err)
 	if kvc2 == nil {
 		t.Fatal("GTE key002a: not found")
@@ -72,14 +72,14 @@ func TestFind_GTE(t *testing.T) {
 	kvc2.Close()
 
 	// GTE past end -> not found.
-	kvc3, _, err := db.Find(GTE, "key999")
+	kvc3, _, err := db.sess().Find(GTE, "key999")
 	panicOn(err)
 	if kvc3 != nil {
 		t.Fatal("expected nil KVcloser")
 	}
 
 	// GTE nil -> first key.
-	kvc4, _, err := db.Find(GTE, "")
+	kvc4, _, err := db.sess().Find(GTE, "")
 	panicOn(err)
 	if kvc4 == nil {
 		t.Fatal("GTE nil: not found")
@@ -96,7 +96,7 @@ func TestFind_GT(t *testing.T) {
 	populateFindTestDB(t, db)
 
 	// GT on existing key -> next key.
-	kvc, exact, err := db.Find(GT, "key003")
+	kvc, exact, err := db.sess().Find(GT, "key003")
 	panicOn(err)
 	if kvc == nil {
 		t.Fatal("GT key003: not found")
@@ -113,7 +113,7 @@ func TestFind_GT(t *testing.T) {
 	kvc.Close()
 
 	// GT on gap key -> next key (same as GTE on gap).
-	kvc2, _, err := db.Find(GT, "key002a")
+	kvc2, _, err := db.sess().Find(GT, "key002a")
 	panicOn(err)
 	if kvc2 == nil {
 		t.Fatal("GT key002a: not found")
@@ -124,14 +124,14 @@ func TestFind_GT(t *testing.T) {
 	kvc2.Close()
 
 	// GT on last key -> not found.
-	kvc3, _, err := db.Find(GT, "key010")
+	kvc3, _, err := db.sess().Find(GT, "key010")
 	panicOn(err)
 	if kvc3 != nil {
 		t.Fatal("GT key010: should not be found")
 	}
 
 	// GT nil -> first key.
-	kvc4, _, err := db.Find(GT, "")
+	kvc4, _, err := db.sess().Find(GT, "")
 	panicOn(err)
 	if kvc4 == nil {
 		t.Fatal("GT nil: not found")
@@ -148,7 +148,7 @@ func TestFind_LTE(t *testing.T) {
 	populateFindTestDB(t, db)
 
 	// LTE on existing key -> exact match.
-	kvc, exact, err := db.Find(LTE, "key003")
+	kvc, exact, err := db.sess().Find(LTE, "key003")
 	panicOn(err)
 	if kvc == nil || !exact {
 		t.Fatalf("LTE key003: kvc=%v exact=%v, want non-nil true", kvc, exact)
@@ -159,7 +159,7 @@ func TestFind_LTE(t *testing.T) {
 	kvc.Close()
 
 	// LTE on gap key -> previous key.
-	kvc2, exact2, err := db.Find(LTE, "key003a")
+	kvc2, exact2, err := db.sess().Find(LTE, "key003a")
 	panicOn(err)
 	if kvc2 == nil {
 		t.Fatal("LTE key003a: not found")
@@ -173,14 +173,14 @@ func TestFind_LTE(t *testing.T) {
 	kvc2.Close()
 
 	// LTE before first -> not found.
-	kvc3, _, err := db.Find(LTE, "key000")
+	kvc3, _, err := db.sess().Find(LTE, "key000")
 	panicOn(err)
 	if kvc3 != nil {
 		t.Fatal("LTE key000: should not be found")
 	}
 
 	// LTE nil -> last key.
-	kvc4, _, err := db.Find(LTE, "")
+	kvc4, _, err := db.sess().Find(LTE, "")
 	panicOn(err)
 	if kvc4 == nil {
 		t.Fatal("LTE nil: not found")
@@ -197,7 +197,7 @@ func TestFind_LT(t *testing.T) {
 	populateFindTestDB(t, db)
 
 	// LT on existing key -> previous key.
-	kvc, exact, err := db.Find(LT, "key003")
+	kvc, exact, err := db.sess().Find(LT, "key003")
 	panicOn(err)
 	if kvc == nil {
 		t.Fatal("LT key003: not found")
@@ -214,7 +214,7 @@ func TestFind_LT(t *testing.T) {
 	kvc.Close()
 
 	// LT on gap key -> previous key.
-	kvc2, _, err := db.Find(LT, "key003a")
+	kvc2, _, err := db.sess().Find(LT, "key003a")
 	panicOn(err)
 	if kvc2 == nil {
 		t.Fatal("LT key003a: not found")
@@ -225,14 +225,14 @@ func TestFind_LT(t *testing.T) {
 	kvc2.Close()
 
 	// LT on first key -> not found.
-	kvc3, _, err := db.Find(LT, "key001")
+	kvc3, _, err := db.sess().Find(LT, "key001")
 	panicOn(err)
 	if kvc3 != nil {
 		t.Fatal("LT key001: should not be found")
 	}
 
 	// LT nil -> last key.
-	kvc4, _, err := db.Find(LT, "")
+	kvc4, _, err := db.sess().Find(LT, "")
 	panicOn(err)
 	if kvc4 == nil {
 		t.Fatal("LT nil: not found")
@@ -249,7 +249,7 @@ func TestFindIt_IteratorContinuation(t *testing.T) {
 	db, _ := openTestDB(t, nil)
 	populateFindTestDB(t, db)
 
-	err := db.View(func(roDB *ReadOnlyTx) error {
+	err := db.sess().View(func(roDB *ReadOnlyTx) error {
 		// FindIt GTE key005, then iterate forward.
 		kvc, _, err, it := roDB.FindIt(GTE, "key005")
 		panicOn(err)
@@ -316,7 +316,7 @@ func TestFind_EmptyDB(t *testing.T) {
 	db.AllowReads()
 
 	for _, smod := range []SearchModifier{Exact, GTE, GT, LTE, LT} {
-		kvc, _, err := db.Find(smod, "anything")
+		kvc, _, err := db.sess().Find(smod, "anything")
 		if err != nil {
 			t.Errorf("smod=%d on empty DB: unexpected error: %v", smod, err)
 		}
@@ -330,10 +330,10 @@ func TestFind_EmptyDB(t *testing.T) {
 func TestFind_AfterSync(t *testing.T) {
 	db, _ := openTestDB(t, nil)
 	populateFindTestDB(t, db)
-	db.Sync()
+	db.sess().Sync()
 
 	// GTE on gap.
-	kvc, exact, err := db.Find(GTE, "key004a")
+	kvc, exact, err := db.sess().Find(GTE, "key004a")
 	panicOn(err)
 	if kvc == nil || exact {
 		t.Fatalf("GTE key004a after sync: kvc=%v exact=%v", kvc, exact)
@@ -344,7 +344,7 @@ func TestFind_AfterSync(t *testing.T) {
 	kvc.Close()
 
 	// LT on existing.
-	kvc2, exact2, err := db.Find(LT, "key005")
+	kvc2, exact2, err := db.sess().Find(LT, "key005")
 	panicOn(err)
 	if kvc2 == nil || exact2 {
 		t.Fatalf("LT key005 after sync: kvc=%v exact=%v", kvc2, exact2)
@@ -360,9 +360,9 @@ func TestFind_AfterSync(t *testing.T) {
 func TestFind_KVOwnership(t *testing.T) {
 	db, _ := openTestDB(t, nil)
 	populateFindTestDB(t, db)
-	db.Sync() // flush to FlexSpace
+	db.sess().Sync() // flush to FlexSpace
 
-	kvc, _, err := db.Find(GTE, "key005")
+	kvc, _, err := db.sess().Find(GTE, "key005")
 	panicOn(err)
 	if kvc == nil {
 		t.Fatal("not found")
@@ -372,7 +372,7 @@ func TestFind_KVOwnership(t *testing.T) {
 
 	// Overwrite the key and sync to potentially evict cache.
 	mustPut(t, db, "key005", "CHANGED")
-	db.Sync()
+	db.sess().Sync()
 
 	// The original KV should still hold the old values (owned copy).
 	if string(kvc.Key) != origKey {
@@ -388,21 +388,21 @@ func TestFind_MemtableKeyOwnershipSurvivesClearAndReuse(t *testing.T) {
 	db, _ := openTestDB(t, nil)
 	mustPut(t, db, "arena1", "value1")
 
-	kvc, exact, err := db.Find(Exact, "arena1")
+	kvc, exact, err := db.sess().Find(Exact, "arena1")
 	panicOn(err)
 	if kvc == nil || !exact {
 		t.Fatalf("Find(Exact, arena1) = (%#v, %v), want hit", kvc, exact)
 	}
 	defer kvc.Close()
 
-	skipKVC, exact, err := db.Find(Exact|SKIP_VALUES, "arena1")
+	skipKVC, exact, err := db.sess().Find(Exact|SKIP_VALUES, "arena1")
 	panicOn(err)
 	if skipKVC == nil || !exact {
 		t.Fatalf("Find(Exact|SKIP_VALUES, arena1) = (%#v, %v), want hit", skipKVC, exact)
 	}
 	defer skipKVC.Close()
 
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
 	mustPut(t, db, "zzzzzz", "value2")
@@ -424,7 +424,7 @@ func TestTxFind_MemtableKeyOwnershipSurvivesClearAndReuse(t *testing.T) {
 
 	var findKVC *KVcloser
 	var findItKVC *KVcloser
-	if err := db.View(func(ro *ReadOnlyTx) error {
+	if err := db.sess().View(func(ro *ReadOnlyTx) error {
 		var exact bool
 		var err error
 		findKVC, exact, err = ro.Find(Exact, "txmem1")
@@ -450,7 +450,7 @@ func TestTxFind_MemtableKeyOwnershipSurvivesClearAndReuse(t *testing.T) {
 	defer findKVC.Close()
 	defer findItKVC.Close()
 
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
 	mustPut(t, db, "yyyyyy", "value2")
@@ -468,7 +468,7 @@ func TestFind_HLCPopulated(t *testing.T) {
 	db, _ := openTestDB(t, nil)
 	populateFindTestDB(t, db)
 
-	kvc, _, err := db.Find(Exact, "key005")
+	kvc, _, err := db.sess().Find(Exact, "key005")
 	panicOn(err)
 	if kvc == nil {
 		t.Fatal("not found")
@@ -484,7 +484,7 @@ func TestFetchLarge_InlineValue(t *testing.T) {
 	db, _ := openTestDB(t, nil)
 	populateFindTestDB(t, db)
 
-	kvc, _, err := db.Find(Exact, "key003")
+	kvc, _, err := db.sess().Find(Exact, "key003")
 	panicOn(err)
 	if kvc == nil {
 		t.Fatal("not found")
@@ -493,7 +493,7 @@ func TestFetchLarge_InlineValue(t *testing.T) {
 		t.Fatal("expected inline value, got large")
 	}
 	// FetchLarge on an inline value should return the value.
-	val, _, _, err := db.FetchLarge(&kvc.KV)
+	val, _, _, err := db.sess().FetchLarge(&kvc.KV)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -509,13 +509,13 @@ func TestFind_LazyLarge(t *testing.T) {
 	db, _ := openTestDB(t, nil)
 
 	bigVal := bytes.Repeat([]byte("x"), bigLen(200))
-	_, err := db.Put("bigkey", bigVal, 0)
+	_, err := db.sess().Put("bigkey", bigVal, 0)
 	panicOn(err)
-	db.Sync()
+	db.sess().Sync()
 	db.AllowReads()
 
 	// Without LAZY_LARGE: value auto-fetched
-	kvc, _, err := db.Find(Exact, "bigkey")
+	kvc, _, err := db.sess().Find(Exact, "bigkey")
 	panicOn(err)
 	if kvc == nil {
 		t.Fatal("not found")
@@ -526,7 +526,7 @@ func TestFind_LazyLarge(t *testing.T) {
 	kvc.Close()
 
 	// With LAZY_LARGE: value NOT fetched until Fetch()
-	kvc2, _, err := db.Find(Exact|LAZY_LARGE, "bigkey")
+	kvc2, _, err := db.sess().Find(Exact|LAZY_LARGE, "bigkey")
 	panicOn(err)
 	if kvc2 == nil {
 		t.Fatal("not found")
@@ -554,14 +554,14 @@ func TestFind_LazySmall(t *testing.T) {
 	for i := 1; i <= 10; i++ {
 		k := fmt.Sprintf("key%03d", i)
 		v := fmt.Sprintf("val%03d", i)
-		_, err := db.Put(k, []byte(v), uint64(i))
+		_, err := db.sess().Put(k, []byte(v), uint64(i))
 		panicOn(err)
 	}
-	db.Sync()
+	db.sess().Sync()
 	db.AllowReads()
 
 	// LAZY_SMALL: zero-copy inline value
-	kvc, exact, err := db.Find(Exact|LAZY_SMALL, "key005")
+	kvc, exact, err := db.sess().Find(Exact|LAZY_SMALL, "key005")
 	panicOn(err)
 	if kvc == nil || !exact {
 		t.Fatal("not found")
@@ -584,7 +584,7 @@ func TestFind_LazySmall(t *testing.T) {
 	}
 
 	// LAZY_SMALL with GTE: non-exact match
-	kvc2, exact2, err := db.Find(GTE|LAZY_SMALL, "key004a")
+	kvc2, exact2, err := db.sess().Find(GTE|LAZY_SMALL, "key004a")
 	panicOn(err)
 	if kvc2 == nil {
 		t.Fatal("not found")
@@ -605,13 +605,13 @@ func TestFind_LazySmall(t *testing.T) {
 
 	// LAZY_SMALL|LAZY_LARGE combined with a large value
 	bigVal := bytes.Repeat([]byte("B"), bigLen(200))
-	_, err = db.Put("large001", bigVal, 100)
+	_, err = db.sess().Put("large001", bigVal, 100)
 	panicOn(err)
-	db.Sync()
+	db.sess().Sync()
 
 	// equivalent to LAZY, but just to be explicit:
 	//kvc3, _, err := db.Find(Exact|LAZY_SMALL|LAZY_LARGE, "large001")
-	kvc3, _, err := db.Find(Exact|LAZY, "large001")
+	kvc3, _, err := db.sess().Find(Exact|LAZY, "large001")
 	panicOn(err)
 	if kvc3 == nil {
 		t.Fatal("not found")
@@ -643,17 +643,17 @@ func TestFind_SkipValues(t *testing.T) {
 	for i := 1; i <= 10; i++ {
 		k := fmt.Sprintf("key%03d", i)
 		v := fmt.Sprintf("val%03d", i)
-		_, err := db.Put(k, []byte(v), uint64(i))
+		_, err := db.sess().Put(k, []byte(v), uint64(i))
 		panicOn(err)
 	}
 	bigVal := bytes.Repeat([]byte("X"), 200) // > vlogInlineThreshold
-	_, err := db.Put("large001", bigVal, 100)
+	_, err := db.sess().Put("large001", bigVal, 100)
 	panicOn(err)
-	db.Sync()
+	db.sess().Sync()
 	db.AllowReads()
 
 	// Find with SKIP_VALUES: inline value
-	kvc, exact, err := db.Find(Exact|SKIP_VALUES, "key005")
+	kvc, exact, err := db.sess().Find(Exact|SKIP_VALUES, "key005")
 	panicOn(err)
 	if kvc == nil || !exact {
 		t.Fatal("not found")
@@ -670,7 +670,7 @@ func TestFind_SkipValues(t *testing.T) {
 	kvc.Close()
 
 	// Find with SKIP_VALUES: large value
-	kvc2, exact2, err := db.Find(Exact|SKIP_VALUES, "large001")
+	kvc2, exact2, err := db.sess().Find(Exact|SKIP_VALUES, "large001")
 	panicOn(err)
 	if kvc2 == nil || !exact2 {
 		t.Fatal("not found")
@@ -687,7 +687,7 @@ func TestFind_SkipValues(t *testing.T) {
 	kvc2.Close()
 
 	// FindIt + iterator with SKIP_VALUES: keys-only scan
-	err = db.View(func(ro *ReadOnlyTx) error {
+	err = db.sess().View(func(ro *ReadOnlyTx) error {
 		kvc3, _, ferr, it := ro.FindIt(GTE|SKIP_VALUES, "key001")
 		if ferr != nil {
 			return ferr
@@ -744,7 +744,7 @@ func TestLockedIter_PutGetDelete(t *testing.T) {
 	db, _ := openTestDB(t, nil)
 	populateFindTestDB(t, db)
 
-	err := db.Update(func(rwDB *WriteTx) error {
+	err := db.sess().Update(func(rwDB *WriteTx) error {
 		// Get existing key.
 		val, ok, _, _, gerr := rwDB.Get("key005")
 		panicOn(gerr)
@@ -817,7 +817,7 @@ func TestLockedIter_Sync(t *testing.T) {
 	db, _ := openTestDB(t, nil)
 	populateFindTestDB(t, db)
 
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatal(err)
 	}
 
@@ -828,7 +828,7 @@ func TestLockedIter_Sync(t *testing.T) {
 func TestLockedIter_Commit(t *testing.T) {
 	db, _ := openTestDB(t, nil)
 
-	err := db.Update(func(rwDB *WriteTx) error {
+	err := db.sess().Update(func(rwDB *WriteTx) error {
 		if _, err := rwDB.Put("key007", []byte("val007"), 0); err != nil {
 			return err
 		}

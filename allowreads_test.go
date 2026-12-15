@@ -31,13 +31,13 @@ func TestAllowReadsRequiredBeforeGet(t *testing.T) {
 	defer db.Close()
 
 	expectBeforeAllowReadsPanic(t, func() {
-		_, _, _, _, _ = db.Get("missing")
+		_, _, _, _, _ = db.sess().Get("missing")
 	})
 }
 
 func loadOneBulkKeyBeforeAllowReads(t *testing.T, db *FlexDB) {
 	t.Helper()
-	b := db.NewBatch()
+	b := db.sess().NewBatch()
 	if err := b.Set("bulk-key", []byte("bulk-value"), 0); err != nil {
 		t.Fatal(err)
 	}
@@ -62,7 +62,7 @@ func assertBulkKeySurvivedRejectedPreAllowReadsOp(t *testing.T, db *FlexDB) {
 		t.Fatal("rejected pre-AllowReads operation materialized or discarded bulk state")
 	}
 	db.AllowReads()
-	got, found, _, _, err := db.Get("bulk-key")
+	got, found, _, _, err := db.sess().Get("bulk-key")
 	if err != nil {
 		t.Fatalf("Get after AllowReads: %v", err)
 	}
@@ -79,37 +79,37 @@ func TestOnlyBatchLoadAllowedBeforeAllowReads(t *testing.T) {
 		{
 			name: "Put",
 			op: func(t *testing.T, db *FlexDB) {
-				_, _ = db.Put("late-key", []byte("late-value"), 0)
+				_, _ = db.sess().Put("late-key", []byte("late-value"), 0)
 			},
 		},
 		{
 			name: "Delete",
 			op: func(t *testing.T, db *FlexDB) {
-				_ = db.Delete("bulk-key")
+				_ = db.sess().Delete("bulk-key")
 			},
 		},
 		{
 			name: "DeleteRange",
 			op: func(t *testing.T, db *FlexDB) {
-				_, _, _ = db.DeleteRange(true, "bulk-key", "bulk-key", true, true)
+				_, _, _ = db.sess().DeleteRange(true, "bulk-key", "bulk-key", true, true)
 			},
 		},
 		{
 			name: "ClearAll",
 			op: func(t *testing.T, db *FlexDB) {
-				_, _ = db.Clear(true)
+				_, _ = db.sess().Clear(true)
 			},
 		},
 		{
 			name: "ClearSmall",
 			op: func(t *testing.T, db *FlexDB) {
-				_, _ = db.Clear(false)
+				_, _ = db.sess().Clear(false)
 			},
 		},
 		{
 			name: "Merge",
 			op: func(t *testing.T, db *FlexDB) {
-				_ = db.Merge("bulk-key", func(oldVal []byte, exists bool, oldVtyp uint64) ([]byte, bool, bool, uint64) {
+				_ = db.sess().Merge("bulk-key", func(oldVal []byte, exists bool, oldVtyp uint64) ([]byte, bool, bool, uint64) {
 					return nil, false, false, 0
 				})
 			},
@@ -117,19 +117,19 @@ func TestOnlyBatchLoadAllowedBeforeAllowReads(t *testing.T) {
 		{
 			name: "VacuumVLOG",
 			op: func(t *testing.T, db *FlexDB) {
-				_, _ = db.VacuumVLOG()
+				_, _ = db.sess().VacuumVLOG()
 			},
 		},
 		{
 			name: "VacuumKV",
 			op: func(t *testing.T, db *FlexDB) {
-				_, _ = db.VacuumKV()
+				_, _ = db.sess().VacuumKV()
 			},
 		},
 		{
 			name: "Update",
 			op: func(t *testing.T, db *FlexDB) {
-				_ = db.Update(func(tx *WriteTx) error {
+				_ = db.sess().Update(func(tx *WriteTx) error {
 					_, err := tx.Put("late-key", []byte("late-value"), 0)
 					return err
 				})
@@ -138,7 +138,7 @@ func TestOnlyBatchLoadAllowedBeforeAllowReads(t *testing.T) {
 		{
 			name: "BeginUpdate",
 			op: func(t *testing.T, db *FlexDB) {
-				tx, err := db.BeginUpdate()
+				tx, err := db.sess().BeginUpdate()
 				if err == nil {
 					defer tx.Rollback()
 				}
@@ -172,7 +172,7 @@ func TestAllowReadsMaterializesBulkInitialData(t *testing.T) {
 	}
 	defer db.Close()
 
-	b := db.NewBatch()
+	b := db.sess().NewBatch()
 	for i := 0; i < 100; i++ {
 		k := fmt.Sprintf("key%03d", i)
 		b.Set(k, []byte(k), 0)
@@ -183,11 +183,11 @@ func TestAllowReadsMaterializesBulkInitialData(t *testing.T) {
 
 	db.AllowReads()
 
-	if got := db.LenExact(); got != 100 {
+	if got := db.sess().LenExact(); got != 100 {
 		t.Fatalf("Len() = %d, want 100", got)
 	}
 	for _, k := range []string{"key000", "key050", "key099"} {
-		got, found, _, _, err := db.Get(k)
+		got, found, _, _, err := db.sess().Get(k)
 		if err != nil {
 			t.Fatalf("Get(%q): %v", k, err)
 		}
@@ -208,7 +208,7 @@ func TestAllowReadsSyncsPreReadBulkLoad(t *testing.T) {
 	}
 	defer db.Close()
 
-	b := db.NewBatch()
+	b := db.sess().NewBatch()
 	for i := 0; i < 100; i++ {
 		k := fmt.Sprintf("key%03d", i)
 		if err := b.Set(k, []byte(k), 0); err != nil {
@@ -252,7 +252,7 @@ func TestBatchSetBytesAllowedBeforeAllowReads(t *testing.T) {
 	defer db.Close()
 
 	key := []byte("bytes-key")
-	b := db.NewBatch()
+	b := db.sess().NewBatch()
 	if err := b.SetBytes(key, key, 0); err != nil {
 		t.Fatal(err)
 	}
@@ -262,7 +262,7 @@ func TestBatchSetBytesAllowedBeforeAllowReads(t *testing.T) {
 	b.Close()
 
 	db.AllowReads()
-	got, found, _, _, err := db.Get("bytes-key")
+	got, found, _, _, err := db.sess().Get("bytes-key")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -279,7 +279,7 @@ func TestBatchSetBytesAliasThenTypedAliasBeforeAllowReads(t *testing.T) {
 	}
 	defer db.Close()
 
-	b := db.NewBatch()
+	b := db.sess().NewBatch()
 	k1 := []byte("k048")
 	if err := b.SetBytes(k1, k1, 0); err != nil {
 		t.Fatal(err)
@@ -295,7 +295,7 @@ func TestBatchSetBytesAliasThenTypedAliasBeforeAllowReads(t *testing.T) {
 
 	db.AllowReads()
 	mustGet(t, db, "k048", "k048")
-	got, found, gotVtyp, _, err := db.Get("k049")
+	got, found, gotVtyp, _, err := db.sess().Get("k049")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -315,7 +315,7 @@ func TestBackgroundFlushSkipsPreAllowReadsBulkLoad(t *testing.T) {
 	}
 	defer db.Close()
 
-	b := db.NewBatch()
+	b := db.sess().NewBatch()
 	for i := 0; i < 10; i++ {
 		if err := b.Set(fmt.Sprintf("k%03d", i), []byte("value"), 0); err != nil {
 			t.Fatal(err)
@@ -346,7 +346,7 @@ func TestBackgroundFlushSkipsPreAllowReadsBulkLoad(t *testing.T) {
 		t.Fatalf("bulk count after background doFlush = %d, want staged data preserved", db.mt.bulk.count)
 	}
 
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatalf("explicit Sync: %v", err)
 	}
 	if got := db.ff.Size(); got == 0 {
@@ -355,7 +355,7 @@ func TestBackgroundFlushSkipsPreAllowReadsBulkLoad(t *testing.T) {
 	db.AllowReads()
 	for i := 0; i < 10; i++ {
 		key := fmt.Sprintf("k%03d", i)
-		got, found, _, _, err := db.Get(key)
+		got, found, _, _, err := db.sess().Get(key)
 		if err != nil {
 			t.Fatalf("Get(%q): %v", key, err)
 		}
@@ -398,7 +398,7 @@ func TestReopenedExistingDBBatchSetDeleteBeforeAllowReadsMergesAtAllowReads(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	b := db.NewBatch()
+	b := db.sess().NewBatch()
 	for _, kv := range []struct {
 		key   string
 		value string
@@ -417,7 +417,7 @@ func TestReopenedExistingDBBatchSetDeleteBeforeAllowReadsMergesAtAllowReads(t *t
 	if db.mt.bulk.count == 0 {
 		t.Fatal("initial empty-database load did not use bulk builder")
 	}
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatal(err)
 	}
 	db.Close()
@@ -433,7 +433,7 @@ func TestReopenedExistingDBBatchSetDeleteBeforeAllowReadsMergesAtAllowReads(t *t
 		t.Fatal("test setup expected existing FlexSpace data after reopen")
 	}
 
-	b = db.NewBatch()
+	b = db.sess().NewBatch()
 	if err := b.Set("k001", []byte("new-1"), 0); err != nil {
 		t.Fatal(err)
 	}
@@ -454,7 +454,7 @@ func TestReopenedExistingDBBatchSetDeleteBeforeAllowReadsMergesAtAllowReads(t *t
 		t.Fatalf("reopened pre-AllowReads batch should not use normal memtable path: active memtable length=%d, want 0", db.mt.activeLen())
 	}
 
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatal(err)
 	}
 	if db.allowReads.Load() {
@@ -470,7 +470,7 @@ func TestReopenedExistingDBBatchSetDeleteBeforeAllowReadsMergesAtAllowReads(t *t
 	mustNotGet(t, db, "k003")
 	mustNotGet(t, db, "k404")
 
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatal(err)
 	}
 	db.Close()
@@ -495,12 +495,12 @@ func TestBatchDeleteBeforeAllowReadsAllowedForInitialLoad(t *testing.T) {
 	}
 	defer db.Close()
 
-	b := db.NewBatch()
+	b := db.sess().NewBatch()
 	b.Delete("bulk-key")
 	if _, err := b.Commit(false); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatal(err)
 	}
 	db.AllowReads()
@@ -514,7 +514,7 @@ func TestReadOnlyViewsCanOverlapAfterAllowReads(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	b := db.NewBatch()
+	b := db.sess().NewBatch()
 	if err := b.Set("k", []byte("v"), 0); err != nil {
 		t.Fatal(err)
 	}
@@ -528,7 +528,7 @@ func TestReadOnlyViewsCanOverlapAfterAllowReads(t *testing.T) {
 	releaseFirst := make(chan struct{})
 	firstDone := make(chan error, 1)
 	go func() {
-		firstDone <- db.View(func(ro *ReadOnlyTx) error {
+		firstDone <- db.sess().View(func(ro *ReadOnlyTx) error {
 			close(firstEntered)
 			<-releaseFirst
 			return nil
@@ -540,7 +540,7 @@ func TestReadOnlyViewsCanOverlapAfterAllowReads(t *testing.T) {
 	secondEntered := make(chan struct{})
 	secondDone := make(chan error, 1)
 	go func() {
-		secondDone <- db.View(func(ro *ReadOnlyTx) error {
+		secondDone <- db.sess().View(func(ro *ReadOnlyTx) error {
 			close(secondEntered)
 			_, found, _, _, err := ro.Get("k")
 			if err != nil {
@@ -577,7 +577,7 @@ func TestConcurrentGetsAfterAllowReadsRaceFree(t *testing.T) {
 	}
 	defer db.Close()
 
-	b := db.NewBatch()
+	b := db.sess().NewBatch()
 	for i := 0; i < 128; i++ {
 		k := fmt.Sprintf("key%03d", i)
 		b.Set(k, []byte(k), 0)
@@ -585,7 +585,7 @@ func TestConcurrentGetsAfterAllowReadsRaceFree(t *testing.T) {
 	if _, err := b.Commit(false); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Sync(); err != nil {
+	if err := db.sess().Sync(); err != nil {
 		t.Fatal(err)
 	}
 	db.AllowReads()
@@ -597,7 +597,7 @@ func TestConcurrentGetsAfterAllowReadsRaceFree(t *testing.T) {
 			defer wg.Done()
 			for i := 0; i < 128; i++ {
 				k := fmt.Sprintf("key%03d", i)
-				got, found, _, _, err := db.Get(k)
+				got, found, _, _, err := db.sess().Get(k)
 				if err != nil {
 					t.Errorf("Get(%q): %v", k, err)
 					return

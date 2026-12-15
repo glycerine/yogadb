@@ -16,7 +16,7 @@ func TestIterGetAnySize_VLOGValuesBorrowedNoAlloc(t *testing.T) {
 	const n = 2000
 	rng := rand.New(rand.NewSource(1))
 	want := make(map[string][]byte, n)
-	b := db.NewBatch()
+	b := db.sess().NewBatch()
 	for i := 0; i < n; i++ {
 		k := fmt.Sprintf("k%08d", i)
 		v := repeatTail64(rng, 256+i%300)
@@ -27,7 +27,7 @@ func TestIterGetAnySize_VLOGValuesBorrowedNoAlloc(t *testing.T) {
 	panicOn(err)
 
 	scan := func(label string, fetch func(it *Iter) []byte) {
-		ro := db.BeginView()
+		ro := db.sess().BeginView()
 		defer ro.Close()
 		it := ro.NewIter()
 		defer it.Close()
@@ -63,7 +63,7 @@ func TestIterGetAnySize_VLOGValuesBorrowedNoAlloc(t *testing.T) {
 	}
 	scan("memtable GetAnySize", getAny)
 	scan("memtable FetchV", fetchV)
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	scan("flushed GetAnySize", getAny)
 	scan("flushed FetchV", fetchV)
 }

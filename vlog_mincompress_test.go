@@ -20,10 +20,10 @@ func TestVLOGMinCompressBytes(t *testing.T) {
 		key := func(kind string, i int) string { return fmt.Sprintf("%s%04d", kind, i) }
 		before := db.vlog.size()
 		for i := 0; i < 50; i++ {
-			_, err := db.Put(key("p", i), small, 0)
+			_, err := db.sess().Put(key("p", i), small, 0)
 			panicOn(err)
 		}
-		b := db.NewBatch()
+		b := db.sess().NewBatch()
 		for i := 0; i < 50; i++ {
 			panicOn(b.Set(key("b", i), small, 0))
 		}
@@ -32,7 +32,7 @@ func TestVLOGMinCompressBytes(t *testing.T) {
 		b.Close()
 		smallBytes := db.vlog.size() - before
 		before = db.vlog.size()
-		b = db.NewBatch()
+		b = db.sess().NewBatch()
 		for i := 0; i < 50; i++ {
 			panicOn(b.Set(key("L", i), large, 0))
 		}
@@ -58,7 +58,7 @@ func TestVLOGMinCompressBytes(t *testing.T) {
 					k string
 					v []byte
 				}{{key("p", i), small}, {key("b", i), small}, {key("L", i), large}} {
-					got, ok, _, _, err := db.Get(kv.k)
+					got, ok, _, _, err := db.sess().Get(kv.k)
 					panicOn(err)
 					if !ok || !bytes.Equal(got, kv.v) {
 						t.Fatalf("min %d: %s read back wrong", min, kv.k)
@@ -67,7 +67,7 @@ func TestVLOGMinCompressBytes(t *testing.T) {
 			}
 		}
 		check()
-		_, err = db.VacuumVLOG()
+		_, err = db.sess().VacuumVLOG()
 		panicOn(err)
 		if db.vlog.minCompress != min {
 			t.Fatalf("vacuum lost the setting: %d, want %d", db.vlog.minCompress, min)

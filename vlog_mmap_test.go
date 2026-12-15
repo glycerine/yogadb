@@ -28,7 +28,7 @@ func vlogMapTestOpen(t *testing.T, dir string) *FlexDB {
 
 func vlogMapTestPut(t *testing.T, db *FlexDB, n, round int) {
 	t.Helper()
-	b := db.NewBatch()
+	b := db.sess().NewBatch()
 	for i := range n {
 		panicOn(b.Set(fmt.Sprintf("k%06d", i), vlogMapTestValue(i, round), 0))
 	}
@@ -41,12 +41,12 @@ func vlogMapTestPut(t *testing.T, db *FlexDB, n, round int) {
 func vlogMapTestCheck(t *testing.T, db *FlexDB, n, round int) {
 	t.Helper()
 	for i := range n {
-		v, found, _, _, err := db.Get(fmt.Sprintf("k%06d", i))
+		v, found, _, _, err := db.sess().Get(fmt.Sprintf("k%06d", i))
 		if err != nil || !found || !bytes.Equal(v, vlogMapTestValue(i, round)) {
 			t.Fatalf("Get k%06d: found=%v err=%v, wrong value=%v", i, found, err, !bytes.Equal(v, vlogMapTestValue(i, round)))
 		}
 	}
-	tx := db.BeginView()
+	tx := db.sess().BeginView()
 	defer tx.Close()
 	it := tx.NewIter()
 	defer it.Close()
@@ -79,7 +79,7 @@ func TestVLOG_ReadsServedFromMapping(t *testing.T) {
 	const n = 2000
 
 	vlogMapTestPut(t, db, n, 1)
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	vlogMapTestCheck(t, db, n, 1)
 	if db.vlog.mapping.Load() == nil {
 		t.Fatal("no VLOG read was served from a mapping")
@@ -88,7 +88,7 @@ func TestVLOG_ReadsServedFromMapping(t *testing.T) {
 
 	// Past the first mapping's end: it is replaced by a larger one.
 	vlogMapTestPut(t, db, n, 2)
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	vlogMapTestCheck(t, db, n, 2)
 	if m := db.vlog.mapping.Load(); m == nil || m == first {
 		t.Fatal("the mapping was not remapped to cover the grown file")
@@ -98,7 +98,7 @@ func TestVLOG_ReadsServedFromMapping(t *testing.T) {
 	}
 
 	// VacuumVLOG replaces the file: reads must come from the new one.
-	if _, err := db.VacuumVLOG(); err != nil {
+	if _, err := db.sess().VacuumVLOG(); err != nil {
 		t.Fatal(err)
 	}
 	if db.vlog.mapping.Load() != nil {
@@ -121,7 +121,7 @@ func TestVLOG_MappedReadFaultIsError(t *testing.T) {
 	defer db.Close()
 	const n = 200
 	vlogMapTestPut(t, db, n, 1)
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	vlogMapTestCheck(t, db, n, 1)
 	if db.vlog.mapping.Load() == nil {
 		t.Fatal("no mapping after reads")
@@ -129,7 +129,7 @@ func TestVLOG_MappedReadFaultIsError(t *testing.T) {
 	if err := os.Truncate(filepath.Join(dir, "LARGE.VLOG"), 0); err != nil {
 		t.Fatal(err)
 	}
-	_, _, _, _, err := db.Get(fmt.Sprintf("k%06d", n-1))
+	_, _, _, _, err := db.sess().Get(fmt.Sprintf("k%06d", n-1))
 	if err == nil {
 		t.Fatal("Get of a value truncated out of the VLOG: no error")
 	}

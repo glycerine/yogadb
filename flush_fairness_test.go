@@ -22,7 +22,7 @@ func flushFairnessDB(t *testing.T, n int) (*FlexDB, []string) {
 	for i := range keys {
 		// spread over the key space, so the flush writes every page
 		keys[i] = fmt.Sprintf("k%016x", uint64(i)*0x9E3779B97F4A7C15)
-		if _, err := db.Put(keys[i], val, 0); err != nil {
+		if _, err := db.sess().Put(keys[i], val, 0); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 	}
@@ -42,7 +42,7 @@ func TestFlushFairness_ReadersRunDuringFlush(t *testing.T) {
 	const n = 200000
 	ops := map[string]func(db *FlexDB, keys []string, i int, at *string){
 		"ordered Find": func(db *FlexDB, keys []string, i int, at *string) {
-			kvc, _, err := db.Find(GT, *at)
+			kvc, _, err := db.sess().Find(GT, *at)
 			panicOn(err)
 			if kvc == nil {
 				*at = ""
@@ -52,7 +52,7 @@ func TestFlushFairness_ReadersRunDuringFlush(t *testing.T) {
 			kvc.Close()
 		},
 		"Get": func(db *FlexDB, keys []string, i int, at *string) {
-			_, found, _, _, err := db.Get(keys[(i*7919)%len(keys)])
+			_, found, _, _, err := db.sess().Get(keys[(i*7919)%len(keys)])
 			panicOn(err)
 			if !found {
 				panic("Get: key not found")
@@ -198,7 +198,7 @@ func TestFlushFairness_ViewRunsBetweenChunks(t *testing.T) {
 	viewed := make(chan seen, 1)
 	go func() {
 		var s seen
-		panicOn(db.View(func(ro *ReadOnlyTx) error {
+		panicOn(db.sess().View(func(ro *ReadOnlyTx) error {
 			s.midFlush = db.frozen != nil
 			ro.Ascend("", func(key string, value []byte, vtyp uint64, hlc HLC) bool {
 				s.keys++
@@ -229,7 +229,7 @@ func TestFlushFairness_ViewRunsBetweenChunks(t *testing.T) {
 	stop.Store(true)
 	wg.Wait()
 	for i := 0; i < n; i += 997 {
-		if _, found, _, _, err := db.Get(keys[i]); err != nil || !found {
+		if _, found, _, _, err := db.sess().Get(keys[i]); err != nil || !found {
 			t.Fatalf("after the flush, Get(%q) = found %v, err %v", keys[i], found, err)
 		}
 	}

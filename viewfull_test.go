@@ -17,12 +17,12 @@ func TestPutInsideViewFullMemtable(t *testing.T) {
 	for _, bg := range []bool{false, true} {
 		t.Run(fmt.Sprintf("background flush %v", bg), func(t *testing.T) {
 			db, _ := openTestDB(t, &Config{DisableBackgroundFlush: !bg})
-			_, err := db.Put("a", []byte("1"), 0)
+			_, err := db.sess().Put("a", []byte("1"), 0)
 			panicOn(err)
 			put := func(k, v string) error {
 				done := make(chan error, 1)
 				go func() {
-					_, err := db.Put(k, []byte(v), 0)
+					_, err := db.sess().Put(k, []byte(v), 0)
 					done <- err
 				}()
 				select {
@@ -36,7 +36,7 @@ func TestPutInsideViewFullMemtable(t *testing.T) {
 			commit := func(k, v string) error {
 				done := make(chan error, 1)
 				go func() {
-					b := db.NewBatch()
+					b := db.sess().NewBatch()
 					defer b.Close()
 					panicOn(b.Set(k, []byte(v), 0))
 					_, err := b.Commit(false)
@@ -50,7 +50,7 @@ func TestPutInsideViewFullMemtable(t *testing.T) {
 					return nil
 				}
 			}
-			panicOn(db.View(func(ro *ReadOnlyTx) error {
+			panicOn(db.sess().View(func(ro *ReadOnlyTx) error {
 				db.mset.Load().mt.size.Store(memtableCap) // the active memtable, read with no lock
 				if err := put("b", "2"); err != nil {
 					t.Errorf("Put past the target in a View: %v, want nil", err)
@@ -80,13 +80,13 @@ func TestPutInsideViewFullMemtable(t *testing.T) {
 				t.Fatalf("Put after the View: %v", err)
 			}
 			for k, want := range map[string]string{"a": "1", "b": "2", "d": "4", "f": "6"} {
-				v, ok, _, _, err := db.Get(k)
+				v, ok, _, _, err := db.sess().Get(k)
 				if err != nil || !ok || string(v) != want {
 					t.Errorf("Get %s = %q %v %v, want %s", k, v, ok, err, want)
 				}
 			}
 			for _, k := range []string{"c", "g"} {
-				if _, ok, _, _, _ := db.Get(k); ok && !bg {
+				if _, ok, _, _, _ := db.sess().Get(k); ok && !bg {
 					t.Errorf("%s, refused with ErrMemoryFull, is there", k)
 				}
 			}

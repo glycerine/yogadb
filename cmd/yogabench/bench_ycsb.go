@@ -82,7 +82,7 @@ func runYCSBBench(args []string) {
 		wLocal := w // capture for closure
 
 		RunTimed(fmt.Sprintf("ycsb-%s", w.Name), cf.Threads, cf.Duration,
-			func(workerID int, rng *rand.Rand, db *yogadb.FlexDB, ops int64) int64 {
+			func(workerID int, rng *rand.Rand, s *yogadb.SessionPerGoro, ops int64) int64 {
 				var readDist Distribution
 				var writeDist Distribution
 
@@ -110,13 +110,13 @@ func runYCSBBench(args []string) {
 					if roll < threshGet {
 						// GET
 						k := string(hexKeyBuf(keyBuf, readDist.Next(), p.KeyLen))
-						if _, found, _, _, _ := db.Get(k); found {
+						if _, found, _, _, _ := s.Get(k); found {
 							success++
 						}
 					} else if roll < threshScan {
 						// SCAN
 						k := string(hexKeyBuf(keyBuf, readDist.Next(), p.KeyLen))
-						db.View(func(ro *yogadb.ReadOnlyTx) error {
+						s.View(func(ro *yogadb.ReadOnlyTx) error {
 							it := ro.NewIter()
 							it.Seek(k)
 							for j := 0; j < wLocal.ScanLen; j++ {
@@ -133,13 +133,13 @@ func runYCSBBench(args []string) {
 					} else if roll < threshSet {
 						// SET
 						k := string(hexKeyBuf(keyBuf, writeDist.Next(), p.KeyLen))
-						if _, err := db.Put(k, val, 0); err == nil {
+						if _, err := s.Put(k, val, 0); err == nil {
 							success++
 						}
 					} else {
 						// RMW (read-modify-write)
 						k := string(hexKeyBuf(keyBuf, writeDist.Next(), p.KeyLen))
-						err := db.Merge(k, func(oldVal []byte, exists bool, oldVtyp uint64) ([]byte, bool, bool, uint64) {
+						err := s.Merge(k, func(oldVal []byte, exists bool, oldVtyp uint64) ([]byte, bool, bool, uint64) {
 							return val, true, false, oldVtyp
 						})
 						if err == nil {

@@ -39,15 +39,15 @@ func vacuumCrashFill(t *testing.T, omit bool) (db *FlexDB, fs *vfs.MemFS, dir st
 	t.Cleanup(func() { db.Close() })
 	big := make([]byte, 4096) // a large value, for the VLOG
 	for i := 0; i < 200; i++ {
-		_, err := db.Put(fmt.Sprintf("a%03d", i), []byte("1"), 0)
+		_, err := db.sess().Put(fmt.Sprintf("a%03d", i), []byte("1"), 0)
 		panicOn(err)
-		_, err = db.Put(fmt.Sprintf("b%03d", i), big, 0)
+		_, err = db.sess().Put(fmt.Sprintf("b%03d", i), big, 0)
 		panicOn(err)
 	}
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	for i := 0; i < 200; i += 2 {
-		panicOn(db.Delete(fmt.Sprintf("a%03d", i)))
-		panicOn(db.Delete(fmt.Sprintf("b%03d", i)))
+		panicOn(db.sess().Delete(fmt.Sprintf("a%03d", i)))
+		panicOn(db.sess().Delete(fmt.Sprintf("b%03d", i)))
 	}
 	return db, fs, dir
 }
@@ -70,8 +70,8 @@ func vacuumCrashCheckClone(t *testing.T, crashed *vfs.MemFS, dir string, omit bo
 	db2.AllowReads()
 	a, b, back, errs := 0, 0, 0, 0
 	for i := 0; i < 200; i++ {
-		va, okA, _, _, errA := db2.Get(fmt.Sprintf("a%03d", i))
-		vb, okB, _, _, errB := db2.Get(fmt.Sprintf("b%03d", i))
+		va, okA, _, _, errA := db2.sess().Get(fmt.Sprintf("a%03d", i))
+		vb, okB, _, _, errB := db2.sess().Get(fmt.Sprintf("b%03d", i))
 		if errA != nil || errB != nil {
 			errs++
 			continue
@@ -99,13 +99,13 @@ var vacuumCrashCases = []struct {
 	name string
 	f    func(db *FlexDB) error
 }{
-	{"VacuumKV", func(db *FlexDB) error { _, err := db.VacuumKV(); return err }},
-	{"VacuumVLOG", func(db *FlexDB) error { _, err := db.VacuumVLOG(); return err }},
+	{"VacuumKV", func(db *FlexDB) error { _, err := db.sess().VacuumKV(); return err }},
+	{"VacuumVLOG", func(db *FlexDB) error { _, err := db.sess().VacuumVLOG(); return err }},
 	{"both", func(db *FlexDB) error {
-		if _, err := db.VacuumVLOG(); err != nil {
+		if _, err := db.sess().VacuumVLOG(); err != nil {
 			return err
 		}
-		_, err := db.VacuumKV()
+		_, err := db.sess().VacuumKV()
 		return err
 	}},
 }
@@ -130,17 +130,17 @@ func TestRecovery_CommitAfterVacuumSurvivesCrash(t *testing.T) {
 					db, fs, dir := vacuumCrashFill(t, omit)
 					panicOn(vac.f(db))
 					if syncAfter {
-						panicOn(db.Sync()) // nothing to flush
+						panicOn(db.sess().Sync()) // nothing to flush
 					}
 					// Written and synced after the vacuum.
-					b := db.NewBatch()
+					b := db.sess().NewBatch()
 					panicOn(b.Set("k", []byte("v"), 0))
 					_, err := b.Commit(true)
 					panicOn(err)
 					b.Close()
 
 					db2 := vacuumCrashCheck(t, fs, dir, omit)
-					if v, ok, _, _, err := db2.Get("k"); err != nil || !ok || string(v) != "v" {
+					if v, ok, _, _, err := db2.sess().Get("k"); err != nil || !ok || string(v) != "v" {
 						t.Errorf("after the crash k = %q (found %v, err %v), want v: a write synced after %s was lost", v, ok, err, vac.name)
 					}
 				})
@@ -183,7 +183,7 @@ func TestRecovery_CrashInsideVacuumKV(t *testing.T) {
 			// And with the new tree's pages written, its commit record not.
 			testHookSyncCoWBeforeCommit = func() { testHookVacuumKV("pages") }
 			defer func() { testHookVacuumKV, testHookSyncCoWBeforeCommit = nil, nil }()
-			_, err := db.VacuumKV()
+			_, err := db.sess().VacuumKV()
 			testHookVacuumKV, testHookSyncCoWBeforeCommit = nil, nil
 			panicOn(err)
 			if len(crashes) == 0 {
@@ -193,16 +193,16 @@ func TestRecovery_CrashInsideVacuumKV(t *testing.T) {
 				t.Run(c.name, func(t *testing.T) {
 					db2 := vacuumCrashCheckClone(t, c.fs, dir, omit)
 					// And it is whole: it takes a write, a vacuum and another crash.
-					b := db2.NewBatch()
+					b := db2.sess().NewBatch()
 					panicOn(b.Set("k", []byte("v"), 0))
 					_, err := b.Commit(true)
 					panicOn(err)
 					b.Close()
-					if _, err := db2.VacuumKV(); err != nil {
+					if _, err := db2.sess().VacuumKV(); err != nil {
 						t.Fatalf("VacuumKV after the recovery: %v", err)
 					}
 					db3 := vacuumCrashCheckClone(t, c.fs.CrashClone(vfs.CrashCloneCfg{UnsyncedDataPercent: 0}), dir, omit)
-					if v, ok, _, _, err := db3.Get("k"); err != nil || !ok || string(v) != "v" {
+					if v, ok, _, _, err := db3.sess().Get("k"); err != nil || !ok || string(v) != "v" {
 						t.Errorf("after the second crash k = %q (found %v, err %v), want v", v, ok, err)
 					}
 				})
@@ -225,7 +225,7 @@ func TestRecovery_PassiveOpenAfterCrashInsideVacuumKV(t *testing.T) {
 				}
 			}
 			defer func() { testHookVacuumKV = nil }()
-			_, err := db.VacuumKV()
+			_, err := db.sess().VacuumKV()
 			testHookVacuumKV = nil
 			panicOn(err)
 			if crashed == nil {

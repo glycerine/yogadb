@@ -69,18 +69,18 @@ func Test_Writes_Occuring_After_Bulk_Load_YogaDB(t *testing.T) {
 	}
 
 	// Insert first batch of keys, ignoring insert time.
-	batch := db.NewBatch()
+	batch := db.sess().NewBatch()
 	for i, k := range keys {
 		vtyp := uint64(i)
 
 		batch.SetBytes(k, vals[i], vtyp)
 		if (i+1)%10000 == 0 {
 			batch.Commit(false)
-			batch = db.NewBatch()
+			batch = db.sess().NewBatch()
 		}
 	}
 	batch.Commit(false)
-	db.Sync()
+	db.sess().Sync()
 
 	db.AllowReads()
 
@@ -119,13 +119,13 @@ func Test_Writes_Occuring_After_Bulk_Load_YogaDB(t *testing.T) {
 	}
 
 	t0 := time.Now()
-	batch = db.NewBatch()
+	batch = db.sess().NewBatch()
 	for i, k := range keys2 {
 		vtyp := uint64(N + i + 1)
 		batch.SetBytes(k, vals2[i], vtyp)
 		if (i+1)%10000 == 0 {
 			batch.Commit(false)
-			batch = db.NewBatch()
+			batch = db.sess().NewBatch()
 		}
 	}
 	batch.Commit(true)
@@ -162,7 +162,7 @@ func Test_Writes_Occuring_After_Bulk_Load_YogaDB(t *testing.T) {
 	}
 	vv("good: all %v keys were distinct. len(vals) = %v; len(vals2) = %v", len(allkeys), len(vals), len(vals2))
 
-	db.View(func(roDB *ReadOnlyTx) error {
+	db.sess().View(func(roDB *ReadOnlyTx) error {
 		it := roDB.NewIter()
 		it.SeekFirst()
 		j := 0
@@ -234,18 +234,18 @@ func Test_Replacement_After_Bulk_Load_YogaDB(t *testing.T) {
 	expectedVtyps := make(map[string]uint64, N)
 
 	// Insert first batch of keys, ignoring insert time.
-	batch := db.NewBatch()
+	batch := db.sess().NewBatch()
 	for i, k := range keys {
 		vtyp := uint64(i)
 
 		batch.SetBytes(k, vals[i], vtyp)
 		if (i+1)%10000 == 0 {
 			batch.Commit(false)
-			batch = db.NewBatch()
+			batch = db.sess().NewBatch()
 		}
 	}
 	batch.Commit(false)
-	db.Sync()
+	db.sess().Sync()
 
 	db.AllowReads()
 
@@ -281,7 +281,7 @@ func Test_Replacement_After_Bulk_Load_YogaDB(t *testing.T) {
 	}
 
 	t0 := time.Now()
-	batch = db.NewBatch()
+	batch = db.sess().NewBatch()
 
 	// note how we write keys with vals2 (ignoring keys2)
 	for i, k := range keys {
@@ -289,7 +289,7 @@ func Test_Replacement_After_Bulk_Load_YogaDB(t *testing.T) {
 		batch.SetBytes(k, vals2[i], vtyp)
 		if (i+1)%10000 == 0 {
 			batch.Commit(false)
-			batch = db.NewBatch()
+			batch = db.sess().NewBatch()
 		}
 	}
 	batch.Commit(true)
@@ -313,7 +313,7 @@ func Test_Replacement_After_Bulk_Load_YogaDB(t *testing.T) {
 	allkeys := append([][]byte{}, keys...)
 	slices.SortFunc(allkeys, bytes.Compare)
 
-	db.View(func(roDB *ReadOnlyTx) error {
+	db.sess().View(func(roDB *ReadOnlyTx) error {
 		it := roDB.NewIter()
 		it.SeekFirst()
 		j := 0

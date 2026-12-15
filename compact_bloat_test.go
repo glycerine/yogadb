@@ -41,28 +41,28 @@ func testVacuumKVDoesNotGrowValueIsKey(t *testing.T, bulk bool) {
 		db.AllowReads()
 	}
 	keys := generateBenchKeysNseed(50_000, 3)
-	b := db.NewBatch()
+	b := db.sess().NewBatch()
 	for i, k := range keys {
 		panicOn(b.SetBytes(k, k, 0))
 		if (i+1)%5000 == 0 {
 			_, err := b.Commit(false)
 			panicOn(err)
-			b = db.NewBatch()
+			b = db.sess().NewBatch()
 		}
 	}
 	_, err = b.Commit(false)
 	panicOn(err)
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	db.AllowReads()
 
-	st, err := db.VacuumKV()
+	st, err := db.sess().VacuumKV()
 	panicOn(err)
 	t.Logf("bulk=%v VacuumKV: %v", bulk, st)
 	if st.NewFileSize > st.OldFileSize {
 		t.Fatalf("bulk=%v: VacuumKV grew the KV file: %d -> %d", bulk, st.OldFileSize, st.NewFileSize)
 	}
 	// A second vacuum of an already-compact file must not grow it either.
-	st2, err := db.VacuumKV()
+	st2, err := db.sess().VacuumKV()
 	panicOn(err)
 	if st2.NewFileSize > st.NewFileSize {
 		t.Fatalf("bulk=%v: second VacuumKV grew the KV file: %d -> %d", bulk, st.NewFileSize, st2.NewFileSize)
@@ -94,7 +94,7 @@ func TestVacuumVLOGNoGarbageIsNoop(t *testing.T) {
 		v := []byte(fmt.Sprintf(`{"i":%d,"pad":"%0*d"}`, i, bigLen(200), i))
 		return v
 	}
-	b := db.NewBatch()
+	b := db.sess().NewBatch()
 	for i, k := range keys {
 		panicOn(b.SetBytes(k, val(i), 0))
 	}
@@ -105,7 +105,7 @@ func TestVacuumVLOGNoGarbageIsNoop(t *testing.T) {
 	// No garbage: a no-op, even though the random-order load left the
 	// values out of key order. Putting values in key order (for scan
 	// readahead) happens only when a rewrite is needed to reclaim garbage.
-	st, err := db.VacuumVLOG()
+	st, err := db.sess().VacuumVLOG()
 	panicOn(err)
 	t.Logf("VacuumVLOG no-garbage: %v", st)
 	if st.EntriesCopied != 0 || st.IntervalsRewritten != 0 {
@@ -118,11 +118,11 @@ func TestVacuumVLOGNoGarbageIsNoop(t *testing.T) {
 
 	// Now create garbage: overwrite half the keys with new values.
 	for i := 0; i < len(keys); i += 2 {
-		_, err := db.Put(string(keys[i]), val(i+1_000_000), 0)
+		_, err := db.sess().Put(string(keys[i]), val(i+1_000_000), 0)
 		panicOn(err)
 	}
-	panicOn(db.Sync())
-	st, err = db.VacuumVLOG()
+	panicOn(db.sess().Sync())
+	st, err = db.sess().VacuumVLOG()
 	panicOn(err)
 	t.Logf("VacuumVLOG with garbage: %v", st)
 	if st.BytesReclaimed <= 0 || st.EntriesCopied != int64(len(keys)) {

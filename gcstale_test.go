@@ -18,14 +18,14 @@ func TestLocationsAfterGC(t *testing.T) {
 	const n = 200000
 	key := func(i int) string { return fmt.Sprintf("k%06d", i) }
 	val := func(i int) string { return key(i) + "-0123456789-0123456789-0123456789" }
-	b := db.NewBatch()
+	b := db.sess().NewBatch()
 	for i := 0; i < n; i++ {
 		panicOn(b.Set(key(i), []byte(val(i)), 0))
 	}
 	_, err = b.Commit(false)
 	panicOn(err)
 	b.Close()
-	panicOn(db.Sync())
+	panicOn(db.sess().Sync())
 	db.Close()
 
 	db, err = OpenFlexDB(dir, cfg)
@@ -34,7 +34,7 @@ func TestLocationsAfterGC(t *testing.T) {
 	db.AllowReads()
 	get := func(i int) {
 		t.Helper()
-		v, found, _, _, err := db.Get(key(i))
+		v, found, _, _, err := db.sess().Get(key(i))
 		panicOn(err)
 		if !found || string(v) != val(i) {
 			t.Fatalf("Get %s = %q %v", key(i), v, found)

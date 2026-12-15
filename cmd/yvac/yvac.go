@@ -32,6 +32,7 @@ func main() {
 	db, err := yogadb.OpenFlexDB(dbPath, cfg)
 	panicOn(err)
 	db.AllowReads()
+	ses := db.NewSessionPerGoro() // this goroutine's session
 
 	t0 := time.Now()
 
@@ -39,12 +40,12 @@ func main() {
 	// do it first.
 
 	fmt.Fprintf(os.Stderr, "starting db.VacuumVLOG()...\n")
-	stats, err := db.VacuumVLOG()
+	stats, err := ses.VacuumVLOG()
 	fmt.Fprintf(os.Stderr, "db.VacuumVLOG() gave err='%v'; stats = '%v'\n", err, stats)
 	panicOn(err)
 
 	fmt.Fprintf(os.Stderr, "starting db.VacuumKV()...\n")
-	stats2, err := db.VacuumKV()
+	stats2, err := ses.VacuumKV()
 	fmt.Fprintf(os.Stderr, "db.VacuumKV() gave err='%v'; stats = '%v'\n", err, stats2)
 	panicOn(err)
 

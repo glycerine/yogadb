@@ -554,19 +554,8 @@ func (roTx *ReadOnlyTx) DescendRange(lessOrEqual, greaterThan string, iter func(
 
 // ====================== FlexDB.Update / FlexDB.View ======================
 
-// Update runs fn inside an exclusive write transaction. The write lock
-// (topMutRW.Lock()) is held for the duration of fn, blocking all other
-// readers and writers including the flush worker.
-//
-// All iterators created within fn via rwDB.NewIter() or rwDB.FindIt()
-// are automatically closed when fn returns.
-//
-// Writes via rwDB.Put/rwDB.Delete are applied immediately to the
-// database (no buffering, no Commit needed).
-//
-// Do NOT call db.Put/db.Get/db.Delete/db.Sync inside fn - use rwDB
-// methods instead (deadlock).
-func (db *FlexDB) Update(fn func(rw *WriteTx) error) (err error) {
+// update is the body of SessionPerGoro.Update.
+func (db *FlexDB) update(fn func(rw *WriteTx) error) (err error) {
 	db.topMutRW.Lock()
 	tx := &WriteTx{txBase{db: db}}
 	defer func() {
@@ -577,15 +566,8 @@ func (db *FlexDB) Update(fn func(rw *WriteTx) error) (err error) {
 	return fn(tx)
 }
 
-// View runs fn inside a read-only transaction. The read lock
-// (topMutRW.RLock()) is held for the duration of fn, blocking
-// writers (including the flush worker) but allowing concurrent readers.
-//
-// All iterators created within fn via roDB.NewIter() or roDB.FindIt()
-// are automatically closed when fn returns.
-//
-// Do NOT call db.Get inside fn - use roDB methods instead (deadlock).
-func (db *FlexDB) View(fn func(ro *ReadOnlyTx) error) (err error) {
+// view is the body of SessionPerGoro.View.
+func (db *FlexDB) view(fn func(ro *ReadOnlyTx) error) (err error) {
 	db.topMutRW.RLock()
 	tx := &ReadOnlyTx{txBase{db: db}}
 	defer func() {
@@ -596,7 +578,8 @@ func (db *FlexDB) View(fn func(ro *ReadOnlyTx) error) (err error) {
 	return fn(tx)
 }
 
-func (db *FlexDB) BeginUpdate() *WriteTx {
+// beginUpdate is the body of SessionPerGoro.BeginUpdate.
+func (db *FlexDB) beginUpdate() *WriteTx {
 	db.topMutRW.Lock()
 	return &WriteTx{txBase{db: db}}
 }
@@ -605,7 +588,8 @@ func (wtx *WriteTx) Close() {
 	wtx.db.topMutRW.Unlock()
 }
 
-func (db *FlexDB) BeginView() *ReadOnlyTx {
+// beginView is the body of SessionPerGoro.BeginView.
+func (db *FlexDB) beginView() *ReadOnlyTx {
 	db.topMutRW.RLock()
 	return &ReadOnlyTx{txBase{db: db}}
 }

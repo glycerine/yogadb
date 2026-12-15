@@ -470,7 +470,7 @@ func TestGC_OverwriteSameKeys_BlockUsageDecreases(t *testing.T) {
 	for i, k := range keys {
 		mustPut(t, db, k, vals[i])
 	}
-	db.Sync()
+	db.sess().Sync()
 
 	usageAfterRound0 := totalBlockUsage(db.ff)
 	blocksAfterRound0 := countUsedBlocks(db.ff)
@@ -492,7 +492,7 @@ func TestGC_OverwriteSameKeys_BlockUsageDecreases(t *testing.T) {
 			newVal := fmt.Sprintf("value-round%d-%06d-padding-to-make-it-bigger", r, i)
 			mustPut(t, db, k, newVal)
 		}
-		db.Sync()
+		db.sess().Sync()
 
 		usage := totalBlockUsage(db.ff)
 		blocks := countUsedBlocks(db.ff)
@@ -553,20 +553,20 @@ func TestGC_OverwriteSameKeys_DiskSizeBounded(t *testing.T) {
 	// Round 0: initial write - triggers block pre-allocation.
 	for i, k := range keys {
 		val := fmt.Sprintf("val-round0-%06d-padding-data-here", i)
-		if _, err := db.Put(k, []byte(val), 0); err != nil {
+		if _, err := db.sess().Put(k, []byte(val), 0); err != nil {
 			t.Fatal(err)
 		}
 	}
-	db.Sync()
+	db.sess().Sync()
 
 	// Round 1: first overwrite - after this, pre-allocation is stable.
 	for i, k := range keys {
 		val := fmt.Sprintf("val-round1-%06d-padding-data-here", i)
-		if _, err := db.Put(k, []byte(val), 0); err != nil {
+		if _, err := db.sess().Put(k, []byte(val), 0); err != nil {
 			t.Fatal(err)
 		}
 	}
-	db.Sync()
+	db.sess().Sync()
 	sizeAfterRound1 := mustDirSize(fs, dir)
 	t.Logf("Round 1 disk size: %d bytes (baseline after pre-alloc)", sizeAfterRound1)
 
@@ -575,11 +575,11 @@ func TestGC_OverwriteSameKeys_DiskSizeBounded(t *testing.T) {
 	for r := 2; r <= rounds; r++ {
 		for i, k := range keys {
 			val := fmt.Sprintf("val-round%d-%06d-padding-data-here", r, i)
-			if _, err := db.Put(k, []byte(val), 0); err != nil {
+			if _, err := db.sess().Put(k, []byte(val), 0); err != nil {
 				t.Fatal(err)
 			}
 		}
-		db.Sync()
+		db.sess().Sync()
 	}
 
 	sizeAfterAllRounds := mustDirSize(fs, dir)
@@ -603,7 +603,7 @@ func TestGC_OverwriteSameKeys_DiskSizeBounded(t *testing.T) {
 	db.AllowReads()
 	for i, k := range keys {
 		expected := fmt.Sprintf("val-round%d-%06d-padding-data-here", rounds, i)
-		got, ok, _, _, gerr := db.Get(k)
+		got, ok, _, _, gerr := db.sess().Get(k)
 		panicOn(gerr)
 		if !ok {
 			t.Fatalf("key %q not found", k)
@@ -639,20 +639,20 @@ func TestGC_PartialOverwrite_NoBlockGrowth(t *testing.T) {
 	// Round 0: initial write of all keys.
 	for i, k := range keys {
 		val := fmt.Sprintf("val-round0-%06d-padding-data-here", i)
-		if _, err := db.Put(k, []byte(val), 0); err != nil {
+		if _, err := db.sess().Put(k, []byte(val), 0); err != nil {
 			t.Fatal(err)
 		}
 	}
-	db.Sync()
+	db.sess().Sync()
 
 	// Round 1: overwrite all keys to stabilize pre-allocation.
 	for i, k := range keys {
 		val := fmt.Sprintf("val-round1-%06d-padding-data-here", i)
-		if _, err := db.Put(k, []byte(val), 0); err != nil {
+		if _, err := db.sess().Put(k, []byte(val), 0); err != nil {
 			t.Fatal(err)
 		}
 	}
-	db.Sync()
+	db.sess().Sync()
 	sizeAfterRound1 := mustDirSize(fs, dir)
 	t.Logf("Round 1 disk size: %d bytes (baseline)", sizeAfterRound1)
 
@@ -664,11 +664,11 @@ func TestGC_PartialOverwrite_NoBlockGrowth(t *testing.T) {
 		for i := 0; i < nKeys/2; i++ {
 			k := keys[i]
 			val := fmt.Sprintf("val-round%d-%06d-padding-data-here", r, i)
-			if _, err := db.Put(k, []byte(val), 0); err != nil {
+			if _, err := db.sess().Put(k, []byte(val), 0); err != nil {
 				t.Fatal(err)
 			}
 		}
-		db.Sync()
+		db.sess().Sync()
 	}
 
 	sizeAfterPartialRounds := mustDirSize(fs, dir)
@@ -695,7 +695,7 @@ func TestGC_PartialOverwrite_NoBlockGrowth(t *testing.T) {
 		} else {
 			expected = fmt.Sprintf("val-round1-%06d-padding-data-here", i)
 		}
-		got, ok, _, _, gerr := db.Get(k)
+		got, ok, _, _, gerr := db.sess().Get(k)
 		panicOn(gerr)
 		if !ok {
 			t.Fatalf("key %q not found", k)
@@ -724,11 +724,11 @@ func TestGC_ReplaceWithLargerValue_Splits(t *testing.T) {
 	for i := 0; i < nKeys; i++ {
 		k := fmt.Sprintf("key%06d", i)
 		v := fmt.Sprintf("v%06d", i) // short values
-		if _, err := db.Put(k, []byte(v), 0); err != nil {
+		if _, err := db.sess().Put(k, []byte(v), 0); err != nil {
 			t.Fatal(err)
 		}
 	}
-	db.Sync()
+	db.sess().Sync()
 
 	// Replace one key with a much larger value. This should trigger
 	// a proper page split, not the HLC-growth-only path.
@@ -736,14 +736,14 @@ func TestGC_ReplaceWithLargerValue_Splits(t *testing.T) {
 	for i := range bigValue {
 		bigValue[i] = byte('A' + i%26)
 	}
-	if _, err := db.Put("key000100", bigValue, 0); err != nil {
+	if _, err := db.sess().Put("key000100", bigValue, 0); err != nil {
 		t.Fatal(err)
 	}
-	db.Sync()
+	db.sess().Sync()
 
 	// Verify the large value was stored correctly.
 	db.AllowReads()
-	got, ok, _, _, gerr := db.Get("key000100")
+	got, ok, _, _, gerr := db.sess().Get("key000100")
 	panicOn(gerr)
 	if !ok {
 		t.Fatal("key000100 not found after large-value replace")
@@ -764,7 +764,7 @@ func TestGC_ReplaceWithLargerValue_Splits(t *testing.T) {
 		}
 		k := fmt.Sprintf("key%06d", i)
 		expected := fmt.Sprintf("v%06d", i)
-		got, ok, _, _, gerr := db.Get(k)
+		got, ok, _, _, gerr := db.sess().Get(k)
 		panicOn(gerr)
 		if !ok {
 			t.Fatalf("key %q not found", k)
@@ -802,16 +802,16 @@ func TestGC_OverwriteSameKeys_RedoLogGrows(t *testing.T) {
 	// Round 0: initial write.
 	for i, k := range keys {
 		val := fmt.Sprintf("val-round0-%06d-some-padding", i)
-		db.Put(k, []byte(val), 0)
+		db.sess().Put(k, []byte(val), 0)
 	}
-	db.Sync()
+	db.sess().Sync()
 
 	// Round 1: first overwrite - stabilizes block pre-allocation.
 	for i, k := range keys {
 		val := fmt.Sprintf("val-round1-%06d-some-padding", i)
-		db.Put(k, []byte(val), 0)
+		db.sess().Put(k, []byte(val), 0)
 	}
-	db.Sync()
+	db.sess().Sync()
 
 	redoLogSize1 := mustFileSize(fs, filepath.Join(dir, "FLEXSPACE.REDO.LOG"))
 	kv128Size1 := mustFileSize(fs, filepath.Join(dir, "FLEXSPACE.KV.SLOT_BLOCKS"))
@@ -822,9 +822,9 @@ func TestGC_OverwriteSameKeys_RedoLogGrows(t *testing.T) {
 	for r := 2; r <= rounds; r++ {
 		for i, k := range keys {
 			val := fmt.Sprintf("val-round%d-%06d-some-padding", r, i)
-			db.Put(k, []byte(val), 0)
+			db.sess().Put(k, []byte(val), 0)
 		}
-		db.Sync()
+		db.sess().Sync()
 	}
 
 	redoLogSizeN := mustFileSize(fs, filepath.Join(dir, "FLEXSPACE.REDO.LOG"))
@@ -975,11 +975,11 @@ func TestGC_CrossSession_DiskGrowth(t *testing.T) {
 		// Write the same keys with session-specific values.
 		for i, k := range keys {
 			val := fmt.Sprintf("val-session%d-%06d-padding-data", s, i)
-			if _, err := db.Put(k, []byte(val), 0); err != nil {
+			if _, err := db.sess().Put(k, []byte(val), 0); err != nil {
 				t.Fatalf("session %d: Put: %v", s, err)
 			}
 		}
-		db.Sync()
+		db.sess().Sync()
 
 		// Capture internal metrics before close.
 		usage := totalBlockUsage(db.ff)
@@ -1007,7 +1007,7 @@ func TestGC_CrossSession_DiskGrowth(t *testing.T) {
 		db.AllowReads()
 		for i, k := range keys {
 			expected := fmt.Sprintf("val-session%d-%06d-padding-data", sessions-1, i)
-			got, ok, _, _, gerr := db.Get(k)
+			got, ok, _, _, gerr := db.sess().Get(k)
 			panicOn(gerr)
 			if !ok {
 				t.Fatalf("key %q not found after %d sessions", k, sessions)
@@ -1069,9 +1069,9 @@ func TestGC_CrossSession_BlockReuse(t *testing.T) {
 		for i := 0; i < nKeys; i++ {
 			k := fmt.Sprintf("key%06d", i)
 			v := fmt.Sprintf("val-session0-%06d-data-padding", i)
-			db.Put(k, []byte(v), 0)
+			db.sess().Put(k, []byte(v), 0)
 		}
-		db.Sync()
+		db.sess().Sync()
 		t.Logf("Session 0: usedBlocks=%d, totalUsage=%d, writeBlk=%d",
 			countUsedBlocks(db.ff), totalBlockUsage(db.ff), db.ff.bm.blkid)
 		db.Close()
@@ -1102,9 +1102,9 @@ func TestGC_CrossSession_BlockReuse(t *testing.T) {
 		for i := 0; i < nKeys; i++ {
 			k := fmt.Sprintf("key%06d", i)
 			v := fmt.Sprintf("val-session%d-%06d-data-padding", s, i)
-			db.Put(k, []byte(v), 0)
+			db.sess().Put(k, []byte(v), 0)
 		}
-		db.Sync()
+		db.sess().Sync()
 
 		usageAfterWrite := totalBlockUsage(db.ff)
 		blocksAfterWrite := countUsedBlocks(db.ff)
@@ -1119,7 +1119,7 @@ func TestGC_CrossSession_BlockReuse(t *testing.T) {
 		for i := 0; i < nKeys; i++ {
 			k := fmt.Sprintf("key%06d", i)
 			expected := fmt.Sprintf("val-session%d-%06d-data-padding", s, i)
-			got, ok, _, _, gerr := db.Get(k)
+			got, ok, _, _, gerr := db.sess().Get(k)
 			panicOn(gerr)
 			if !ok {
 				t.Fatalf("session %d: key %q not found", s, k)
@@ -1173,11 +1173,11 @@ func TestGC_CrossSession_ManyReopens_SameDataset(t *testing.T) {
 		db.AllowReads()
 
 		for i := 0; i < nKeys; i++ {
-			if _, err := db.Put(string(keys[i]), vals[i], 0); err != nil {
+			if _, err := db.sess().Put(string(keys[i]), vals[i], 0); err != nil {
 				t.Fatalf("session %d: Put: %v", s, err)
 			}
 		}
-		db.Sync()
+		db.sess().Sync()
 		db.Close()
 
 		dirSizes[s] = mustDirSize(fs, dir)
@@ -1194,7 +1194,7 @@ func TestGC_CrossSession_ManyReopens_SameDataset(t *testing.T) {
 		}
 		db.AllowReads()
 		for i := 0; i < nKeys; i++ {
-			got, ok, _, _, gerr := db.Get(string(keys[i]))
+			got, ok, _, _, gerr := db.sess().Get(string(keys[i]))
 			panicOn(gerr)
 			if !ok {
 				t.Fatalf("key %q missing after %d sessions", keys[i], sessions)
@@ -1239,7 +1239,7 @@ func TestGC_GarbageMetrics_InMetrics(t *testing.T) {
 	db, _ := openTestDB(t, nil)
 
 	// Before any writes, all metrics should be zero.
-	m := db.SessionMetrics()
+	m := db.sess().MetricsSinceOpen()
 	if m.KVBlocksTotalLiveBytes != 0 {
 		t.Errorf("expected KVBlocksTotalLiveBytes=0 before writes, got %d", m.KVBlocksTotalLiveBytes)
 	}
@@ -1257,9 +1257,9 @@ func TestGC_GarbageMetrics_InMetrics(t *testing.T) {
 		v := fmt.Sprintf("value-%06d-some-padding-data-here", i)
 		mustPut(t, db, k, v)
 	}
-	db.Sync()
+	db.sess().Sync()
 
-	m = db.SessionMetrics()
+	m = db.sess().MetricsSinceOpen()
 	t.Logf("After writes: KVBlocksTotalLiveBytes=%d, TotalFreeBytesInBlocks=%d, BlocksWithLowUtilization=%d",
 		m.KVBlocksTotalLiveBytes, m.TotalFreeBytesInBlocks, m.BlocksWithLowUtilization)
 
@@ -1281,7 +1281,7 @@ func TestGC_GarbageMetrics_InMetrics(t *testing.T) {
 	}
 
 	// CumulativeMetrics should also have the same garbage metrics.
-	cm := db.CumulativeMetrics()
+	cm := db.sess().CumulativeMetrics()
 	if cm.KVBlocksTotalLiveBytes != m.KVBlocksTotalLiveBytes {
 		t.Errorf("CumulativeMetrics KVBlocksTotalLiveBytes=%d != SessionMetrics KVBlocksTotalLiveBytes=%d",
 			cm.KVBlocksTotalLiveBytes, m.KVBlocksTotalLiveBytes)
@@ -1306,8 +1306,8 @@ func TestGC_GarbageMetrics_CustomThreshold(t *testing.T) {
 	for i := 0; i < 50; i++ {
 		mustPut(t, db1, fmt.Sprintf("k%04d", i), fmt.Sprintf("v%04d-pad", i))
 	}
-	db1.Sync()
-	m1 := db1.SessionMetrics()
+	db1.sess().Sync()
+	m1 := db1.sess().MetricsSinceOpen()
 	db1.Close()
 
 	// With threshold=0.001 (0.1%), the same data may or may not count
@@ -1317,8 +1317,8 @@ func TestGC_GarbageMetrics_CustomThreshold(t *testing.T) {
 	for i := 0; i < 50; i++ {
 		mustPut(t, db2, fmt.Sprintf("k%04d", i), fmt.Sprintf("v%04d-pad", i))
 	}
-	db2.Sync()
-	m2 := db2.SessionMetrics()
+	db2.sess().Sync()
+	m2 := db2.sess().MetricsSinceOpen()
 	db2.Close()
 
 	t.Logf("Threshold 1%%: BlocksWithLowUtilization=%d", m1.BlocksWithLowUtilization)
@@ -1399,7 +1399,7 @@ func TestPiggybackGC_TriggersOnSync(t *testing.T) {
 		v := fmt.Sprintf("value-%06d-padding-to-make-it-bigger-original", i)
 		mustPut(t, db, k, v)
 	}
-	db.Sync()
+	db.sess().Sync()
 
 	// Overwrite with smaller values - old extents become garbage.
 	for i := 0; i < nKeys; i++ {
@@ -1407,9 +1407,9 @@ func TestPiggybackGC_TriggersOnSync(t *testing.T) {
 		v := fmt.Sprintf("v2-%06d", i)
 		mustPut(t, db, k, v)
 	}
-	db.Sync() // should trigger piggyback GC
+	db.sess().Sync() // should trigger piggyback GC
 
-	m := db.SessionMetrics()
+	m := db.sess().MetricsSinceOpen()
 	t.Logf("PiggybackGCRuns=%d, PiggybackGCLastDurMs=%d", m.PiggybackGCRuns, m.PiggybackGCLastDurMs)
 
 	if m.PiggybackGCRuns == 0 {
@@ -1433,7 +1433,7 @@ func TestPiggybackGC_RespectsGarbageThreshold(t *testing.T) {
 		v := fmt.Sprintf("value-%06d-padding-to-make-it-bigger-original", i)
 		mustPut(t, db, k, v)
 	}
-	db.Sync()
+	db.sess().Sync()
 
 	// Overwrite to create some garbage (but not 99%).
 	for i := 0; i < nKeys; i++ {
@@ -1441,9 +1441,9 @@ func TestPiggybackGC_RespectsGarbageThreshold(t *testing.T) {
 		v := fmt.Sprintf("v2-%06d", i)
 		mustPut(t, db, k, v)
 	}
-	db.Sync()
+	db.sess().Sync()
 
-	m := db.SessionMetrics()
+	m := db.sess().MetricsSinceOpen()
 	if m.PiggybackGCRuns != 0 {
 		t.Errorf("expected PiggybackGCRuns=0 with 100%% threshold, got %d", m.PiggybackGCRuns)
 	}
@@ -1460,7 +1460,7 @@ func TestPiggybackGC_DisabledByDefault(t *testing.T) {
 		v := fmt.Sprintf("value-%06d-padding-to-make-it-bigger-original", i)
 		mustPut(t, db, k, v)
 	}
-	db.Sync()
+	db.sess().Sync()
 
 	// Overwrite all keys.
 	for i := 0; i < nKeys; i++ {
@@ -1468,9 +1468,9 @@ func TestPiggybackGC_DisabledByDefault(t *testing.T) {
 		v := fmt.Sprintf("v2-%06d", i)
 		mustPut(t, db, k, v)
 	}
-	db.Sync()
+	db.sess().Sync()
 
-	m := db.SessionMetrics()
+	m := db.sess().MetricsSinceOpen()
 	if m.PiggybackGCRuns != 0 {
 		t.Errorf("expected PiggybackGCRuns=0 with default config, got %d", m.PiggybackGCRuns)
 	}
@@ -1493,7 +1493,7 @@ func TestPiggybackGC_ReclaimsSpace(t *testing.T) {
 		v := fmt.Sprintf("value-%06d-padding-to-make-it-significantly-bigger-than-needed", i)
 		mustPut(t, db, k, v)
 	}
-	db.Sync()
+	db.sess().Sync()
 
 	liveBeforeDelete, garbageBeforeDelete, _, _ := db.ff.garbageMetrics(0.25)
 	t.Logf("Before delete: live=%d, garbage=%d", liveBeforeDelete, garbageBeforeDelete)
@@ -1501,14 +1501,14 @@ func TestPiggybackGC_ReclaimsSpace(t *testing.T) {
 	// Delete half the keys to create garbage.
 	for i := 0; i < nKeys/2; i++ {
 		k := fmt.Sprintf("key%06d", i)
-		db.Delete(k)
+		db.sess().Delete(k)
 	}
-	db.Sync() // should trigger piggyback GC
+	db.sess().Sync() // should trigger piggyback GC
 
 	liveAfterGC, garbageAfterGC, _, _ := db.ff.garbageMetrics(0.25)
 	t.Logf("After delete+GC: live=%d, garbage=%d", liveAfterGC, garbageAfterGC)
 
-	m := db.SessionMetrics()
+	m := db.sess().MetricsSinceOpen()
 	t.Logf("PiggybackGCRuns=%d", m.PiggybackGCRuns)
 
 	// Verify remaining keys are correct.
@@ -1522,7 +1522,7 @@ func TestPiggybackGC_ReclaimsSpace(t *testing.T) {
 	db.AllowReads()
 	for i := 0; i < nKeys/2; i++ {
 		k := fmt.Sprintf("key%06d", i)
-		_, ok, _, _, gerr := db.Get(k)
+		_, ok, _, _, gerr := db.sess().Get(k)
 		panicOn(gerr)
 		if ok {
 			t.Errorf("key %q should have been deleted", k)
@@ -1559,9 +1559,9 @@ func Test_GC1K_write_1k_keys_with_large_values(t *testing.T) {
 	for i, k := range keys {
 		mustPut(t, db, k, vals[i])
 	}
-	db.Sync()
+	db.sess().Sync()
 
-	met := db.SessionMetrics()
+	met := db.sess().MetricsSinceOpen()
 	vv("met = %v", met)
 
 	if met.BlocksInUse > 1 { // was 5 !?!
@@ -1571,7 +1571,7 @@ func Test_GC1K_write_1k_keys_with_large_values(t *testing.T) {
 
 	// sanity
 	db.AllowReads()
-	v2, found2, _, _, gerr := db.Get(keys[0])
+	v2, found2, _, _, gerr := db.sess().Get(keys[0])
 	panicOn(gerr)
 	if !found2 {
 		panicf("key '%v' was written but not found", keys[0])
@@ -1745,7 +1745,7 @@ func Test_GC_batch1K_write_1k_batch_large_values(t *testing.T) {
 		vals[i] = string(v)
 	}
 
-	batch := db.NewBatch()
+	batch := db.sess().NewBatch()
 
 	// Round 0: initial write of all keys.
 	for i, k := range keys {
@@ -1753,9 +1753,9 @@ func Test_GC_batch1K_write_1k_batch_large_values(t *testing.T) {
 		panicOn(batch.Set(k, []byte(vals[i]), 0))
 	}
 	batch.Commit(false)
-	db.Sync()
+	db.sess().Sync()
 
-	met := db.SessionMetrics()
+	met := db.sess().MetricsSinceOpen()
 	vv("met = %v", met)
 
 	if met.BlocksInUse > 1 { // was 5 !?!
