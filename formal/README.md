@@ -325,6 +325,7 @@ active memtable (`InitActive`).
 |---|---|---|---|
 | `ViewGate` | 2 Views, a writer, a WriteTx, the flusher, a Sync | 60,818,060 | pass |
 | `ViewGate_maint` | 2 Views, a writer, a stopper, a maintenance operation, a WriteTx, the flusher | 15,433,776 | pass |
+| `ViewGate_nested` | as `ViewGate_maint`, each View's goroutine opening up to 2 more inside it, which rejoin the group (SESSIONS.md 4.4) | 201,400,066 | pass |
 | `ViewGate_two` | a View, two WriteTxs, the flusher | 4,356,582 | pass |
 | `ViewGate_twosync` | two WriteTxs, the flusher, a Sync | 7,764,783 | pass |
 | `ViewGate_syncmaint` | a View, a writer, a maintenance operation, the flusher, two Syncs | 33,436,410 | pass |
@@ -335,6 +336,8 @@ active memtable (`InitActive`).
 | `ViewGate_LiveTx_two` | liveness, Views need not close; WriteTxs end; 3 ticks and WriteTxs start, over a memtable that may hold writes: a View, two WriteTxs, the flusher | 279,123 | pass |
 | `ViewGate_LiveAll` | liveness, everything ends; 2 ticks and WriteTxs start, over a memtable that may hold writes: a View, a maintenance operation, a WriteTx, the flusher | 101,664 | pass |
 | `ViewGate_LiveAll_views` | liveness, everything ends: 2 Views and a maintenance operation (the turnstile) | 309 | pass |
+| `ViewGate_Live_nested` | liveness, Views need not close: 2 Views, each opening up to 2 more inside it, a writer, a maintenance operation | 14,172 | pass |
+| `ViewGate_LiveAll_nested` | liveness, everything ends, and every goroutine at times has no View open: 2 Views, each opening up to 2 more inside it, a maintenance operation | 2,369 | pass |
 | `ViewGate_LiveAll_writer` | liveness, everything ends: a View, a writer, a maintenance operation | 332 | pass |
 | `TxRange` | 2 keys, 3 operations, every frozen memtable and lower layer | 21,331 | pass |
 | `TxRange_three` | 3 keys, 2 operations | 124,662 | pass |
@@ -368,6 +371,7 @@ with the number of workers.
 | `ViewGate_Bug_syncrot_live` | Sync waits for a rotation (before 73a35da): none comes after a maintenance operation flushed in place | `SyncReturnsWhenDone`, 3,014 states |
 | `ViewGate_Bug_synclater_live` | Sync takes "nothing frozen" for "mine is installed", flushMu by lockFlush (before 08e7850): it waits for a View that a later memtable waits for | `SyncReturnsWhenDone`, 14,626 states |
 | `ViewGate_Bug_maintnoturn_live` | Lock without the turnstile: Views that keep opening hold maintenance off | `MaintGetsIn`, 258 states |
+| `ViewGate_Bug_nestturn_live` | a nested View takes the turnstile (lockView), as before SESSIONS.md 4.4: it never opens while maintenance waits for the outer one (D-9) | `NestedOpens`, 22,932 states |
 | `TxRange_Bug_old` | the code before 63d2b49, over a frozen memtable | `ViewMatches`, 363 states |
 | `TxRange_Bug_shadow` | phase 2 asks the active memtable only | `CountExact`, 630 states |
 | `TxRange_Bug_shadow_view` | phase 2 asks the active memtable only: a wrong result, not only a wrong count | `ViewMatches`, 870 states |
