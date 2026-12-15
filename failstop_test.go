@@ -284,3 +284,170 @@ func TestReleaseFlushAfterPanic(t *testing.T) {
 		}
 	}
 }
+
+// failStopPut writes n keys; failStopCheck reopens dir with no faults and
+// fails the test unless every one is there.
+func failStopPut(sess *SessionPerGoro, n int, val []byte) {
+	for i := 0; i < n; i++ {
+		_, err := sess.Put(fmt.Sprintf("key%07d", i), val, 0)
+		panicOn(err)
+	}
+}
+
+func failStopCheck(t *testing.T, inner vfs.FS, dir string, n int, val []byte) {
+	t.Helper()
+	db, err := OpenFlexDB(dir, &Config{FS: inner, BackgroundFlushInterval: time.Hour})
+	if err != nil {
+		t.Fatalf("reopening: %v", err)
+	}
+	db.AllowReads()
+	defer db.Close()
+	sess := db.NewSessionPerGoro()
+	defer sess.Close()
+	for i := 0; i < n; i++ {
+		k := fmt.Sprintf("key%07d", i)
+		v, found, _, _, err := sess.Get(k)
+		if err != nil || !found || string(v) != string(val) {
+			t.Fatalf("after reopening, %v: found %v, %v bytes, err %v", k, found, len(v), err)
+		}
+	}
+}
+
+// panicOf runs f and returns what it panicked with.
+func panicOf(f func()) (v any) {
+	defer func() { v = recover() }()
+	f()
+	return nil
+}
+
+// A maintenance call takes the exclusive lock and, before its own defer
+// of the unlock is in place, finishes the flush that is under way
+// (lockMaint). A write of that flush fails: the lock is let go, the
+// database stops, Close returns, and the directory reopens with every key.
+func TestLockMaintPanicLetsGo(t *testing.T) {
+	const keys = 3000
+	val := []byte(strings.Repeat("v", 512))
+	for _, call := range []string{"VacuumKV", "VacuumVLOG", "makeRoom", "Close"} {
+		t.Run(call, func(t *testing.T) {
+			inner, dir := newTestFS(t)
+			fs := &faultFS{FS: inner, file: "FLEXSPACE.KV.SLOT_BLOCKS"}
+			db, err := OpenFlexDB(dir, &Config{FS: fs, DisableBackgroundFlush: true})
+			panicOn(err)
+			db.AllowReads()
+			sess := db.NewSessionPerGoro()
+			failStopPut(sess, keys, val)
+			// Rotate the writes into the frozen memtable, uninstalled.
+			L := &db.topMutRW
+			L.lockFlush()
+			L.flusherStopWriters()
+			nm, err := db.rotatePrepare()
+			panicOn(err)
+			L.sweepR()
+			db.rotateSwap(nm)
+			L.unsweepR()
+			L.flusherResumeWriters()
+			L.unlockFlush()
+
+			fs.armed.Store(true)
+			var v any
+			switch call {
+			case "VacuumKV":
+				v = panicOf(func() { _, _ = sess.VacuumKV() })
+			case "VacuumVLOG":
+				v = panicOf(func() { _, _ = sess.VacuumVLOG() })
+			case "makeRoom":
+				v = panicOf(func() { _ = db.makeRoom() })
+			case "Close":
+				_ = sess.Close()
+				v = closesIn(t, db, "its own finishing of the flush failing")
+			}
+			fs.armed.Store(false)
+			if fs.fired.Load() == 0 {
+				t.Fatalf("%v wrote nothing to the block file", call)
+			}
+			if v == nil {
+				t.Fatalf("%v did not panic though the write failed", call)
+			}
+			if !L.tryLockExclusiveForTest() {
+				t.Fatalf("%v panicked (%v) and left a lock held", call, v)
+			}
+			if db.failed.Load() == nil {
+				t.Fatalf("%v panicked (%v) and the database has not stopped", call, v)
+			}
+			if call != "Close" {
+				if _, err := sess.Put("late", val, 0); !errors.Is(err, ErrFailStop) {
+					t.Errorf("Put on a stopped database: %v, want ErrFailStop", err)
+				}
+				_ = sess.Close()
+			}
+			if v := closesIn(t, db, "after "+call+" panicked"); v != nil {
+				t.Errorf("Close after %v panicked: %v", call, v)
+			}
+			failStopCheck(t, inner, dir, keys, val)
+		})
+	}
+}
+
+// A Sync, and a Close, that flush under the exclusive lock (a Sync does
+// with PiggybackGC_on_SyncOrFlush; a Close always) and whose write fails: the database stops,
+// no auto-vacuum is started by the panicking call, the lock is let go,
+// Close returns, and the directory reopens with every key.
+func TestCloseAfterExclusivePanic(t *testing.T) {
+	const keys = 3000
+	val := []byte(strings.Repeat("v", 512))
+	for _, call := range []string{"Sync", "Close"} {
+		t.Run(call, func(t *testing.T) {
+			inner, dir := newTestFS(t)
+			fs := &faultFS{FS: inner, file: "FLEXSPACE.KV.SLOT_BLOCKS"}
+			db, err := OpenFlexDB(dir, &Config{FS: fs, DisableBackgroundFlush: true, PiggybackGC_on_SyncOrFlush: true})
+			panicOn(err)
+			db.AllowReads()
+			sess := db.NewSessionPerGoro()
+			failStopPut(sess, keys, val)
+			fs.armed.Store(true)
+			var v any
+			if call == "Sync" {
+				v = panicOf(func() {
+					if err := sess.Sync(); err != nil {
+						panic(err)
+					}
+				})
+				_ = sess.Close()
+			} else {
+				_ = sess.Close()
+				v = closesIn(t, db, "its own flush failing")
+			}
+			fs.armed.Store(false)
+			if fs.fired.Load() == 0 {
+				t.Skipf("%v wrote nothing to the block file", call)
+			}
+			if v == nil {
+				t.Fatalf("%v reported success though its write failed", call)
+			}
+			t.Logf("%v, its write failing: %v", call, v)
+			if db.failed.Load() == nil {
+				t.Fatalf("%v failed (%v) and the database has not stopped", call, v)
+			}
+			if !db.topMutRW.tryLockExclusiveForTest() {
+				t.Fatalf("%v failed and left a lock held", call)
+			}
+			if v := closesIn(t, db, "after "+call+" failed"); v != nil {
+				t.Errorf("Close after %v failed panicked: %v", call, v)
+			}
+			failStopCheck(t, inner, dir, keys, val)
+		})
+	}
+}
+
+// tryLockExclusiveForTest reports whether flushMu and writeMu are free.
+func (l *dbLocks) tryLockExclusiveForTest() bool {
+	if !l.flushMu.TryLock() {
+		return false
+	}
+	defer l.flushMu.Unlock()
+	if !l.writeMu.TryLock() {
+		return false
+	}
+	l.writeMu.Unlock()
+	return true
+}

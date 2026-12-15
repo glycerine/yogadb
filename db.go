@@ -2442,6 +2442,7 @@ func (db *FlexDB) Close() *Metrics {
 	if db.directoryLock != nil {
 		defer db.directoryLock.Close()
 	}
+	defer db.stopOnPanic()
 	if db.snap != nil || db.restoreID != "" || db.snapshotFault != nil {
 		var forceErr error
 		if db.snap != nil && db.snapshotFault == nil {
@@ -3086,6 +3087,7 @@ func (db *FlexDB) vacuumVLOG() (*VacuumVLOGStats, error) {
 	db.requireReadsAllowed()
 	db.lockMaint()
 	defer db.topMutRW.Unlock()
+	defer db.stopOnPanic()
 	return db.vacuumVLOGXLocked()
 }
 
@@ -3435,6 +3437,7 @@ func (db *FlexDB) vacuumKV() (*VacuumKVStats, error) {
 	db.requireReadsAllowed()
 	db.lockMaint()
 	defer db.topMutRW.Unlock()
+	defer db.stopOnPanic()
 	return db.vacuumKVLocked()
 }
 
@@ -4166,6 +4169,7 @@ func (db *FlexDB) sync() (err error) {
 			db.topMutRW.Unlock()
 		}
 	}()
+	defer db.stopOnPanic()
 	err = db.writeLockHeldSync()
 	return err
 }
@@ -4247,6 +4251,11 @@ func (db *FlexDB) autoVacuumRatioMet(deleted int64) bool {
 // The X suffix indicates the topMutRW write lock is held and the caller
 // has eXclusive access to the db.
 func (db *FlexDB) maybeStartAutoVacuumXLocked() bool {
+	if db.failed.Load() != nil {
+		// Stopped (failStop), perhaps by the panic that this is a
+		// defer of: nothing more is written.
+		return false
+	}
 	if db.snap != nil || db.restoreID != "" || db.snapshotFault != nil || !db.autoVacuumShouldRunLocked() {
 		return false
 	}
@@ -7163,6 +7172,7 @@ func (db *FlexDB) doFlushExclusive() (err error) {
 			db.topMutRW.Unlock()
 		}
 	}()
+	defer db.stopOnPanic()
 
 	if db.closed || db.snapshotFault != nil || db.restoreID != "" {
 		return nil
@@ -7969,6 +7979,7 @@ func (db *FlexDB) AllowReads() {
 	// transition from read-disabled bulk loading into normal readable mode.
 	db.lockMaint()
 	defer db.topMutRW.Unlock()
+	defer db.stopOnPanic()
 
 	if db.allowReads.Load() {
 		return

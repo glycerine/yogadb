@@ -158,6 +158,9 @@ const flushPauseMax = 100 * time.Millisecond
 // FlexSpace directly, and finishes any background flush first. Such an
 // operation then finds the two layers it has always had: one memtable and
 // FlexSpace.
+//
+// It returns with the lock held, or panics with it let go: a caller's
+// defer of the unlock is not in place yet when finishing the flush fails.
 func (db *FlexDB) lockMaint() {
 	db.topMutRW.Lock()
 	if f := db.failed.Load(); f != nil {
@@ -165,6 +168,13 @@ func (db *FlexDB) lockMaint() {
 		db.topMutRW.Unlock()
 		panic(f)
 	}
+	defer func() {
+		if r := recover(); r != nil {
+			db.failStop(r)
+			db.topMutRW.Unlock()
+			panic(r)
+		}
+	}()
 	db.mustDrainFrozenXLocked()
 }
 

@@ -373,6 +373,7 @@ func (db *FlexDB) kickFlush() {
 func (db *FlexDB) makeRoom() error {
 	db.lockMaint()
 	defer db.topMutRW.Unlock()
+	defer db.stopOnPanic()
 	if db.writerNeedsExclusive() {
 		return nil // the exclusive write path deals with these
 	}
