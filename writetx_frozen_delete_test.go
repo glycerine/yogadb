@@ -142,16 +142,18 @@ func writeTxRangeDeleteBelowFrozen(t *testing.T, byView bool,
 	// so did the background flusher on each tick that found nothing to
 	// rotate, which is how TestYogaDBAPI came to this).
 	L := &db.topMutRW
-	var ro *ReadOnlyTx
+	// The View is another goroutine's: a WriteTx inside a View of its own
+	// goroutine is refused (ErrNestedTx).
+	var closeView func()
 	if byView {
-		ro = must(db.sess().BeginView())
+		closeView = holdView(db)
 	} else {
 		L.viewGate.Lock()
 	}
 	letGo := func() {
-		if ro != nil {
-			ro.Close()
-			ro = nil
+		if closeView != nil {
+			closeView()
+			closeView = nil
 		} else if !byView {
 			L.viewGate.Unlock()
 			byView = true // once

@@ -128,7 +128,8 @@ func TestViewGetNotBlockedByWriters(t *testing.T) {
 	_, err = db.sess().Put("m", []byte("mem"), 0)
 	panicOn(err)
 	L := &db.topMutRW
-	panicOn(db.sess().View(func(ro *ReadOnlyTx) error {
+	// ro is read by another goroutine while this one holds the locks.
+	panicOn(db.crossSess().View(func(ro *ReadOnlyTx) error {
 		L.lockFlush()
 		L.sweepR()
 		ks := &db.mt.shards[memShardOf(xxhash.Sum64String("m"))].ks

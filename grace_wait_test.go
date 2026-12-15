@@ -165,7 +165,7 @@ func TestUpdateBeginDoesNotWaitForView(t *testing.T) {
 	}
 	began := make(chan begun, 1)
 	go func() {
-		tx, err := db.sess().BeginUpdate()
+		tx, err := db.crossSess().BeginUpdate() // used by the test's goroutine
 		began <- begun{tx, err}
 	}()
 	// BeginUpdate found no View open, and is flushing the memtable.
@@ -416,7 +416,7 @@ func TestSyncDoesNotWaitForLaterRotation(t *testing.T) {
 			panicOn(db.doFlush())
 			// A View opens, a writer writes, and the flusher rotates
 			// that: its install waits for the View.
-			ro = must(db.sess().BeginView())
+			ro = must(db.crossSess().BeginView()) // closed by the test's goroutine
 			_, err := db.sess().Put("b", []byte("2"), 0)
 			panicOn(err)
 			go func() { flushed <- db.doFlush() }()

@@ -84,9 +84,21 @@ func TestRolledBackMemtableNotReusedUnderView(t *testing.T) {
 	if e := db.mvcc.epoch.Load(); e != 0 {
 		t.Fatalf("epoch %d at open: this test needs a database with no grace period yet", e)
 	}
-	ro := must(db.sess().BeginView())
-	defer ro.Close()
-	held := ro.memv.a
+	// The View is another goroutine's: a WriteTx inside a View of its own
+	// goroutine is refused (ErrNestedTx).
+	opened := make(chan *memtable)
+	read := make(chan struct{})
+	result := make(chan bool)
+	go func() {
+		s := db.NewSessionPerGoro()
+		ro := must(s.BeginView())
+		defer ro.Close()
+		opened <- ro.memv.a
+		<-read
+		_, ok, _, _, _ := ro.Get("k")
+		result <- ok
+	}()
+	held := <-opened
 	for i := 0; i < 2; i++ {
 		tx, err := db.sess().BeginUpdate()
 		panicOn(err)
@@ -100,7 +112,8 @@ func TestRolledBackMemtableNotReusedUnderView(t *testing.T) {
 			t.Fatalf("after Rollback %d the active memtable is the one an open View loaded: emptied and reused under it", i+1)
 		}
 	}
-	if _, ok, _, _, _ := ro.Get("k"); ok {
+	close(read)
+	if <-result {
 		t.Errorf("the View reads k, which was never committed")
 	}
 }

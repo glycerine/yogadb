@@ -10,6 +10,9 @@ import (
 // iterator stack: three allocations (the memtables the View loads, and
 // its list of iterators, live in the transaction).
 func TestViewIterAllocs(t *testing.T) {
+	if SessionDebug {
+		t.Skip("SessionDebug's owner check allocates")
+	}
 	db, err := OpenFlexDB(t.TempDir(), &Config{OmitMemWalFsync: true})
 	panicOn(err)
 	defer db.Close()

@@ -15,6 +15,9 @@ import (
 // return one value. A point Get that misses a full cache must instead
 // search the page bytes in place and materialize only the matching KV.
 func TestGetCacheMissDoesNotDecodeWholePage(t *testing.T) {
+	if SessionDebug {
+		t.Skip("SessionDebug's owner check allocates")
+	}
 	fs, dir := newTestFS(t)
 	db, err := OpenFlexDB(dir, &Config{FS: fs, OmitMemWalFsync: true, CacheMB: 1, DisableBackgroundFlush: true})
 	panicOn(err)

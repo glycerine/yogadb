@@ -100,14 +100,20 @@ func TestUpdateInsideViewRecovers(t *testing.T) {
 	_, err = db.sess().Put("a", []byte("1"), 0)
 	panicOn(err)
 	panicOn(db.sess().View(func(ro *ReadOnlyTx) error {
-		return db.sess().Update(func(rw *WriteTx) error {
-			for _, k := range []string{"k1", "k2", "k3"} {
-				if _, err := rw.Put(k, []byte("v"+k), 0); err != nil {
-					return err
+		// The Update is another goroutine's: inside a View of its own
+		// goroutine it is refused (ErrNestedTx).
+		done := make(chan error, 1)
+		go func() {
+			done <- db.sess().Update(func(rw *WriteTx) error {
+				for _, k := range []string{"k1", "k2", "k3"} {
+					if _, err := rw.Put(k, []byte("v"+k), 0); err != nil {
+						return err
+					}
 				}
-			}
-			return nil
-		})
+				return nil
+			})
+		}()
+		return <-done
 	}))
 	if db.frozen == nil {
 		t.Fatalf("no frozen memtable left beside the transaction")
