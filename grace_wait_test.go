@@ -24,21 +24,38 @@ func waitFrozen(t *testing.T, db *FlexDB) {
 	}
 }
 
-// waitFlushWaiting waits until someone is queued in lockFlush behind a
-// holder of flushMu that keeps it: flushWaiting set, and staying set.
-func waitFlushWaiting(t *testing.T, db *FlexDB) {
+// waitFlushSettled waits until the Sync and the flusher have stopped
+// passing flushMu between them: one holds it in a grace period, waiting
+// for the View, and the other waits in lockFlush. Nobody is counted in
+// flushAwaited, and flushWaiting has not changed for 20ms. It returns
+// flushWaiting.
+//
+// Which of the two holds flushMu, and whether flushWaiting is still set,
+// is decided by a race. The flusher lets flushMu go to the Sync, a
+// counted waiter, and takes it back by lockFlush, setting flushWaiting.
+// The Sync lets it go and at once takes it again by lockFlushAhead. When
+// the Sync wins and clears flushWaiting after the flusher set it, the
+// flusher waits with flushWaiting clear: one flag, cleared by whoever
+// gets flushMu, as ViewGate.tla has it (fwaiting). Waiting for the flag
+// to stay set failed 1 run in 20 ("nobody queued for flushMu").
+func waitFlushSettled(t *testing.T, db *FlexDB) bool {
 	t.Helper()
-	for i, set := 0, 0; set < 20; i++ {
-		if db.topMutRW.flushWaiting.Load() {
-			set++
-		} else {
-			set = 0
-		}
-		if i > 5000 {
-			t.Fatalf("nobody queued for flushMu")
-		}
+	L := &db.topMutRW
+	prev := L.flushWaiting.Load()
+	for i, same := 0, 0; same < 20; i++ {
 		time.Sleep(time.Millisecond)
+		w := L.flushWaiting.Load()
+		if w == prev && L.flushAwaited.Load() == 0 && db.mset.Load().frozen != nil {
+			same++
+		} else {
+			same = 0
+		}
+		prev = w
+		if i > 5000 {
+			t.Fatalf("the Sync and the flusher did not settle")
+		}
 	}
+	return prev
 }
 
 // TestUpdateInsideViewWithSyncWaiting: an Update inside a View begins,
@@ -64,7 +81,9 @@ func TestUpdateInsideViewWithSyncWaiting(t *testing.T) {
 		// period, holding flushMu.
 		waitFrozen(t, db)
 		go func() { synced <- db.Sync() }()
-		waitFlushWaiting(t, db)
+		if !waitFlushSettled(t, db) {
+			t.Logf("flushWaiting clear: the Sync holds flushMu, the flusher waits")
+		}
 		go func() {
 			done <- db.Update(func(rw *WriteTx) error {
 				_, err := rw.Put("k", []byte("v"), 0)
