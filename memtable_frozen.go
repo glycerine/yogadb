@@ -160,6 +160,11 @@ const flushPauseMax = 100 * time.Millisecond
 // FlexSpace.
 func (db *FlexDB) lockMaint() {
 	db.topMutRW.Lock()
+	if f := db.failed.Load(); f != nil {
+		// Stopped (failStop) since this call began: it writes nothing.
+		db.topMutRW.Unlock()
+		panic(f)
+	}
 	db.mustDrainFrozenXLocked()
 }
 

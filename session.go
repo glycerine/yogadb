@@ -198,6 +198,9 @@ func (s *SessionPerGoro) ready() error {
 	if s.closed || s.db.closedA.Load() {
 		return ErrClosed
 	}
+	if f := s.db.failed.Load(); f != nil {
+		return f
+	}
 	return nil
 }
 

@@ -121,6 +121,13 @@ type dbLocks struct {
 	admitted   waker
 	fastOut    waker
 
+	// heldW, heldR: the holder of flushMu has stopped the writers
+	// (flusherStopWriters), has swept the read stripes (sweepR). For
+	// releaseFlushAfterPanic. Only the holder of flushMu sweeps the read
+	// stripes (rule L2) or calls flusherStopWriters, so flushMu guards
+	// both.
+	heldW, heldR bool
+
 	// graceWake is the grace period's waker (mvccState.gw): the flusher
 	// waiting out the readers stops for a View or maintenance operation
 	// that starts waiting for flushMu (awaitFlush; GraceWake.tla, TWake).
@@ -250,6 +257,7 @@ func (l *dbLocks) sweepR() {
 	for i := range l.stripes {
 		l.stripes[i].mu.Lock()
 	}
+	l.heldR = true
 }
 
 // sweepRSawReaders is sweepR for the flusher, which wants to know whether
@@ -264,6 +272,7 @@ func (l *dbLocks) sweepRSawReaders() (readers bool) {
 			l.stripes[i].mu.Lock()
 		}
 	}
+	l.heldR = true
 	return readers
 }
 
@@ -290,6 +299,12 @@ func (l *dbLocks) unsweepR() {
 	// step 3c). Bumped before the stripes go, so a reader that takes one
 	// sees it.
 	l.lowerGen.Add(1)
+	l.releaseR()
+}
+
+// releaseR lets the read stripes go, and nothing more.
+func (l *dbLocks) releaseR() {
+	l.heldR = false
 	for i := range l.stripes {
 		l.stripes[i].mu.Unlock()
 	}
@@ -635,11 +650,39 @@ func (l *dbLocks) yieldFlush() {
 func (l *dbLocks) flusherStopWriters() {
 	l.writeMu.Lock()
 	l.sweepW()
+	l.heldW = true
 }
 
 func (l *dbLocks) flusherResumeWriters() {
+	l.heldW = false
 	l.unsweepW()
 	l.writeMu.Unlock()
+}
+
+// releaseFlushAfterPanic is for the holder of flushMu whose work has
+// panicked, before the panic goes on: it lets go flushMu and whatever it
+// took as its holder, the read stripes and the writers. A panic that
+// left them locked would leave everyone who came after waiting for
+// locks that nobody holds: Close first of all.
+//
+// It runs none of the hooks that publish what the holder did
+// (beforeUnsweepR, beforeWritersResume): the holder did not finish it.
+// The database has failed by then (FlexDB.failStop), and whoever gets
+// these locks next looks at that before anything else.
+func (l *dbLocks) releaseFlushAfterPanic() {
+	if l.heldR {
+		l.releaseR()
+	}
+	if l.heldW {
+		l.heldW = false
+		for i := range l.wstripes {
+			l.wstripes[i].mu.Unlock()
+		}
+		l.wsweepPending.Store(false)
+		l.wsweepGate.Unlock()
+		l.writeMu.Unlock()
+	}
+	l.flushMu.Unlock()
 }
 
 // RLock and RUnlock are the shared lock the code took before the new

@@ -1631,7 +1631,10 @@ type FlexDB struct {
 	closed     bool // idempotent Close.
 	// closedA is set as Close begins: sessions refuse new calls with
 	// ErrClosed from then on.
-	closedA                       atomic.Bool
+	closedA atomic.Bool
+	// failed is set once, when the database has stopped after a failure
+	// inside it (failStop). From then on it writes nothing.
+	failed                        atomic.Pointer[FailStopError]
 	directoryLock                 io.Closer
 	snapshotLifetime              sync.Mutex // serializes Close with an End building outside topMutRW
 	snap                          *activeSnapshot
@@ -2408,6 +2411,25 @@ func (db *FlexDB) Close() *Metrics {
 	}
 	// After the chunks they were given, so none reads a closed VLOG.
 	db.stopVLOGReaders()
+
+	if db.failed.Load() != nil {
+		// The database stopped after a failure inside it (failStop):
+		// what is on the disk is what a restart recovers from, and
+		// nothing more is written over it. Only the files are closed.
+		// The lock is taken with no flush first (lockMaint would
+		// finish the one that failed).
+		db.topMutRW.Lock()
+		defer db.topMutRW.Unlock()
+		if db.closed {
+			return nil
+		}
+		db.closed = true
+		if db.directoryLock != nil {
+			defer db.directoryLock.Close()
+		}
+		_ = db.closeEngineFiles()
+		return nil
+	}
 
 	db.lockMaint()
 	const x = true
@@ -6874,6 +6896,13 @@ func (db *FlexDB) safeDoFlush() {
 		}()
 	}
 	if err := db.doFlush(); err != nil {
+		if db.failed.Load() != nil {
+			// The database has stopped (failStop), in a goroutine of
+			// its caller, who has the panic that says why and may
+			// have recovered it, to close. The flusher has nothing
+			// more to do, and does not bring the process down.
+			return
+		}
 		panicf("flushWorker: doFlush: %v", err)
 	}
 }
@@ -6945,12 +6974,34 @@ func (db *FlexDB) doFlush() (err error) {
 // each time flushMu was let go to a waiter and taken back: if it says so,
 // nothing more is flushed. A Sync flushes so until its own writes are in
 // FlexSpace, and not the memtable rotated after that.
+//
+// A panic in it (a write to the disk that failed) stops the database
+// (failStop) and lets go what it holds before it goes on to the caller.
 func (db *FlexDB) doFlushHeld(stop func() bool) (err error) {
 	L := &db.topMutRW
+	mine := true // this goroutine holds flushMu
+	unlock := func() {
+		mine = false
+		L.unlockFlush()
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			db.failStop(r)
+			if mine {
+				L.releaseFlushAfterPanic()
+			}
+			panic(r)
+		}
+	}()
 
 flush:
+	if f := db.failed.Load(); f != nil {
+		// Stopped, by a flush that failed: nothing more is written.
+		unlock()
+		return f
+	}
 	if stop != nil && stop() {
-		L.unlockFlush()
+		unlock()
 		return nil
 	}
 	if db.frozen == nil {
@@ -6964,7 +7015,7 @@ flush:
 			// flusher does not take it: Lock waits for the open Views.
 			idle := db.flushExclusiveIdle()
 			L.flusherResumeWriters()
-			L.unlockFlush()
+			unlock()
 			if idle {
 				return nil
 			}
@@ -6979,7 +7030,7 @@ flush:
 		}
 		L.flusherResumeWriters()
 		if err != nil {
-			L.unlockFlush()
+			unlock()
 			return fmt.Errorf("doFlush rotate: %w", err)
 		}
 	}
@@ -7014,7 +7065,7 @@ flush:
 		L.unsweepR()
 		db.ff.finishDeferred() // with the readers going
 		if err != nil {
-			L.unlockFlush()
+			unlock()
 			return fmt.Errorf("doFlush flush memtable: %w", err)
 		}
 		if done {
@@ -7049,7 +7100,7 @@ flush:
 		}
 	}
 	if err := db.finishFrozenFlush(); err != nil {
-		L.unlockFlush()
+		unlock()
 		return fmt.Errorf("doFlush: %w", err)
 	}
 	if db.cfg.PiggybackGC_on_SyncOrFlush {
@@ -7057,7 +7108,7 @@ flush:
 		db.maybePiggybackGC()
 		L.unsweepR()
 	}
-	L.unlockFlush()
+	unlock()
 	db.maybeKickAutoVacuum()
 	return nil
 }
