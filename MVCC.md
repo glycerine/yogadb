@@ -425,7 +425,8 @@ give the exact count as `Len` did: they stop the writers for it.
 
 1. Stop the writers: `writeMu`, write-stripe sweep. Every reservation is
    now clear.
-2. Fsync the outgoing MEMWAL (W2, unchanged).
+2. Fsync the outgoing MEMWAL (W2), unless nothing was written to it
+   since its last fsync.
 3. **Publish the watermark:** `visible = max(visible, hlc.Load())`.
 4. **Publish the version:** `cur.Store({active: new, frozen: old.frozen +
    old.active})`.

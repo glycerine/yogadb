@@ -304,8 +304,13 @@ Durability rules:
 
 - **W1.** One MEMWAL file per generation: `FLEXDB.MEMWAL` for the active
   one, `FLEXDB.MEMWAL.FROZEN` for the frozen one.
-- **W2.** Rotation fsyncs the outgoing MEMWAL before the swap. So a frozen
-  memtable's MEMWAL is always completely durable.
+- **W2.** The outgoing MEMWAL is completely durable before the swap: the
+  rotation fsyncs it, unless nothing was written to it since its last
+  fsync (a write transaction's commit, say, has just synced it). So a
+  frozen memtable's MEMWAL is always completely durable. The new
+  memtable takes the file retired at the rotation before, whose header
+  of a new generation was written and fsynced when it was retired; it
+  is used as it is, with no write and no fsync (`logAdoptGeneration`).
 - **W3.** A generation's MEMWAL is deleted only after a lower-layer sync
   that includes every one of its entries.
 - **W4.** Recovery replays the frozen MEMWAL, then the active one.

@@ -229,9 +229,12 @@ func (tx *WriteTx) commitShared() error {
 		return fmt.Errorf("flexdb: write transaction commit: %w", err)
 	}
 	if !tx.db.cfg.OmitMemWalFsync {
+		mark := mt.walMark()
 		if err := mt.memWalFD.Sync(); err != nil {
 			return fmt.Errorf("flexdb: write transaction commit sync: %w", err)
 		}
+		mt.walSyncedTo(mark)
+		atomic.AddInt64(&tx.db.MemWALFsyncs, 1)
 	}
 	return nil
 }
@@ -253,6 +256,7 @@ func (tx *WriteTx) rollbackShared() error {
 	} else {
 		nm.memWalFD = old.memWalFD
 	}
+	nm.walWrote() // another file to nm: nothing is known of it yet
 	nm.beforeWALWrite = db.flushVLOGBuf
 	nm.memWalBytesWritten = &db.MemWALBytesWritten
 	nm.memWalFsyncs = &db.MemWALFsyncs

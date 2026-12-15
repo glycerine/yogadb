@@ -61,7 +61,16 @@ type memtable struct {
 	// carries and starts from. Set only while no writer runs.
 	memWalTS   uint64
 	memWalSeed atomic.Uint32
-	vtypArena  []byte
+	// Whether everything written to the MEMWAL file is durable:
+	// walWrites counts the writes to it (and each time another file is
+	// put in its place), walSyncedAt is walWrites+1 as it was read
+	// before the last fsync that succeeded. Equal to walWrites+1 now:
+	// nothing was written since that fsync began (walIsSynced). A
+	// rotation then has no fsync to do (rule W2). Zero, as a new
+	// memtable has them, says not synced.
+	walWrites   atomic.Uint64
+	walSyncedAt atomic.Uint64
+	vtypArena   []byte
 
 	memWalMut sync.Mutex
 	size      atomic.Int64 // approximate bytes in this memtable
@@ -432,6 +441,20 @@ func appendMsgpackByteSlice(dst []byte, b []byte) []byte {
 	return append(dst, b...)
 }
 
+// walWrote notes a write to the MEMWAL file, before it is made.
+func (m *memtable) walWrote() { m.walWrites.Add(1) }
+
+// walMark is taken before an fsync of the MEMWAL file and given to
+// walSyncedTo when it has succeeded: a write that came in meanwhile, which
+// the fsync may not cover, leaves the file not synced.
+func (m *memtable) walMark() uint64 { return m.walWrites.Load() + 1 }
+
+func (m *memtable) walSyncedTo(mark uint64) { m.walSyncedAt.Store(mark) }
+
+// walIsSynced reports whether everything written to the MEMWAL file is
+// durable: no write since its last fsync began.
+func (m *memtable) walIsSynced() bool { return m.walSyncedAt.Load() == m.walWrites.Load()+1 }
+
 func (m *memtable) logFlushLocked() error {
 	if len(m.memWalBuf) == 0 {
 		return nil
@@ -441,6 +464,7 @@ func (m *memtable) logFlushLocked() error {
 			return fmt.Errorf("memtable WAL pre-write hook: %w", err)
 		}
 	}
+	m.walWrote()
 	nw, err := m.memWalFD.WriteAt(m.memWalBuf, m.memWalWriteOffset)
 	if err != nil {
 		return fmt.Errorf("memtable WAL write offset=%d len=%d: %w", m.memWalWriteOffset, len(m.memWalBuf), err)
@@ -469,9 +493,11 @@ func (m *memtable) logSyncLocked() error {
 	if err := m.logFlushLocked(); err != nil {
 		return err
 	}
+	mark := m.walMark()
 	if err := m.memWalFD.SyncData(); err != nil {
 		return fmt.Errorf("memtable WAL sync: %w", err)
 	}
+	m.walSyncedTo(mark)
 	if m.memWalFsyncs != nil {
 		atomic.AddInt64(m.memWalFsyncs, 1)
 	}
@@ -521,6 +547,32 @@ func appendMemWalCRCFrame(dst, payload []byte, seed uint32) []byte {
 	return appendMsgpackByteSlice(dst, c[:])
 }
 
+// logAdoptGeneration makes the generation whose header the MEMWAL file
+// already has this memtable's, and writes nothing: for the file retired
+// at the last rotation (recycleFrozenMemWAL), which was given the header
+// of a new generation, with tree version 0, and synced then, and which
+// nothing has written to since. None of the records in it is of that
+// generation: recovery replays none of them, and the records to come
+// overwrite them in place. It reports false, and changes nothing, if the
+// header is not whole or its tree version is not 0.
+func (m *memtable) logAdoptGeneration() (bool, error) {
+	var buf [memWalHeaderSize]byte
+	n, err := m.memWalFD.ReadAt(buf[:], 0)
+	if err != nil && err != io.EOF {
+		return false, fmt.Errorf("memtable WAL read header to adopt: %w", err)
+	}
+	if n != memWalHeaderSize || !memWalHeaderValid(buf[:]) || binary.LittleEndian.Uint64(buf[8:16]) != 0 {
+		return false, nil
+	}
+	ts := binary.BigEndian.Uint64(buf[:8])
+	m.memWalWriteOffset = memWalHeaderSize
+	m.memWalBuf = m.memWalBuf[:0]
+	m.memWalTS = ts
+	m.memWalSeed.Store(memWalSeedOf(ts))
+	m.walSyncedTo(m.walMark())
+	return true, nil
+}
+
 // logTruncateWithVersion empties the MEMWAL file and starts a new
 // generation in it (logStartGeneration). Opening and closing the database
 // do this, and so does a checkpoint for a snapshot, whose files must be
@@ -550,6 +602,7 @@ func (m *memtable) logRestartSyncWithVersion(timestamp, treeVersion uint64) erro
 // The timestamp is made larger than the file's last one, so no record
 // already in the file belongs to the new generation.
 func (m *memtable) logStartGeneration(timestamp, treeVersion uint64, truncate bool) error {
+	m.walWrote()
 	if truncate {
 		if err := m.memWalFD.Truncate(0); err != nil {
 			return fmt.Errorf("memtable WAL truncate: %w", err)
@@ -588,9 +641,11 @@ func (m *memtable) logTruncateSyncWithVersion(timestamp, treeVersion uint64) err
 
 // logSyncHeader makes a new generation's header durable.
 func (m *memtable) logSyncHeader() error {
+	mark := m.walMark()
 	if err := m.memWalFD.SyncData(); err != nil {
 		return fmt.Errorf("memtable WAL sync truncated header: %w", err)
 	}
+	m.walSyncedTo(mark)
 	if m.memWalFsyncs != nil {
 		atomic.AddInt64(m.memWalFsyncs, 1)
 	}
@@ -634,6 +689,7 @@ func (m *memtable) markInlineReplay() error {
 	}
 	clear(header[8:16])
 	binary.LittleEndian.PutUint32(header[16:], crc32.Checksum(header[:16], crc32cTable))
+	m.walWrote()
 	if err := writeAtFull(m.memWalFD, header[:], 0, "inline MEMWAL replay boundary"); err != nil {
 		return err
 	}

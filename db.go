@@ -7210,9 +7210,11 @@ func (db *FlexDB) flushWholeXLocked() error {
 	if err := db.mt.logFlush(); err != nil {
 		return fmt.Errorf("doFlush flush memwal: %w", err)
 	}
+	mark := db.mt.walMark()
 	if err := db.mt.memWalFD.Sync(); err != nil {
 		return fmt.Errorf("doFlush sync memwal: %w", err)
 	}
+	db.mt.walSyncedTo(mark)
 	atomic.AddInt64(&db.MemWALFsyncs, 1)
 
 	// Flush memtable to FlexSpace

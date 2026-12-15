@@ -211,14 +211,20 @@ func (db *FlexDB) rotatePrepare() (*memtable, error) {
 
 	// Rule W2: the outgoing MEMWAL is completely durable before any write
 	// goes to the next one. Otherwise a crash could keep a later write and
-	// lose an earlier one.
+	// lose an earlier one. It is already, with no fsync to do, if nothing
+	// was written to it since its last one: a WriteTx's commit syncs it,
+	// and the Sync or the next WriteTx's begin that follows rotates it.
 	if err := old.logFlush(); err != nil {
 		return nil, fmt.Errorf("flush memwal: %w", err)
 	}
-	if err := old.memWalFD.Sync(); err != nil {
-		return nil, fmt.Errorf("sync memwal: %w", err)
+	if !old.walIsSynced() {
+		mark := old.walMark()
+		if err := old.memWalFD.Sync(); err != nil {
+			return nil, fmt.Errorf("sync memwal: %w", err)
+		}
+		old.walSyncedTo(mark)
+		atomic.AddInt64(&db.MemWALFsyncs, 1)
 	}
-	atomic.AddInt64(&db.MemWALFsyncs, 1)
 
 	walPath := filepath.Join(db.Path, memWalName)
 	frozenPath := filepath.Join(db.Path, memWalFrozenName)
@@ -252,15 +258,26 @@ func (db *FlexDB) rotatePrepare() (*memtable, error) {
 	} else {
 		nm.memWalFD = fd
 	}
+	nm.walWrote() // another file: nothing is known of it yet
 	nm.beforeWALWrite = db.flushVLOGBuf
 	nm.memWalBytesWritten = &db.MemWALBytesWritten
 	nm.memWalFsyncs = &db.MemWALFsyncs
-	// The new generation's timestamp must be later than the file's own,
-	// which is later than any record in it.
+	// A recycled file has the header of a new generation already,
+	// written and synced when it was retired, tree version 0, and no
+	// record of that generation: it is used as it is, with no write and
+	// no fsync here (logAdoptGeneration).
+	//
+	// Otherwise a new generation is started in it. Its timestamp must be
+	// later than the file's own, which is later than any record in it.
 	nm.memWalTS = 0
+	adopted := false
 	if recycled {
-		if nm.memWalTS, err = nm.logTimestamp(); err != nil {
+		if adopted, err = nm.logAdoptGeneration(); err != nil {
 			err = fmt.Errorf("read recycled memwal header: %w", err)
+		} else if !adopted {
+			if nm.memWalTS, err = nm.logTimestamp(); err != nil {
+				err = fmt.Errorf("read recycled memwal header: %w", err)
+			}
 		}
 	}
 
@@ -268,7 +285,7 @@ func (db *FlexDB) rotatePrepare() (*memtable, error) {
 	// FlexSpace checkpoints taken while it fills (the frozen memtable's
 	// flush ends with one) do not contain its entries.
 	ts := uint64(time.Now().UnixNano())
-	if err == nil {
+	if err == nil && !adopted {
 		err = nm.logRestartSyncWithVersion(ts, 0)
 	}
 	if err == nil {

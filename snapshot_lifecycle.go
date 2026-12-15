@@ -188,6 +188,7 @@ func (db *FlexDB) bindSnapshotFiles(readOnly, closeOld bool) error {
 			err = errors.Join(err, old.Close())
 		}
 	}
+	db.mt.walWrote() // another MEMWAL file: nothing is known of it yet
 	db.vlog.startMapping(db.vlog.fd)
 	if err != nil {
 		db.snapshotFault = err
@@ -528,6 +529,7 @@ func (db *FlexDB) reloadInstalled(st snapshotState, next *FlexDB) error {
 	db.mt.snapshot = nil
 	db.mt.clearData(true)
 	db.mt.memWalFD = next.mt.memWalFD
+	db.mt.walWrote() // another file: nothing is known of it yet
 	db.mt.memWalTS = next.mt.memWalTS
 	db.mt.memWalSeed.Store(next.mt.memWalSeed.Load())
 	db.mt.memWalWriteOffset = memWalHeaderSize
