@@ -42,7 +42,10 @@ const (
 // Batch submits a set of writes all together at once
 // for load efficiency and/or atomic change to the database.
 type Batch struct {
-	db   *FlexDB
+	db *FlexDB
+	// ses is the session that made the batch (nil for an internal
+	// caller): Commit checks it.
+	ses  *SessionPerGoro
 	puts []*KV
 	err  error
 }
@@ -154,9 +157,9 @@ func (s *Batch) CommitGetMetrics(doFsync bool) (HLCInterval, *Metrics, error) {
 func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCInterval, metrics *Metrics, err error) {
 	db := s.db
 
-	db.topMutRW.Lock()
-	defer db.topMutRW.Unlock()
-
+	// A batch that recorded an error returns it, and is emptied, before
+	// it takes any lock: inside a View, the lock would wait for that
+	// View for ever (yogadb's D-4).
 	if s.err != nil {
 		err := s.err
 		s.puts = nil
@@ -170,6 +173,29 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 			return HLCInterval{}, nil, err
 		}
 	}
+
+	if ses := s.ses; ses != nil {
+		op := "Batch.Commit"
+		if wantMetrics {
+			op = "Batch.CommitGetMetrics"
+		}
+		if err := ses.ready(); err != nil {
+			return HLCInterval{}, nil, err
+		}
+		// A batch is not part of an open WriteTx.
+		if ses.inMerge() || ses.tx() != nil || (wantMetrics && ses.holds()) {
+			return HLCInterval{}, nil, ses.nested(op)
+		}
+	}
+	// Every ramflextree batch takes topMutRW.Lock, which waits for the
+	// session's own Views (in yogadb, only one made while a snapshot is
+	// active does).
+	if err := s.ses.mayWaitForViews("Batch.Commit"); err != nil {
+		return HLCInterval{}, nil, err
+	}
+
+	db.topMutRW.Lock()
+	defer db.topMutRW.Unlock()
 
 	if len(s.puts) == 0 {
 		if wantMetrics {
@@ -589,6 +615,9 @@ type FlexDB struct {
 	hlc HLC // hybrid logical clock for timestamping every KV
 
 	closed bool // idempotent Close.
+	// closedA is set as Close begins: sessions refuse new calls with
+	// ErrClosed from then on.
+	closedA atomic.Bool
 
 	Path string
 	cfg  Config
@@ -680,9 +709,13 @@ func (db *FlexDB) writeLockHeldKeyState(key string) keyState {
 }
 
 // lenExact is the body of SessionPerGoro.LenExact and LenApprox:
-// in memory the live-key counters are always exact.
-func (db *FlexDB) lenExact() int64 {
+// in memory the live-key counters are always exact. s is the calling
+// session, or nil; if it holds topMutRW already, no lock is taken.
+func (db *FlexDB) lenExact(s *SessionPerGoro) int64 {
 	db.requireReadsAllowed()
+	if s.lockHeld() {
+		return db.liveKeys
+	}
 	db.topMutRW.RLock()
 	v := db.liveKeys
 	db.topMutRW.RUnlock()
@@ -690,9 +723,13 @@ func (db *FlexDB) lenExact() int64 {
 }
 
 // lenBigSmallExact is the body of SessionPerGoro.LenBigSmallExact and
-// LenApproxBigSmall: in memory the counters are always exact.
-func (db *FlexDB) lenBigSmallExact() (big int64, small int64) {
+// LenApproxBigSmall: in memory the counters are always exact. s is as
+// for lenExact.
+func (db *FlexDB) lenBigSmallExact(s *SessionPerGoro) (big int64, small int64) {
 	db.requireReadsAllowed()
+	if s.lockHeld() {
+		return db.liveBigKeys, db.liveSmallKeys
+	}
 	db.topMutRW.RLock()
 	big = db.liveBigKeys
 	small = db.liveSmallKeys
@@ -820,6 +857,8 @@ func OpenFlexDB(path string, pCfg *Config) (*FlexDB, error) {
 // Close shuts down the FlexDB, flushing any remaining memtable data
 // to the in-memory FlexSpace.
 func (db *FlexDB) Close() *Metrics {
+	sessionDebugCheckClose(db) // before anything changes: it may panic
+	db.closedA.Store(true)
 	db.topMutRW.Lock()
 	defer db.topMutRW.Unlock()
 	if db.closed {
@@ -965,10 +1004,13 @@ func (db *FlexDB) writeLockHeldFinalMetrics(kvFoot, vlogFoot int64) *Metrics {
 	return m
 }
 
-// cumulativeMetrics is the body of SessionPerGoro.CumulativeMetrics.
-func (db *FlexDB) cumulativeMetrics() *Metrics {
-	db.topMutRW.RLock()
-	defer db.topMutRW.RUnlock()
+// cumulativeMetrics is the body of SessionPerGoro.CumulativeMetrics. s
+// is the calling session, or nil; if it holds a View, no lock is taken.
+func (db *FlexDB) cumulativeMetrics(s *SessionPerGoro) *Metrics {
+	if !s.lockHeld() {
+		db.topMutRW.RLock()
+		defer db.topMutRW.RUnlock()
+	}
 
 	m := &Metrics{}
 	m.KV128BytesWritten = atomic.LoadInt64(&db.ff.KV128BytesWritten)
@@ -1336,8 +1378,13 @@ func recoverIterIOErr(errp *error) {
 }
 
 // put is the body of SessionPerGoro.Put.
-func (db *FlexDB) put(key string, value []byte, vtyp uint64) (HLC, error) {
+// s is the calling session, or nil: a write inside its View would wait
+// for that View, and returns ErrNestedTx.
+func (db *FlexDB) put(s *SessionPerGoro, key string, value []byte, vtyp uint64) (HLC, error) {
 	db.requireReadsAllowed()
+	if err := s.mayWaitForViews("Put"); err != nil {
+		return 0, err
+	}
 	db.topMutRW.Lock()
 	defer db.topMutRW.Unlock()
 	return db.writeLockHeldPut(key, value, vtyp, false)
@@ -1504,10 +1551,17 @@ func findBuildKV(it *Iter) *KV {
 }
 
 // find is the body of SessionPerGoro.Find.
-func (db *FlexDB) find(smod SearchModifier, key string) (kvc *KVcloser, exact bool, err error) {
+// s is the calling session, or nil. A session's Find shares the read
+// lock of the session's Views (opFind), taking it if none is open.
+func (db *FlexDB) find(s *SessionPerGoro, smod SearchModifier, key string) (kvc *KVcloser, exact bool, err error) {
 	db.requireReadsAllowed()
-	db.topMutRW.RLock()
-	defer db.topMutRW.RUnlock()
+	if s == nil {
+		db.topMutRW.RLock()
+		defer db.topMutRW.RUnlock()
+	} else {
+		s.viewPush(opFind)
+		defer s.viewPop(opFind)
+	}
 	defer recoverIterIOErr(&err)
 
 	it := &Iter{db: db}
@@ -1656,16 +1710,19 @@ func (db *FlexDB) findBuildKVZeroCopy(key string) (*KVcloser, error) {
 }
 
 // getKV is the body of SessionPerGoro.GetKV.
-func (db *FlexDB) getKV(key string) (kv *KVcloser, err error) {
-	kv, _, err = db.find(Exact, key)
+func (db *FlexDB) getKV(s *SessionPerGoro, key string) (kv *KVcloser, err error) {
+	kv, _, err = db.find(s, Exact, key)
 	return
 }
 
 // get is the body of SessionPerGoro.Get.
-func (db *FlexDB) get(key string) (value []byte, found bool, vtyp uint64, hlc HLC, err error) {
+// s is the calling session, or nil; if it holds a View, no lock is taken.
+func (db *FlexDB) get(s *SessionPerGoro, key string) (value []byte, found bool, vtyp uint64, hlc HLC, err error) {
 	db.requireReadsAllowed()
-	db.topMutRW.RLock()
-	defer db.topMutRW.RUnlock()
+	if !s.lockHeld() {
+		db.topMutRW.RLock()
+		defer db.topMutRW.RUnlock()
+	}
 	defer recoverIterIOErr(&err)
 	return db.someLockHeldGet(key)
 }
@@ -1701,8 +1758,11 @@ func (db *FlexDB) someLockHeldGet(key string) (val []byte, found bool, vtyp uint
 }
 
 // delete is the body of SessionPerGoro.Delete.
-func (db *FlexDB) delete(key string) error {
+func (db *FlexDB) delete(s *SessionPerGoro, key string) error {
 	db.requireReadsAllowed()
+	if err := s.mayWaitForViews("Delete"); err != nil {
+		return err
+	}
 	db.topMutRW.Lock()
 	defer db.topMutRW.Unlock()
 	_, err := db.writeLockHeldPut(key, nil, 0, true)
@@ -2225,8 +2285,13 @@ func deleteRangeDedup(kvs []KV) []KV {
 }
 
 // merge is the body of SessionPerGoro.Merge.
-func (db *FlexDB) merge(key string, fn func(oldVal []byte, exists bool, oldVtyp uint64) (newVal []byte, write bool, doDelete bool, newVtyp uint64)) error {
+// The lock is released by defer, so a callback that panics, and is
+// recovered by the caller, does not keep it (yogadb's D-7).
+func (db *FlexDB) merge(s *SessionPerGoro, key string, fn func(oldVal []byte, exists bool, oldVtyp uint64) (newVal []byte, write bool, doDelete bool, newVtyp uint64)) error {
 	db.requireReadsAllowed()
+	if err := s.mayWaitForViews("Merge"); err != nil {
+		return err
+	}
 	db.topMutRW.Lock()
 	defer db.topMutRW.Unlock()
 	return db.writeLockHeldMerge(key, fn)

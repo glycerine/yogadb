@@ -105,6 +105,9 @@ func iterIOPanic(err error) { panic(iterIOErr{err}) }
 
 type Iter struct {
 	db *FlexDB
+	// ses is the session of the transaction the iterator belongs to:
+	// in debug mode its methods check the calling goroutine.
+	ses *SessionPerGoro
 
 	// pKV points to the current key-value pair. It may point directly into
 	// cache memory, so user-facing accessors must not write through it.
@@ -1297,6 +1300,7 @@ func (db *FlexDB) mergedSeekLE(target string, strict bool) (kv *KV, found bool) 
 
 // Seek positions the iterator at the first key >= target.
 func (it *Iter) Seek(target string) {
+	it.ses.checkOwner() // debug mode; not in Next and Prev, the hot path
 	if it.closed {
 		return
 	}
@@ -1348,11 +1352,13 @@ func (it *Iter) seekLE(target string, strict bool) {
 
 // SeekFirst positions the iterator at the first key.
 func (it *Iter) SeekFirst() {
+	it.ses.checkOwner() // debug mode; not in Next and Prev, the hot path
 	it.Seek("")
 }
 
 // SeekLast positions the iterator at the last key.
 func (it *Iter) SeekLast() {
+	it.ses.checkOwner() // debug mode; not in Next and Prev, the hot path
 	if it.closed {
 		return
 	}
@@ -1632,6 +1638,7 @@ func (it *Iter) Prev() {
 // Close marks the iterator as closed and releases cursor state.
 // The transaction manages lock lifetime, not the iterator.
 func (it *Iter) Close() {
+	it.ses.checkOwner() // debug mode; not in Next and Prev, the hot path
 	if it.closed {
 		return
 	}

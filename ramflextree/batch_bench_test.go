@@ -187,7 +187,7 @@ func BenchmarkYogaDB_BigRandomRWBatch(b *testing.B) {
 				ourRate := float64(int64(elap)) / float64(totalOps)
 				b.StopTimer()
 
-				m := db.sess().MetricsSinceOpen()
+				m := must(db.sess().MetricsSinceOpen())
 
 				rateName := "our_GET_ns/op"
 				if write == 1 {
@@ -232,7 +232,7 @@ func BenchmarkYogaDB_Put(b *testing.B) {
 
 	db.sess().Sync()
 
-	m := db.sess().MetricsSinceOpen()
+	m := must(db.sess().MetricsSinceOpen())
 
 	b.ReportMetric(float64(logicalBytes), "logical_bytes")
 	b.ReportMetric(m.WriteAmp, "yoga_write_amp")
@@ -286,7 +286,7 @@ func BenchmarkYogaDB_Batch(b *testing.B) {
 
 			db.sess().Sync()
 
-			m := db.sess().MetricsSinceOpen()
+			m := must(db.sess().MetricsSinceOpen())
 
 			b.ReportMetric(float64(logicalBytes), "logical_bytes")
 			b.ReportMetric(float64(batchSize), "batch_size")

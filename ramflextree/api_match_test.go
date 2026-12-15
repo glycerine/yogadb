@@ -17,11 +17,11 @@ import (
 
 type yogaSessionAPI interface {
 	BeginUpdate() (*WriteTx, error)
-	BeginView() *ReadOnlyTx
-	CheckIntegrity() []IntegrityError
+	BeginView() (*ReadOnlyTx, error)
+	CheckIntegrity() ([]IntegrityError, error)
 	Clear(includeLarge bool) (allGone bool, err error)
 	Close() error
-	CumulativeMetrics() *Metrics
+	CumulativeMetrics() (*Metrics, error)
 	Delete(key string) error
 	DeleteRange(includeLarge bool, begKey, endKey string, begInclusive, endInclusive bool) (n int64, allGone bool, err error)
 	FetchLarge(kv *KV) (val []byte, vtyp uint64, hlc HLC, err error)
@@ -30,10 +30,10 @@ type yogaSessionAPI interface {
 	GetKV(key string) (kv *KVcloser, err error)
 	LenApprox() int64
 	LenApproxBigSmall() (big int64, small int64)
-	LenBigSmallExact() (big int64, small int64)
-	LenExact() int64
+	LenBigSmallExact() (big int64, small int64, err error)
+	LenExact() (int64, error)
 	Merge(key string, fn func(oldVal []byte, exists bool, oldVtyp uint64) (newVal []byte, write bool, doDelete bool, newVtyp uint64)) (err error)
-	MetricsSinceOpen() *Metrics
+	MetricsSinceOpen() (*Metrics, error)
 	NewBatch() (b *Batch)
 	Put(key string, value []byte, vtyp uint64) (hlc HLC, err error)
 	Sync() (err error)
@@ -140,6 +140,11 @@ var (
 
 	// yogadb's error for a WriteTx used after Commit or Rollback.
 	_ error = ErrWriteTxClosed
+	// yogadb's session errors and debug switch.
+	_ error = ErrNestedTx
+	_ error = ErrTxClosed
+	_ error = ErrClosed
+	_ bool  = SessionDebug
 )
 
 // ====================== helpers ======================
@@ -231,7 +236,7 @@ func apiPopulate(t *testing.T, db *FlexDB, n int, synced bool) {
 
 func apiCheckIntegrity(t *testing.T, db *FlexDB) {
 	t.Helper()
-	if errs := db.sess().CheckIntegrity(); len(errs) > 0 {
+	if errs := must(db.sess().CheckIntegrity()); len(errs) > 0 {
 		t.Fatalf("CheckIntegrity: %v", errs)
 	}
 }
@@ -773,10 +778,10 @@ func TestLenExactEqualsApprox(t *testing.T) {
 	s := db.sess()
 	check := func(want int64) {
 		t.Helper()
-		if s.LenExact() != want || s.LenApprox() != want {
-			t.Fatalf("LenExact=%d LenApprox=%d want %d", s.LenExact(), s.LenApprox(), want)
+		if must(s.LenExact()) != want || s.LenApprox() != want {
+			t.Fatalf("LenExact=%d LenApprox=%d want %d", must(s.LenExact()), s.LenApprox(), want)
 		}
-		b1, s1 := s.LenBigSmallExact()
+		b1, s1 := must2(s.LenBigSmallExact())
 		b2, s2 := s.LenApproxBigSmall()
 		if b1 != 0 || b2 != 0 || s1 != want || s2 != want {
 			t.Fatalf("BigSmall exact (%d,%d) approx (%d,%d) want (0,%d)", b1, s1, b2, s2, want)
@@ -876,8 +881,8 @@ func TestBatchSetBytesViewOwned(t *testing.T) {
 			t.Fatalf("Get %q: (%q,%v,%d,%v,%v) want %+v", k, v, found, vtyp, h, err, w)
 		}
 	}
-	if s.LenExact() != 4 {
-		t.Fatalf("LenExact %d", s.LenExact())
+	if must(s.LenExact()) != 4 {
+		t.Fatalf("LenExact %d", must(s.LenExact()))
 	}
 
 	// Errors: empty and oversize keys are reported, and the batch's
@@ -982,8 +987,8 @@ func TestDeleteRangeOpenBounds(t *testing.T) {
 			t.Fatal("begKey > endKey: no error")
 		}
 		_, allGone, err = s.DeleteRange(true, "", "", true, true)
-		if err != nil || !allGone || s.LenExact() != 0 {
-			t.Fatalf("all: allGone=%v err=%v len=%d", allGone, err, s.LenExact())
+		if err != nil || !allGone || must(s.LenExact()) != 0 {
+			t.Fatalf("all: allGone=%v err=%v len=%d", allGone, err, must(s.LenExact()))
 		}
 	}
 }

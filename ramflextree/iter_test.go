@@ -584,7 +584,7 @@ func TestFlexDB_HLC_DedupByHLC(t *testing.T) {
 // mustCheckIntegrity runs CheckIntegrity and fails the test if any errors are found.
 func mustCheckIntegrity(t *testing.T, db *FlexDB) {
 	t.Helper()
-	errs := db.sess().CheckIntegrity()
+	errs := must(db.sess().CheckIntegrity())
 	if len(errs) > 0 {
 		for _, e := range errs {
 			t.Errorf("integrity error: %v", e)
