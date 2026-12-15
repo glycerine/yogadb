@@ -179,7 +179,7 @@ func (m *memtable) putBatchX(puts []KV, x bool) []memPutResult {
 		res = make([]memPutResult, n)
 	}
 	res = res[:n]
-	if m.kind != MemtableKeyStable || (x && n < memBatchParallelPuts) {
+	if x && n < memBatchParallelPuts {
 		for i, kv := range puts {
 			res[i].old, res[i].replaced = m.put(kv, x)
 		}

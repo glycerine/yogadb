@@ -65,7 +65,7 @@ func TestPutReturnsWhileViewOpen(t *testing.T) {
 // the same rows; every Batch is seen whole or not at all; and every write
 // that returned before the View began is seen (or a newer one).
 func TestViewScanUnderWriters(t *testing.T) {
-	db, err := OpenFlexDB(t.TempDir(), &Config{OmitMemWalFsync: true, MemtableKind: MemtableKeyStable})
+	db, err := OpenFlexDB(t.TempDir(), &Config{OmitMemWalFsync: true})
 	panicOn(err)
 	defer db.Close()
 	db.AllowReads()

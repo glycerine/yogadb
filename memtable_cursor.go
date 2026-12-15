@@ -39,7 +39,7 @@ func (c *memCursor) seek(m *memtable, target string, strict, x bool, S HLC) {
 	if m == nil || m.empty.Load() {
 		return
 	}
-	if m.snapshot == nil && m.kind == MemtableKeyStable {
+	if m.snapshot == nil {
 		ord := m.ensureOrdered(x)
 		w, found := ordSearch(ord, target)
 		if strict && found {

@@ -23,9 +23,8 @@ func (db *FlexDB) sharedTxOK() bool {
 
 // sharedSyncOK reports whether Sync may run with readers going on.
 func (db *FlexDB) sharedSyncOK() bool {
-	return !db.topMutRW.viewStopsWriters &&
-		db.allowReads.Load() && !db.closed && db.snap == nil && db.restoreID == "" &&
-		db.snapshotFault == nil && db.cfg.MemtableKind == MemtableKeyStable
+	return db.allowReads.Load() && !db.closed && db.snap == nil && db.restoreID == "" &&
+		db.snapshotFault == nil
 }
 
 // beginSharedTx starts a shared WriteTx, or returns nil if the state needs
@@ -228,7 +227,7 @@ func (tx *WriteTx) rollbackShared() error {
 	old := db.mt
 	nm := db.takeSpare()
 	if nm == nil {
-		nm = newMemtableWithKind(old.memWalFD, db.cfg.MemtableKind)
+		nm = newMemtable(old.memWalFD)
 		nm.setMV(&db.mvcc)
 		nm.deferredOut = &db.autoVacuumDeferred
 	} else {

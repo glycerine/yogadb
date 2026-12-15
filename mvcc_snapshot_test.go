@@ -126,7 +126,7 @@ func chainLen(db *FlexDB, key string) int {
 // key overwritten again and again keeps only the versions of the last
 // gaps, and writes spaced wider than that keep a version or two.
 func TestFloorFollowsWritesWithoutReaders(t *testing.T) {
-	db, err := OpenFlexDB(t.TempDir(), &Config{OmitMemWalFsync: true, MemtableKind: MemtableKeyStable})
+	db, err := OpenFlexDB(t.TempDir(), &Config{OmitMemWalFsync: true})
 	panicOn(err)
 	defer db.Close()
 	db.AllowReads()
@@ -157,7 +157,7 @@ func TestFloorFollowsWritesWithoutReaders(t *testing.T) {
 // for a key never goes back, and a key written before it began is always
 // found.
 func TestGetsRacingOverwritesNeverGoBack(t *testing.T) {
-	db, err := OpenFlexDB(t.TempDir(), &Config{OmitMemWalFsync: true, MemtableKind: MemtableKeyStable})
+	db, err := OpenFlexDB(t.TempDir(), &Config{OmitMemWalFsync: true})
 	panicOn(err)
 	defer db.Close()
 	db.AllowReads()
@@ -227,7 +227,7 @@ func TestGetsRacingOverwritesNeverGoBack(t *testing.T) {
 // TestFloorFollowsBatches: Batch commits, which stop the writers rather
 // than end through endWrite, move the floor too.
 func TestFloorFollowsBatches(t *testing.T) {
-	db, err := OpenFlexDB(t.TempDir(), &Config{OmitMemWalFsync: true, MemtableKind: MemtableKeyStable})
+	db, err := OpenFlexDB(t.TempDir(), &Config{OmitMemWalFsync: true})
 	panicOn(err)
 	defer db.Close()
 	db.AllowReads()

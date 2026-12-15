@@ -1023,16 +1023,14 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 // commit that way: it reports whether it did. It cannot when the commit
 // needs the database to itself: an inline flush (the batch does not fit
 // the memtable), the bulk initial load, a snapshot, auto-vacuum, a
-// database closed or faulted, metrics, or a memtable that keeps one
-// version of a key (wormhole). But while a View is open a batch that does
+// database closed or faulted, or metrics. But while a View is open a batch that does
 // not fit is not flushed inline, as that would wait for the View, perhaps
 // the caller's own: it commits past the target, and the flusher is asked
 // for room; at the hard cap it fails with ErrMemoryFull (as beginWrite).
 func (s *Batch) lockShared(wantMetrics bool) (bool, uint32, error) {
 	db := s.db
 	l := &db.topMutRW
-	if wantMetrics || l.viewStopsWriters || !db.allowReads.Load() ||
-		s.err != nil {
+	if wantMetrics || !db.allowReads.Load() || s.err != nil {
 		return false, 0, nil
 	}
 	size := int64(0)
@@ -1471,41 +1469,6 @@ func dupBytes(b []byte) []byte {
 // note: DisableVLOG bool is not supported any longer. This options was
 // removed from the Config.
 
-// MemtableKind selects the in-memory table used for post-AllowReads writes.
-// Initial read-disabled bulk loading continues to use the bulk ingest builder
-// and is unaffected by this setting.
-type MemtableKind int
-
-const (
-	// the 0 will be the default:
-
-	// MemtableKeyStable uses the keyStable ordered table.
-	MemtableKeyStable MemtableKind = 0
-
-	// MemtableWormhole uses the wormhole ordered table.
-	//
-	// For tightly mixed reads and writes instead of batches of writes
-	// and batches of reads, wormhole will likely be better. But
-	// most other workloads, the keyStable will be faster.
-	// See the top of keystable.go for benchmark summary.
-	MemtableWormhole MemtableKind = 1
-)
-
-func (k MemtableKind) valid() bool {
-	return k == MemtableWormhole || k == MemtableKeyStable
-}
-
-func (k MemtableKind) String() string {
-	switch k {
-	case MemtableWormhole:
-		return "wormhole"
-	case MemtableKeyStable:
-		return "keystable"
-	default:
-		return fmt.Sprintf("unknown(%d)", int(k))
-	}
-}
-
 // Config allows configuration of a FlexDB.
 type Config struct {
 	CacheMB uint64 // default 32 (for 32 MB)
@@ -1578,11 +1541,6 @@ type Config struct {
 	// wakes up to flush the memtable. If zero or negative, the default is 5s.
 	// DisableBackgroundFlush still disables the worker entirely.
 	BackgroundFlushInterval time.Duration
-
-	// MemtableKind selects the in-memory table used for ordinary writes after
-	// AllowReads. The zero value is MemtableWormhole. Set MemtableKeyStable
-	// to compare against the older keyStable implementation.
-	MemtableKind MemtableKind
 
 	// PaddedSplits controls whether treeInsertAnchor pads both split
 	// halves to slottedPageMaxSize. Default false uses tight encoding,
@@ -2163,9 +2121,6 @@ func OpenFlexDB(path string, pCfg *Config) (*FlexDB, error) {
 	if cfg.BackgroundFlushInterval <= 0 {
 		cfg.BackgroundFlushInterval = defaultBackgroundFlushInterval
 	}
-	if !cfg.MemtableKind.valid() {
-		return nil, fmt.Errorf("flexdb: invalid Config.MemtableKind %d", cfg.MemtableKind)
-	}
 	if cfg.LowBlockUtilizationPct <= 0 || cfg.LowBlockUtilizationPct > 1 {
 		cfg.LowBlockUtilizationPct = 0.50
 	}
@@ -2175,7 +2130,6 @@ func OpenFlexDB(path string, pCfg *Config) (*FlexDB, error) {
 	if cfg.AutoVacuumPct > 0 && cfg.AutoVacuumDeletedAboveKB <= 0 {
 		cfg.AutoVacuumDeletedAboveKB = 100 * 1024
 	}
-	//vv("using cfg.MemtableKind = %s", cfg.MemtableKind)
 	//vv("using cfg.LowBlockUtilizationPct = %v", cfg.LowBlockUtilizationPct)
 
 	// Resolve VFS: explicit FS > NoDisk > RealVFS.
@@ -2285,7 +2239,6 @@ func openFlexEngine(path string, cfg Config, fs vfs.FS, passive bool) (*FlexDB, 
 		flushHalt:    idem.NewHalterNamed("flushWorker-orig"),
 	}
 	db.topMutRW.init()
-	db.topMutRW.viewStopsWriters = cfg.MemtableKind == MemtableWormhole
 	db.wscratch = make([]writeScratch, len(db.topMutRW.wstripes))
 	db.mvcc.init(len(db.topMutRW.wstripes), db.topMutRW.stripes)
 	db.topMutRW.onWritersStopped = func() {
@@ -2324,7 +2277,7 @@ func openFlexEngine(path string, cfg Config, fs vfs.FS, passive bool) (*FlexDB, 
 	for i := range db.cache.partitions {
 		db.cache.partitions[i].db = db
 	}
-	db.mt = newMemtableWithKind(walFD, cfg.MemtableKind)
+	db.mt = newMemtable(walFD)
 	db.mt.setMV(&db.mvcc)
 	db.mt.deferredOut = &db.autoVacuumDeferred
 	db.autoVacuumNextDeferred.Store(autoVacuumDeferredStep)
@@ -4859,102 +4812,13 @@ func (db *FlexDB) Find(smod SearchModifier, key string) (kvc *KVcloser, exact bo
 	}
 	// An ordered search is a View's (MVCC.md, section 8.1): it reads at a
 	// snapshot with no read stripe, the writers and the flusher running.
-	if !db.topMutRW.viewStopsWriters {
-		defer recoverIterIOErr(&err)
-		tx := db.BeginView()
-		defer tx.Close()
-		kvc, exact, err = tx.Find(smod, key)
-		if kvc != nil {
-			kvc.lockHeld = false // the View is closed when kvc is used
-		}
-		return
-	}
-	// With the wormhole memtable, which keeps one version of a key, it
-	// stops the writers instead.
-	const x = false
-	S := hlcLatest
-	if db.topMutRW.viewStopsWriters {
-		w := db.topMutRW.lockStopWriters()
-		defer db.topMutRW.unlockStopWriters(w)
-	} else {
-		stripe := db.topMutRW.lockRead()
-		defer db.topMutRW.unlockRead(stripe)
-		e := db.mvcc.register(stripe)
-		defer db.mvcc.unregister(stripe, e)
-		S = db.visibleHLC()
-		db.topMutRW.stripes[stripe].vis.Store(int64(S))
-	}
 	defer recoverIterIOErr(&err)
-	if db.snapshotFault != nil {
-		return nil, false, db.snapshotFault
+	tx := db.BeginView()
+	defer tx.Close()
+	kvc, exact, err = tx.Find(smod, key)
+	if kvc != nil {
+		kvc.lockHeld = false // the View is closed when kvc is used
 	}
-
-	it := &Iter{db: db, S: S}
-	lazyLarge := (smod&LAZY_LARGE != 0)
-	lazySmall := (smod&LAZY_SMALL != 0)
-	skipValues := (smod&SKIP_VALUES != 0)
-	if lazyLarge || skipValues {
-		it.lazyLarge = true
-		smod &^= LAZY_LARGE
-	}
-	if skipValues {
-		it.skipValues = true
-		smod &^= SKIP_VALUES
-	}
-	smod &^= LAZY_SMALL // strip LAZY_SMALL before passing to findSeekIter
-
-	var found bool
-	found, exact = findSeekIter(it, smod, key)
-	if found {
-		zc := findBuildKV(it)
-		resultKey := strings.Clone(zc.Key)
-		vtyp := zc.Vtyp()
-		valueFromCache := it.valueNeedsCopy
-
-		// Release iterator state early - we have what we need.
-		it.releaseIterState()
-
-		if skipValues {
-			kvc = &KVcloser{KV: KV{Key: resultKey, Hlc: zc.Hlc}, db: db, Vtyp: vtyp}
-			return
-		}
-
-		// LAZY_SMALL path: try zero-copy via cache pinning.
-		// Only works for inline values from FlexSpace (not memtable).
-		if lazySmall && valueFromCache && !zc.HasVPtr() && len(zc.Value) > 0 {
-			kvc, err = db.findBuildKVZeroCopy(resultKey)
-			if err != nil {
-				return
-			}
-			if kvc != nil {
-				kvc.Key = resultKey
-				kvc.Vtyp = vtyp
-				return
-			}
-			// Fallback: key was in memtable or edge case. Copy below.
-		}
-
-		// Standard path: copy inline value, auto-fetch large value.
-		owned := KV{Vptr: zc.Vptr, Hlc: zc.Hlc}
-		owned.Key = resultKey
-		if !zc.HasVPtr() && zc.Value != nil {
-			owned.Value = append([]byte{}, zc.Value...)
-		}
-		kvc = &KVcloser{KV: owned, db: db, Vtyp: vtyp}
-
-		// Auto-fetch large value unless LAZY_LARGE was requested
-		if !lazyLarge && kvc.HasVPtr() {
-			val, _, _, fetchErr := db.resolveVPtr(kvc.KV, x)
-			if fetchErr != nil {
-				kvc = nil
-				err = fetchErr
-			} else {
-				kvc.Value = val
-			}
-		}
-		return
-	}
-	it.releaseIterState()
 	return
 }
 

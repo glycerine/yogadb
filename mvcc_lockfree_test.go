@@ -16,7 +16,7 @@ import (
 // (MVCC.md, step 4), so it finishes while a writer holds the sub-table
 // lock of its key, on the fast path and on the snapshot path alike.
 func TestGetDoesNotTakeSubTableLock(t *testing.T) {
-	db, err := OpenFlexDB(t.TempDir(), &Config{OmitMemWalFsync: true, MemtableKind: MemtableKeyStable})
+	db, err := OpenFlexDB(t.TempDir(), &Config{OmitMemWalFsync: true})
 	panicOn(err)
 	defer db.Close()
 	db.AllowReads()
@@ -63,7 +63,7 @@ func TestGetDoesNotTakeSubTableLock(t *testing.T) {
 // Every value a Get returns is whole and its key's. Run it with -race
 // too.
 func TestLockFreeGetsRaceOverwrites(t *testing.T) {
-	db, err := OpenFlexDB(t.TempDir(), &Config{OmitMemWalFsync: true, MemtableKind: MemtableKeyStable})
+	db, err := OpenFlexDB(t.TempDir(), &Config{OmitMemWalFsync: true})
 	panicOn(err)
 	defer db.Close()
 	db.AllowReads()

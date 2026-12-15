@@ -548,95 +548,91 @@ func TestSnapshotFailuresAndInstallRecovery(t *testing.T) {
 }
 
 func TestSnapshotOrderedOverlay(t *testing.T) {
-	for _, kind := range []MemtableKind{MemtableWormhole, MemtableKeyStable} {
-		t.Run(kind.String(), func(t *testing.T) {
-			fs := vfs.NewCrashableMem()
-			cfg := &Config{FS: fs, MemtableKind: kind, CacheMB: 1, BackgroundFlushInterval: time.Millisecond, OmitMemWalFsync: true, OmitFlexSpaceOpsRedoLog: true}
-			src, e := OpenFlexDB("source", cfg)
-			snapRequire(t, e)
-			defer src.Close()
-			if _, e = src.BeginSnapshot(); e == nil {
-				t.Fatal("accepted Begin before AllowReads")
-			}
-			src.AllowReads()
-			key := func(i int) string { return fmt.Sprintf("k%04d", i) }
-			for i := 0; i < 150; i += 2 {
-				snapPutTest(t, src, key(i), []byte("old"), 1)
-			}
-			s, e := src.BeginSnapshot()
-			snapRequire(t, e)
-			snapCopyTest(t, fs, s, "/remote")
-			b := src.NewBatch()
-			for i := 0; i < 150; i++ {
-				j := (i * 47) % 150
-				snapRequire(t, b.Set(key(j), []byte("new"), uint64(j)))
-			}
-			if _, e = b.Commit(true); e == nil {
-				t.Fatal("accepted forced batch with OmitMemWalFsync")
-			}
-			_, e = b.Commit(false)
-			snapRequire(t, e)
-			for i := 0; i < 150; i += 7 {
-				snapRequire(t, src.Delete(key(i)))
-			}
-			snapRequire(t, src.Sync())
-			check := func(db *FlexDB) {
-				snapRequire(t, db.View(func(tx *ReadOnlyTx) error {
-					it := tx.NewIter()
-					defer it.Close()
-					for _, rev := range []bool{false, true} {
-						step, idx := 1, 0
-						if rev {
-							step, idx = -1, 149
-							it.SeekLast()
-						} else {
-							it.SeekFirst()
-						}
-						for ; idx >= 0 && idx < 150; idx += step {
-							if idx%7 == 0 {
-								continue
-							}
-							if !it.Valid() || it.Key() != key(idx) {
-								return fmt.Errorf("reverse=%t expected %s, got %s", rev, key(idx), it.Key())
-							}
-							if rev {
-								it.Prev()
-							} else {
-								it.Next()
-							}
-						}
-						if it.Valid() {
-							return errors.New("extra iterator result")
-						}
-					}
-					return nil
-				}))
-				for i := 0; i < 150; i++ {
-					if i%7 == 0 {
-						snapAssert(t, db, key(i), nil, 0, 0)
-					} else {
-						snapAssert(t, db, key(i), []byte("new"), uint64(i), 0)
-					}
-				}
-			}
-			check(src)
-			for _, f := range s.Files {
-				a, e := fileDigest(fs, f.AbsPath)
-				snapRequire(t, e)
-				b, e := fileDigest(fs, fs.PathJoin("/remote", filepath.Base(f.AbsPath)))
-				snapRequire(t, e)
-				if a != b {
-					t.Fatal("background writes changed", f.AbsPath)
-				}
-			}
-			p, e := src.EndSnapshot()
-			snapRequire(t, e)
-			recv := snapOpen(t, fs, "remote")
-			snapRequire(t, recv.InjestSnapshotWAL(p))
-			check(src)
-			check(recv)
-		})
+	fs := vfs.NewCrashableMem()
+	cfg := &Config{FS: fs, CacheMB: 1, BackgroundFlushInterval: time.Millisecond, OmitMemWalFsync: true, OmitFlexSpaceOpsRedoLog: true}
+	src, e := OpenFlexDB("source", cfg)
+	snapRequire(t, e)
+	defer src.Close()
+	if _, e = src.BeginSnapshot(); e == nil {
+		t.Fatal("accepted Begin before AllowReads")
 	}
+	src.AllowReads()
+	key := func(i int) string { return fmt.Sprintf("k%04d", i) }
+	for i := 0; i < 150; i += 2 {
+		snapPutTest(t, src, key(i), []byte("old"), 1)
+	}
+	s, e := src.BeginSnapshot()
+	snapRequire(t, e)
+	snapCopyTest(t, fs, s, "/remote")
+	b := src.NewBatch()
+	for i := 0; i < 150; i++ {
+		j := (i * 47) % 150
+		snapRequire(t, b.Set(key(j), []byte("new"), uint64(j)))
+	}
+	if _, e = b.Commit(true); e == nil {
+		t.Fatal("accepted forced batch with OmitMemWalFsync")
+	}
+	_, e = b.Commit(false)
+	snapRequire(t, e)
+	for i := 0; i < 150; i += 7 {
+		snapRequire(t, src.Delete(key(i)))
+	}
+	snapRequire(t, src.Sync())
+	check := func(db *FlexDB) {
+		snapRequire(t, db.View(func(tx *ReadOnlyTx) error {
+			it := tx.NewIter()
+			defer it.Close()
+			for _, rev := range []bool{false, true} {
+				step, idx := 1, 0
+				if rev {
+					step, idx = -1, 149
+					it.SeekLast()
+				} else {
+					it.SeekFirst()
+				}
+				for ; idx >= 0 && idx < 150; idx += step {
+					if idx%7 == 0 {
+						continue
+					}
+					if !it.Valid() || it.Key() != key(idx) {
+						return fmt.Errorf("reverse=%t expected %s, got %s", rev, key(idx), it.Key())
+					}
+					if rev {
+						it.Prev()
+					} else {
+						it.Next()
+					}
+				}
+				if it.Valid() {
+					return errors.New("extra iterator result")
+				}
+			}
+			return nil
+		}))
+		for i := 0; i < 150; i++ {
+			if i%7 == 0 {
+				snapAssert(t, db, key(i), nil, 0, 0)
+			} else {
+				snapAssert(t, db, key(i), []byte("new"), uint64(i), 0)
+			}
+		}
+	}
+	check(src)
+	for _, f := range s.Files {
+		a, e := fileDigest(fs, f.AbsPath)
+		snapRequire(t, e)
+		b, e := fileDigest(fs, fs.PathJoin("/remote", filepath.Base(f.AbsPath)))
+		snapRequire(t, e)
+		if a != b {
+			t.Fatal("background writes changed", f.AbsPath)
+		}
+	}
+	p, e := src.EndSnapshot()
+	snapRequire(t, e)
+	recv := snapOpen(t, fs, "remote")
+	snapRequire(t, recv.InjestSnapshotWAL(p))
+	check(src)
+	check(recv)
 }
 
 func TestSnapshotAbsolutePathsAfterChdir(t *testing.T) {

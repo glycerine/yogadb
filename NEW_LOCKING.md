@@ -486,9 +486,6 @@ of one sub-table do not share. E is bounded by the alternation of section
   is evaluated, and the lock handed to the vacuum, by an exclusive holder.
 - A full active memtable is flushed inline under the maintenance lock. The
   design has the writer wait for the flusher instead.
-- The wormhole memtable's insert is not safe for more than one writer, so
-  its writers take turns on one mutex in place of `shardMu`. Its readers
-  are not affected.
 - A chunk of the flush is made of groups: the memtable entries of one
   interval of the lower layer, at most 256 of them (`flushGroupMax`; a
   whole interval of 2,000 keys takes a millisecond or two). The 500

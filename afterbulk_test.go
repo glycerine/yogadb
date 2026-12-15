@@ -44,11 +44,7 @@ func Test_Writes_Occuring_After_Bulk_Load_YogaDB(t *testing.T) {
 	// flushes while trying to measure performance.
 	cfg := &Config{
 		DisableBackgroundFlush: true,
-
-		//MemtableKind: MemtableKeyStable,
-		MemtableKind: MemtableWormhole, // wormhole is the default.
 	}
-	vv("using cfg.MemtableKind = %s", cfg.MemtableKind)
 
 	db, err := OpenFlexDB(dir, cfg)
 	panicOn(err)
@@ -215,11 +211,7 @@ func Test_Replacement_After_Bulk_Load_YogaDB(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &Config{
 		DisableBackgroundFlush: true,
-
-		//MemtableKind: MemtableKeyStable,
-		MemtableKind: MemtableWormhole, // wormhole is the default.
 	}
-	vv("using cfg.MemtableKind = %s", cfg.MemtableKind)
 
 	db, err := OpenFlexDB(dir, cfg)
 	panicOn(err)

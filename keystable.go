@@ -13,19 +13,11 @@ import (
 	"github.com/cespare/xxhash/v2"
 )
 
-// keyStable and wormhole are our two choices for YogaDB's memtable.
+// keyStable is YogaDB's memtable.
 // A memtable accumulates key/value pairs in memory before being flushed
 // and cleared during the persistence to WAL and disk.
 //
-// Currently our wormhole has 2x better performance on frequently
-// mixed and interleaved reads and writes, but our keyStable is
-// better with batches of writes and the batches of reads;
-// as well as point sets (Puts). YogaDB currently optimizes for
-// batches of writes and batches of reads, so keyStable is the
-// default. The wormhole can be used instead by setting a Config
-// option at startup if need be.
-//
-// compare:
+// compared with the (no longer used) wormhole:
 // go test -v -run=xxx -bench BenchmarkWormhole_Mixed_ReadsWrites   67.8 ns/op      23 B/op ; 2x faster
 // go test -v -run=xxx -bench BenchmarkKeyStable_Mixed_ReadsWrites   148.1 ns/op     128 B/op
 //

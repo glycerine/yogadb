@@ -83,7 +83,7 @@ func (tx *txBase) newIter(x bool) *Iter {
 	if tx.iters == nil {
 		tx.iters = tx.iters0[:0]
 	}
-	it.lease = tx.mem != nil && !tx.db.topMutRW.viewStopsWriters
+	it.lease = tx.mem != nil
 	it.fc.lf = it.lease
 	tx.iters = append(tx.iters, it)
 	return it
@@ -114,7 +114,7 @@ func (tx *txBase) closeAll() {
 func (tx *txBase) findZeroCopy(key string) (*KVcloser, error) {
 	db := tx.db
 	L := &db.topMutRW
-	if tx.mem == nil || L.viewStopsWriters {
+	if tx.mem == nil {
 		return db.findBuildKVZeroCopy(key)
 	}
 	db.stripeReads.Add(1)
@@ -124,8 +124,8 @@ func (tx *txBase) findZeroCopy(key string) (*KVcloser, error) {
 }
 
 // txFind implements Find for both WriteTx and ReadOnlyTx. The caller is a
-// WriteTx, or a View: one that stops the writers and the flusher, or one
-// that reads at a snapshot with no lock (tx.mem set).
+// WriteTx, or a View, which reads at a snapshot with no lock (tx.mem
+// set).
 func txFind(tx *txBase, smod SearchModifier, key string, x bool) (kvc *KVcloser, exact bool, err error) {
 	it := tx.newIter(x)
 	lazyLarge := (smod&LAZY_LARGE != 0)
@@ -858,9 +858,6 @@ func (roTx *ReadOnlyTx) FindIt(smod SearchModifier, key string) (kvc *KVcloser, 
 // values it reads from disk; for inline values it returns kv.Value directly.
 func (roTx *ReadOnlyTx) FetchLarge(kv *KV) (val []byte, vtyp uint64, hlc HLC, err error) {
 	const x = false
-	if roTx.mem == nil { // the View stops the writers (wormhole memtable)
-		return roTx.db.lockHeldFetchLarge(kv, x)
-	}
 	if kv == nil {
 		return nil, 0, 0, fmt.Errorf("flexdb: FetchLarge called with nil KV")
 	}
@@ -916,12 +913,10 @@ func (roTx *ReadOnlyTx) LenBigSmallExact() (big, small int64) {
 // this View), and the flusher's installs with a read stripe.
 func (roTx *ReadOnlyTx) liveCounts() (live, big, small int64) {
 	l := &roTx.db.topMutRW
-	if !l.viewStopsWriters {
-		l.flusherStopWriters()
-		defer l.flusherResumeWriters()
-		i := l.lockRead()
-		defer l.unlockRead(i)
-	}
+	l.flusherStopWriters()
+	defer l.flusherResumeWriters()
+	i := l.lockRead()
+	defer l.unlockRead(i)
 	return roTx.db.liveCounts()
 }
 
@@ -1143,12 +1138,9 @@ func (db *FlexDB) beginWriteTxLocked(managedByUpdate bool) (*WriteTx, error) {
 }
 
 // View runs fn inside a read-only transaction. The read lock
-// (topMutRW.RLock()) is held for the duration of fn. With the default
-// memtable the View reads at a snapshot: writers, point reads and the
-// flush worker go on, and only a maintenance operation waits for it to
-// return. With a memtable that keeps one version of a key
-// (MemtableWormhole) it stops the writers and the flush worker, as before
-// MVCC.
+// (topMutRW.RLock()) is held for the duration of fn. The View reads at a
+// snapshot: writers, point reads and the flush worker go on, and only a
+// maintenance operation waits for it to return.
 //
 // Do NOT open a View inside fn and wait for it. A maintenance operation
 // that asks for the database meanwhile (a vacuum, a merge, a snapshot's

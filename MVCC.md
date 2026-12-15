@@ -30,8 +30,7 @@ The opposite direction is allowed and documented: a long-running reader
 can delay the flush of the memtables frozen after it started (section 4.6),
 and if memory then runs out, writers wait (section 9).
 
-All locking is `sync.Mutex` and `sync/atomic`. No `sync.RWMutex` (only the
-optional wormhole memtable, ported code, still has one inside; section 11).
+All locking is `sync.Mutex` and `sync/atomic`. No `sync.RWMutex`.
 
 ## 2. What changes
 
@@ -57,6 +56,19 @@ stripes, `sweepGate`, `sweepPending`, `gateWaiters` and rule R1, and the
 flusher's yield and pause machinery (`flushWaiting`, `flushAwaited`,
 `flushAdmits`, `flushWake`): nothing that waits for the flusher is a reader
 any more.
+
+This list is the target design, not the code as built. All of it is
+still in `locks.go` and still in use (status in section 13): Views pass
+`viewTurn` and count themselves under `viewMu` to take and release
+`viewGate`; a Get takes a read stripe for an interval moved since its
+last publish, and the stripe also carries the reader counters of 3.4;
+the flusher and maintenance still sweep the read stripes; and Sync,
+WriteTx and maintenance still take `flushMu` from the flusher through
+`flushWaiting`, `flushAwaited`, `flushAdmits` and `flushWake`. (The
+wormhole memtable, and with it the pre-MVCC View path that stopped the
+writers, `viewStopsWriters`, and rule T1 for writers, is gone.) The
+removal waits on step 7 (the maintenance gate), which
+needs Tier 2 (step 8, 8.1 part 3).
 
 Kept, now for writers only: `writeMu`, the write stripes with `wsweepGate`
 and `wsweepPending`, `shardMu[64]`, `flushMu` (flusher against
@@ -341,8 +353,8 @@ in the sense of the model: a long `applying` phase over many keys.
    that began after this (`reuse_safe`), so a View that loaded it keeps
    reading it intact.
 
-States that need the database to itself (snapshots, auto-vacuum, the
-wormhole memtable, a database before AllowReads) keep the exclusive path.
+States that need the database to itself (snapshots, auto-vacuum, a
+database before AllowReads) keep the exclusive path.
 Optimistic or serializable snapshot transactions are possible later; they
 are not needed to keep writers from blocking readers.
 
@@ -964,9 +976,6 @@ installed and dropped, and maintenance finishes (section 12).
   did: inside a View, `LenExact` waits for a WriteTx in progress.
 - `Close` waits for registered readers; a leaked iterator makes it wait
   for ever (as `sync.WaitGroup` would). Use `CloseWithTimeout` if needed.
-- The wormhole memtable (optional) is not multi-version. Under MVCC it
-  keeps today's locking, so it does not get the guarantee. Making it
-  multi-version is separate work.
 
 ## 12. Formal verification
 
@@ -1228,7 +1237,8 @@ latency while a flush installs.
    includes `flushMu` and the read stripes, so it waits for open Views and
    Finds; the ordered index's in-place appends on that path rely on it.
    The wormhole memtable keeps one version of a key, so with it a View and
-   an ordered Find still stop the writers (`viewStopsWriters`).
+   an ordered Find still stop the writers (`viewStopsWriters`). (Since
+   removed, with the wormhole memtable.)
 
    Tests (`mvcc_view_test.go`), red first: a Put returns while a View is
    open, and the View does not see it; a scan under concurrent writers
@@ -1273,6 +1283,7 @@ latency while a flush installs.
      and kept every new View out until that WriteTx ended. Now they take
      it only where the view group stops the writers (the wormhole
      memtable): `holdsTurnWaiting`, `TestViewOpensWhileWritersWait`.
+     With the wormhole memtable removed, they never take it.
      Both are in `formal/tla/ViewGate.tla`.
    - *The flusher's grace period* (4.7, G2). After a rotation, before it
      installs the frozen memtable, the flusher flips the epoch and waits
@@ -1665,7 +1676,6 @@ Reverting is per step: each is a commit, or a few, on `mvcc`.
 - An exact count at a View's snapshot, with no wait. `LenApprox`
   estimates with no lock; `LenExact` still stops the writers. A
   snapshot count needs C1 to C4 redone with versions. (Ordered Find
-  already reads at a View's snapshot with the default memtable; only the
-  wormhole memtable stops the writers for it.)
+  already reads at a View's snapshot.)
 - Range tombstones would turn `DeleteRange` and `Clear` into writes and
   take them out of the maintenance class.

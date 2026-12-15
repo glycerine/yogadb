@@ -169,154 +169,150 @@ func frozenRotateAndInstallSome(t *testing.T, db *FlexDB, nGroups int) {
 }
 
 func TestFrozen_ReadsAndCountsDuringChunkedFlush(t *testing.T) {
-	for _, kind := range []MemtableKind{MemtableKeyStable, MemtableWormhole} {
-		t.Run(kind.String(), func(t *testing.T) {
-			dir := "test_frozen_reads_" + kind.String()
-			fs := vfs.NewCrashableMem()
-			panicOn(fs.MkdirAll(dir, 0755))
-			cfg := func(f vfs.FS) *Config {
-				return &Config{FS: f, DisableBackgroundFlush: true, MemtableKind: kind}
-			}
-			db, err := OpenFlexDB(dir, cfg(fs))
-			if err != nil {
-				t.Fatalf("OpenFlexDB: %v", err)
-			}
-			db.AllowReads()
-			model := frozenModel{}
-			var all []string
-			key := func(prefix string, i int) string { return fmt.Sprintf("%s%05d", prefix, i) }
-
-			// Generation 0, synced into FlexSpace.
-			const n = 3000
-			for i := 0; i < n; i++ {
-				k := key("k", i)
-				all = append(all, k)
-				if i%10 == 0 {
-					frozenPut(t, db, model, k, frozenBigValue("g0", i))
-				} else {
-					frozenPut(t, db, model, k, fmt.Sprintf("g0-%d", i))
-				}
-			}
-			if err := db.Sync(); err != nil {
-				t.Fatal(err)
-			}
-			frozenVerify(t, db, model, all, "generation 0 synced")
-
-			// Generation 1: overwrites, deletes and new keys. It becomes
-			// the frozen memtable.
-			for i := 0; i < n; i++ {
-				k := key("k", i)
-				switch {
-				case i%7 == 0:
-					frozenDel(t, db, model, k)
-				case i%2 == 0:
-					frozenPut(t, db, model, k, fmt.Sprintf("g1-%d", i))
-				case i%15 == 1:
-					frozenPut(t, db, model, k, frozenBigValue("g1", i))
-				}
-			}
-			for i := 0; i < n/2; i++ {
-				k := key("n", i)
-				all = append(all, k)
-				frozenPut(t, db, model, k, fmt.Sprintf("g1new-%d", i))
-			}
-			frozenVerify(t, db, model, all, "generation 1 active")
-
-			frozenRotateAndInstallSome(t, db, 3)
-			if db.frozen == nil || !db.mt.empty.Load() {
-				t.Fatalf("expected a frozen memtable and an empty active one")
-			}
-			frozenVerify(t, db, model, all, "generation 1 frozen, part installed")
-
-			// Generation 2, written over a part-installed frozen memtable:
-			// keys that are in the frozen memtable (installed or not),
-			// keys only in FlexSpace, deleted keys, and new keys.
-			for i := 0; i < n; i++ {
-				k := key("k", i)
-				switch {
-				case i%5 == 0:
-					frozenDel(t, db, model, k)
-				case i%3 == 0:
-					frozenPut(t, db, model, k, fmt.Sprintf("g2-%d", i))
-				case i%7 == 0:
-					frozenPut(t, db, model, k, frozenBigValue("g2", i)) // resurrect
-				}
-			}
-			for i := 0; i < n/2; i += 3 {
-				frozenDel(t, db, model, key("n", i))
-			}
-			for i := 0; i < n/3; i++ {
-				k := key("m", i)
-				all = append(all, k)
-				frozenPut(t, db, model, k, fmt.Sprintf("g2new-%d", i))
-			}
-			frozenVerify(t, db, model, all, "generation 2 active over part-installed frozen")
-
-			frozenRotateAndInstallSome(t, db, 5)
-			frozenVerify(t, db, model, all, "more of the frozen memtable installed")
-
-			// Crash here, with the active MEMWAL made durable: recovery
-			// must replay the frozen generation and then the active one.
-			if err := db.mt.logSync(); err != nil {
-				t.Fatal(err)
-			}
-			if !fileExists(fs, dir+"/"+memWalFrozenName) {
-				t.Fatalf("no %s during the flush", memWalFrozenName)
-			}
-			crashed := fs.CrashClone(vfs.CrashCloneCfg{UnsyncedDataPercent: 0})
-			db2, err := OpenFlexDB(dir, cfg(crashed))
-			if err != nil {
-				t.Fatalf("OpenFlexDB after crash: %v", err)
-			}
-			db2.AllowReads()
-			frozenVerify(t, db2, model, all, "recovered from a crash mid-flush")
-			if fileExists(crashed, dir+"/"+memWalFrozenName) {
-				t.Fatalf("%s still exists after recovery", memWalFrozenName)
-			}
-			db2.Close()
-
-			// Back in the original: finish the flush the way the flush
-			// worker does.
-			if err := db.doFlush(); err != nil {
-				t.Fatal(err)
-			}
-			if db.frozen != nil {
-				t.Fatalf("frozen memtable still present after doFlush")
-			}
-			if fileExists(fs, dir+"/"+memWalFrozenName) {
-				t.Fatalf("%s still exists after the flush", memWalFrozenName)
-			}
-			frozenVerify(t, db, model, all, "frozen memtable dropped")
-
-			// A second flush moves generation 2; then a third generation
-			// is drained by Sync while frozen.
-			if err := db.doFlush(); err != nil {
-				t.Fatal(err)
-			}
-			frozenVerify(t, db, model, all, "generation 2 flushed")
-			for i := 0; i < n; i += 4 {
-				frozenPut(t, db, model, key("k", i), fmt.Sprintf("g3-%d", i))
-			}
-			frozenRotateAndInstallSome(t, db, 2)
-			frozenPut(t, db, model, key("k", 1), "g4")
-			if err := db.Sync(); err != nil {
-				t.Fatal(err)
-			}
-			if db.frozen != nil || !db.mt.empty.Load() {
-				t.Fatalf("Sync left data in a memtable")
-			}
-			frozenVerify(t, db, model, all, "after Sync")
-			db.Close()
-
-			db3, err := OpenFlexDB(dir, cfg(fs))
-			if err != nil {
-				t.Fatalf("reopen: %v", err)
-			}
-			db3.AllowReads()
-			frozenVerify(t, db3, model, all, "reopened")
-			db3.Close()
-		})
+	dir := "test_frozen_reads__keystable"
+	fs := vfs.NewCrashableMem()
+	panicOn(fs.MkdirAll(dir, 0755))
+	cfg := func(f vfs.FS) *Config {
+		return &Config{FS: f, DisableBackgroundFlush: true}
 	}
+	db, err := OpenFlexDB(dir, cfg(fs))
+	if err != nil {
+		t.Fatalf("OpenFlexDB: %v", err)
+	}
+	db.AllowReads()
+	model := frozenModel{}
+	var all []string
+	key := func(prefix string, i int) string { return fmt.Sprintf("%s%05d", prefix, i) }
+
+	// Generation 0, synced into FlexSpace.
+	const n = 3000
+	for i := 0; i < n; i++ {
+		k := key("k", i)
+		all = append(all, k)
+		if i%10 == 0 {
+			frozenPut(t, db, model, k, frozenBigValue("g0", i))
+		} else {
+			frozenPut(t, db, model, k, fmt.Sprintf("g0-%d", i))
+		}
+	}
+	if err := db.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	frozenVerify(t, db, model, all, "generation 0 synced")
+
+	// Generation 1: overwrites, deletes and new keys. It becomes
+	// the frozen memtable.
+	for i := 0; i < n; i++ {
+		k := key("k", i)
+		switch {
+		case i%7 == 0:
+			frozenDel(t, db, model, k)
+		case i%2 == 0:
+			frozenPut(t, db, model, k, fmt.Sprintf("g1-%d", i))
+		case i%15 == 1:
+			frozenPut(t, db, model, k, frozenBigValue("g1", i))
+		}
+	}
+	for i := 0; i < n/2; i++ {
+		k := key("n", i)
+		all = append(all, k)
+		frozenPut(t, db, model, k, fmt.Sprintf("g1new-%d", i))
+	}
+	frozenVerify(t, db, model, all, "generation 1 active")
+
+	frozenRotateAndInstallSome(t, db, 3)
+	if db.frozen == nil || !db.mt.empty.Load() {
+		t.Fatalf("expected a frozen memtable and an empty active one")
+	}
+	frozenVerify(t, db, model, all, "generation 1 frozen, part installed")
+
+	// Generation 2, written over a part-installed frozen memtable:
+	// keys that are in the frozen memtable (installed or not),
+	// keys only in FlexSpace, deleted keys, and new keys.
+	for i := 0; i < n; i++ {
+		k := key("k", i)
+		switch {
+		case i%5 == 0:
+			frozenDel(t, db, model, k)
+		case i%3 == 0:
+			frozenPut(t, db, model, k, fmt.Sprintf("g2-%d", i))
+		case i%7 == 0:
+			frozenPut(t, db, model, k, frozenBigValue("g2", i)) // resurrect
+		}
+	}
+	for i := 0; i < n/2; i += 3 {
+		frozenDel(t, db, model, key("n", i))
+	}
+	for i := 0; i < n/3; i++ {
+		k := key("m", i)
+		all = append(all, k)
+		frozenPut(t, db, model, k, fmt.Sprintf("g2new-%d", i))
+	}
+	frozenVerify(t, db, model, all, "generation 2 active over part-installed frozen")
+
+	frozenRotateAndInstallSome(t, db, 5)
+	frozenVerify(t, db, model, all, "more of the frozen memtable installed")
+
+	// Crash here, with the active MEMWAL made durable: recovery
+	// must replay the frozen generation and then the active one.
+	if err := db.mt.logSync(); err != nil {
+		t.Fatal(err)
+	}
+	if !fileExists(fs, dir+"/"+memWalFrozenName) {
+		t.Fatalf("no %s during the flush", memWalFrozenName)
+	}
+	crashed := fs.CrashClone(vfs.CrashCloneCfg{UnsyncedDataPercent: 0})
+	db2, err := OpenFlexDB(dir, cfg(crashed))
+	if err != nil {
+		t.Fatalf("OpenFlexDB after crash: %v", err)
+	}
+	db2.AllowReads()
+	frozenVerify(t, db2, model, all, "recovered from a crash mid-flush")
+	if fileExists(crashed, dir+"/"+memWalFrozenName) {
+		t.Fatalf("%s still exists after recovery", memWalFrozenName)
+	}
+	db2.Close()
+
+	// Back in the original: finish the flush the way the flush
+	// worker does.
+	if err := db.doFlush(); err != nil {
+		t.Fatal(err)
+	}
+	if db.frozen != nil {
+		t.Fatalf("frozen memtable still present after doFlush")
+	}
+	if fileExists(fs, dir+"/"+memWalFrozenName) {
+		t.Fatalf("%s still exists after the flush", memWalFrozenName)
+	}
+	frozenVerify(t, db, model, all, "frozen memtable dropped")
+
+	// A second flush moves generation 2; then a third generation
+	// is drained by Sync while frozen.
+	if err := db.doFlush(); err != nil {
+		t.Fatal(err)
+	}
+	frozenVerify(t, db, model, all, "generation 2 flushed")
+	for i := 0; i < n; i += 4 {
+		frozenPut(t, db, model, key("k", i), fmt.Sprintf("g3-%d", i))
+	}
+	frozenRotateAndInstallSome(t, db, 2)
+	frozenPut(t, db, model, key("k", 1), "g4")
+	if err := db.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if db.frozen != nil || !db.mt.empty.Load() {
+		t.Fatalf("Sync left data in a memtable")
+	}
+	frozenVerify(t, db, model, all, "after Sync")
+	db.Close()
+
+	db3, err := OpenFlexDB(dir, cfg(fs))
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	db3.AllowReads()
+	frozenVerify(t, db3, model, all, "reopened")
+	db3.Close()
 }
 
 // Readers and writers run while the flush worker rotates and installs

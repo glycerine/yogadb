@@ -16,13 +16,10 @@ import (
 
 type memtable struct {
 	snapshot *activeSnapshot
-	kind     MemtableKind
 
-	// backing in-memory ordered write buffer. A wormhole memtable is one
-	// table. A keyStable memtable is memShardCount sub-tables, a key
-	// assigned to one by its hash, with one index over all of them for
-	// ordered reads (memtable_shard.go).
-	wh     *wormhole
+	// backing in-memory ordered write buffer: memShardCount keyStable
+	// sub-tables, a key assigned to one by its hash, with one index over
+	// all of them for ordered reads (memtable_shard.go).
 	shards []*memShard
 
 	// mv, if set, gives the version floor, at or below every snapshot a
@@ -127,48 +124,21 @@ type memtable struct {
 }
 
 func newMemtable(memWalFD vfs.File) *memtable {
-	return newMemtableWithKind(memWalFD, MemtableWormhole)
-}
-
-func newMemtableWithKind(memWalFD vfs.File, kind MemtableKind) *memtable {
 	mt := &memtable{
-		kind:              kind,
 		memWalFD:          memWalFD,
 		memWalBuf:         make([]byte, 0, memtableWalBufCap),
 		memWalWriteOffset: memWalHeaderSize,
 	}
-	mt.initBacking()
+	mt.initShards()
 	mt.empty.Store(true)
 	return mt
 }
 
-func (m *memtable) initBacking() {
-	switch m.kind {
-	case MemtableWormhole:
-		m.wh = newWormhole(wormConfig{})
-	case MemtableKeyStable:
-		m.initShards()
-	default:
-		panicf("invalid memtable kind: %v", m.kind)
-	}
-}
-
 func (m *memtable) resetBacking(x bool) {
-	switch m.kind {
-	case MemtableWormhole:
-		if m.wh == nil {
-			m.wh = newWormhole(wormConfig{})
-		} else {
-			m.wh.clear()
-		}
-	case MemtableKeyStable:
-		if m.shards == nil {
-			m.initShards()
-		} else {
-			m.clearShards(x)
-		}
-	default:
-		panicf("invalid memtable kind: %v", m.kind)
+	if m.shards == nil {
+		m.initShards()
+	} else {
+		m.clearShards(x)
 	}
 }
 
@@ -192,15 +162,7 @@ func (m *memtable) clearData(x bool) {
 }
 
 func (m *memtable) activeLen() int64 {
-	switch m.kind {
-	case MemtableWormhole:
-		return m.wh.Len()
-	case MemtableKeyStable:
-		return m.shardsLen()
-	default:
-		panicf("invalid memtable kind: %v", m.kind)
-		return 0
-	}
+	return m.shardsLen()
 }
 
 func (m *memtable) vtypBytes(vtyp uint64) []byte {
@@ -218,10 +180,7 @@ func (m *memtable) vtypBytes(vtyp uint64) []byte {
 // Returns the previous KV for the same key and whether it was replaced.
 func (m *memtable) put(kv KV, x bool) (KV, bool) {
 	old, replaced, freed := m.putBacking(kv, x)
-	d := int64(kvSizeApprox(&kv) - freed)
-	if replaced && m.kind != MemtableKeyStable { // keyStable keeps it
-		d -= int64(kvSizeApprox(&old))
-	}
+	d := int64(kvSizeApprox(&kv) - freed) // keyStable keeps the old version
 	if m.size.Add(d) <= 0 {
 		panicf("bad: memtable with some content should have size(%v) > 0", m.size.Load())
 	}
@@ -255,16 +214,7 @@ func (m *memtable) keptAbove(replaced bool, old KV, floor HLC) {
 
 // putBacking puts kv; freed is as for keyStable.setHV.
 func (m *memtable) putBacking(kv KV, x bool) (old KV, replaced bool, freed int) {
-	switch m.kind {
-	case MemtableWormhole:
-		old, replaced = m.wh.Put(kv, x)
-		return old, replaced, 0
-	case MemtableKeyStable:
-		return m.shardsPut(kv, x)
-	default:
-		panicf("invalid memtable kind: %v", m.kind)
-		return KV{}, false, 0
-	}
+	return m.shardsPut(kv, x)
 }
 
 func (m *memtable) putBulk(kv KV) (KV, bool) {
@@ -314,22 +264,14 @@ func (m *memtable) get(key string, x bool) (KV, bool) {
 	if kv, ok := m.bulk.get(key); ok {
 		return kv, true
 	}
-	switch m.kind {
-	case MemtableWormhole:
-		return m.wh.Get(key, x)
-	case MemtableKeyStable:
-		return m.shardsGet(key, x)
-	default:
-		panicf("invalid memtable kind: %v", m.kind)
-		return KV{}, false
-	}
+	return m.shardsGet(key, x)
 }
 
 // getVis is get for Get, as keyStable.getVisH: the newest version if at
 // or below vis, else, after snap, the newest at or below the snapshot S it
 // returns. S is 0 if snap was not called.
 func (m *memtable) getVis(key string, vis HLC, snap func() HLC, x bool) (kv KV, ok bool, S HLC) {
-	if m.snapshot != nil || m.kind != MemtableKeyStable || m.bulk.count != 0 {
+	if m.snapshot != nil || m.bulk.count != 0 {
 		if kv, ok = m.get(key, x); ok && kv.Hlc > vis {
 			S = snap()
 			kv, ok = m.getAt(key, S, x)
@@ -342,11 +284,9 @@ func (m *memtable) getVis(key string, vis HLC, snap func() HLC, x bool) (kv KV, 
 }
 
 // getAt is get for a reader with snapshot S: key's newest version at or
-// below S. Only the key-stable memtable keeps versions; the others return
-// their one version (MVCC.md, section 11: the wormhole memtable is not
-// multi-version).
+// below S. An active snapshot keeps one version.
 func (m *memtable) getAt(key string, S HLC, x bool) (KV, bool) {
-	if m.snapshot != nil || m.kind != MemtableKeyStable {
+	if m.snapshot != nil {
 		return m.get(key, x)
 	}
 	if kv, ok := m.bulk.get(key); ok {
@@ -362,14 +302,7 @@ func (m *memtable) ascend(start string, x bool, fn func(KV) bool) {
 		m.snapshot.walk(start, false, fn)
 		return
 	}
-	switch m.kind {
-	case MemtableWormhole:
-		m.wh.Ascend(start, x, fn)
-	case MemtableKeyStable:
-		m.shardsAscend(start, x, fn)
-	default:
-		panicf("invalid memtable kind: %v", m.kind)
-	}
+	m.shardsAscend(start, x, fn)
 }
 
 func (m *memtable) scan(x bool, fn func(KV) bool) {
@@ -377,14 +310,7 @@ func (m *memtable) scan(x bool, fn func(KV) bool) {
 		m.snapshot.walk("", false, fn)
 		return
 	}
-	switch m.kind {
-	case MemtableWormhole:
-		m.wh.Ascend("", x, fn)
-	case MemtableKeyStable:
-		m.shardsAscend("", x, fn)
-	default:
-		panicf("invalid memtable kind: %v", m.kind)
-	}
+	m.shardsAscend("", x, fn)
 }
 
 func (m *memtable) reverse(x bool, fn func(KV) bool) {
@@ -392,32 +318,17 @@ func (m *memtable) reverse(x bool, fn func(KV) bool) {
 		m.snapshot.walk("", true, fn)
 		return
 	}
-	switch m.kind {
-	case MemtableWormhole:
-		m.wh.Descend("", x, fn)
-	case MemtableKeyStable:
-		m.shardsReverse(x, fn)
-	default:
-		panicf("invalid memtable kind: %v", m.kind)
-	}
+	m.shardsReverse(x, fn)
 }
 
 // seekGE returns the first key >= target (> target if strict) with a
-// version at or below S, at that version. Only the key-stable memtable
-// keeps versions; the others have one, the newest.
+// version at or below S, at that version. An active snapshot keeps one
+// version, the newest.
 func (m *memtable) seekGE(target string, strict bool, x bool, S HLC) (KV, bool) {
 	if m.snapshot != nil {
 		return m.snapshot.mustSeek(target, strict, false)
 	}
-	switch m.kind {
-	case MemtableWormhole:
-		return m.wh.SeekGE(target, strict, x)
-	case MemtableKeyStable:
-		return m.shardsSeekGE(target, strict, x, S)
-	default:
-		panicf("invalid memtable kind: %v", m.kind)
-		return KV{}, false
-	}
+	return m.shardsSeekGE(target, strict, x, S)
 }
 
 // seekLE is seekGE's mirror: the last key <= target (< target if strict).
@@ -425,15 +336,7 @@ func (m *memtable) seekLE(target string, strict bool, x bool, S HLC) (KV, bool) 
 	if m.snapshot != nil {
 		return m.snapshot.mustSeek(target, strict, true)
 	}
-	switch m.kind {
-	case MemtableWormhole:
-		return m.wh.SeekLE(target, strict, x)
-	case MemtableKeyStable:
-		return m.shardsSeekLE(target, strict, x, S)
-	default:
-		panicf("invalid memtable kind: %v", m.kind)
-		return KV{}, false
-	}
+	return m.shardsSeekLE(target, strict, x, S)
 }
 
 func (m *memtable) logAppend(kv KV) error {
