@@ -240,9 +240,7 @@ func (db *FlexDB) rotatePrepare() (*memtable, error) {
 	}
 	nm := db.takeSpare()
 	if nm == nil {
-		nm = newMemtable(fd)
-		nm.setMV(&db.mvcc)
-		nm.deferredOut = &db.autoVacuumDeferred
+		nm = db.newMemtable(fd)
 	} else {
 		nm.memWalFD = fd
 	}

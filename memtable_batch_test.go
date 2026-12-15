@@ -19,8 +19,8 @@ func TestMemtableBatch_ParallelSameAsOneAtATime(t *testing.T) {
 	}
 	for name, at := range orders {
 		for _, n := range []int{1, 100, 3000, 20000} {
-			seq := newMemtable(nil)
-			par := newMemtable(nil)
+			seq := newMemtable(nil, newPrivateMVCC())
+			par := newMemtable(nil, newPrivateMVCC())
 			for round := 0; round < 3; round++ {
 				puts := make([]KV, n)
 				for i := range puts {

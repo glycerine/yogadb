@@ -1,7 +1,7 @@
 package yogadb
 
 func demo() {
-	tree := makeKeyStable()
+	tree := makeKeyStable(newPrivateMVCC())
 
 	var seed [32]byte
 	prng := newPRNG(seed)

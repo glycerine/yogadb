@@ -85,6 +85,15 @@ func (m *mvccState) init(stripes int, rs []readStripe) {
 	m.rs = rs
 }
 
+// newPrivateMVCC returns an MVCC state of its own, with one read stripe
+// and no reader, for a memtable or sub-table used outside a database
+// (tests, demo).
+func newPrivateMVCC() *mvccState {
+	mv := &mvccState{}
+	mv.init(1, make([]readStripe, 1))
+	return mv
+}
+
 // register counts a reader holding read stripe i, and returns the epoch
 // it counted itself in, for unregister (rule R1: count, then re-check the
 // epoch). Then, and only then, the reader takes its snapshot.

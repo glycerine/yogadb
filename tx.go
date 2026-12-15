@@ -804,13 +804,8 @@ func (db *FlexDB) beginReadOnlyTx() *ReadOnlyTx {
 	// R1: the memtables are loaded after the snapshot is taken, in one
 	// step: the set a rotation or drop publishes (rVer in
 	// formal/lean/NewLocking/MVCC.lean, as getFast), with no read stripe.
-	if ms := db.mset.Load(); ms != nil {
-		tx.memv = memView{a: ms.mt, f: ms.frozen}
-	} else {
-		i := db.topMutRW.lockRead()
-		tx.memv = db.curMem()
-		db.topMutRW.unlockRead(i)
-	}
+	ms := db.mset.Load()
+	tx.memv = memView{a: ms.mt, f: ms.frozen}
 	tx.mem = &tx.memv
 	return tx
 }

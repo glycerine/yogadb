@@ -256,8 +256,10 @@ type ksLimbo struct {
 // return a copy from makeKeyStable, so be sure not
 // to use the the mu during makeKeyStable().
 // (makeTestKeyStable, in a test file, adds sorted to this.)
-func makeKeyStable() keyStable {
-	return keyStable{}
+// mv is the MVCC state its unlinked records wait on (retire); it must
+// not be nil.
+func makeKeyStable(mv *mvccState) keyStable {
+	return keyStable{mv: mv}
 }
 
 func keyStableBucketCount(n int) int {
@@ -533,7 +535,7 @@ func (s *keyStable) reclaim() {
 // retire is for a record just unlinked: free at once if no lock-free
 // reader can be on it, else in limbo.
 func (s *keyStable) retire(e int32, x bool) {
-	if s.mv == nil || x {
+	if x {
 		s.free = append(s.free, e)
 		return
 	}

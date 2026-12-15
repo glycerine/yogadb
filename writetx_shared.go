@@ -227,9 +227,7 @@ func (tx *WriteTx) rollbackShared() error {
 	old := db.mt
 	nm := db.takeSpare()
 	if nm == nil {
-		nm = newMemtable(old.memWalFD)
-		nm.setMV(&db.mvcc)
-		nm.deferredOut = &db.autoVacuumDeferred
+		nm = db.newMemtable(old.memWalFD)
 	} else {
 		nm.memWalFD = old.memWalFD
 	}

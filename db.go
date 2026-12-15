@@ -1576,7 +1576,8 @@ type PiggybackGCStats struct {
 type FlexDB struct {
 	// ridxPub is the reader index as last published (readerindex.go).
 	ridxPub atomic.Pointer[readerIndex]
-	// mset: the memtables as last published (publishMemSet).
+	// mset: the memtables as last published (publishMemSet). Never nil
+	// once the database is open.
 	mset atomic.Pointer[memSet]
 	// heldViews: entries whose views wait for the next reader index
 	// (holdView). The lower layer's writer's.
@@ -2277,9 +2278,11 @@ func openFlexEngine(path string, cfg Config, fs vfs.FS, passive bool) (*FlexDB, 
 	for i := range db.cache.partitions {
 		db.cache.partitions[i].db = db
 	}
-	db.mt = newMemtable(walFD)
-	db.mt.setMV(&db.mvcc)
-	db.mt.deferredOut = &db.autoVacuumDeferred
+	db.mt = db.newMemtable(walFD)
+	// Published from the start, so a reader never finds no memtable set:
+	// no reader runs before AllowReads, which publishes the set again
+	// (publishMemSet, on releasing its maintenance lock) before any can.
+	db.mset.Store(&memSet{mt: db.mt})
 	db.autoVacuumNextDeferred.Store(autoVacuumDeferredStep)
 	db.installVLOGOrderingHooks()
 	db.mt.memWalBytesWritten = &db.MemWALBytesWritten
@@ -2976,9 +2979,6 @@ func (db *FlexDB) lookupLargeVtypFast(kv KV, i uint32) (vtyp uint64, ok, done bo
 		return 0, false, true
 	}
 	ms := db.mset.Load()
-	if ms == nil {
-		return 0, false, false
-	}
 	same := func(cur KV) bool {
 		return cur.HasVPtr() && cur.Vptr == kv.Vptr && cur.Hlc == kv.Hlc
 	}
@@ -5143,6 +5143,14 @@ type memSet struct {
 	mt, frozen *memtable
 }
 
+// newMemtable makes a memtable of db's, on the MEMWAL file fd: it shares
+// db's MVCC state and counts its deferred writes in db's.
+func (db *FlexDB) newMemtable(fd vfs.File) *memtable {
+	m := newMemtable(fd, &db.mvcc)
+	m.deferredOut = &db.autoVacuumDeferred
+	return m
+}
+
 // publishMemSet publishes db.mt and db.frozen, after the lower layer: a
 // Get that no longer finds the frozen memtable finds its keys in the
 // reader index it loads after.
@@ -5199,9 +5207,6 @@ func (db *FlexDB) findExactFastIn(smod SearchModifier, key string, i uint32) (kv
 		return nil, db.snapshotFault, true
 	}
 	ms := db.mset.Load()
-	if ms == nil {
-		return
-	}
 	kv, ok := db.memGetIn(key, i, ms.mt, ms.frozen)
 	if !ok {
 		var handled bool
@@ -5240,9 +5245,6 @@ func (db *FlexDB) getFastIn(key string, i uint32) (value []byte, found bool, vty
 		return nil, false, 0, 0, db.snapshotFault, true
 	}
 	ms := db.mset.Load()
-	if ms == nil {
-		return
-	}
 	kv, ok := db.memGetIn(key, i, ms.mt, ms.frozen)
 	if !ok {
 		var handled bool

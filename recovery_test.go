@@ -277,7 +277,7 @@ func writeRawMemWALForRecoveryTest(t *testing.T, fs vfs.FS, dir string, payload 
 	if err != nil {
 		t.Fatalf("OpenReadWrite FLEXDB.MEMWAL: %v", err)
 	}
-	mt := newMemtable(fd)
+	mt := newMemtable(fd, newPrivateMVCC())
 	if err := mt.logTruncateWithVersion(recoveryTestMemWalTS, 0); err != nil {
 		t.Fatalf("truncate memwal with version: %v", err)
 	}

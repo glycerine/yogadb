@@ -9,7 +9,7 @@ func makeTestKeyStable(n int) keyStable {
 		n = 256 << 10
 	}
 	// As makeKeyStable's, plus sorted (a literal: no copy of a used one).
-	return keyStable{testKeepSorted: true, sorted: make([]int, 0, n)}
+	return keyStable{testKeepSorted: true, sorted: make([]int, 0, n), mv: newPrivateMVCC()}
 }
 
 func newTestKeyStable(n int) *keyStable {

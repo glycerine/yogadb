@@ -572,9 +572,6 @@ func (db *FlexDB) sharedMergeOldFast(m *memtable, key string, h uint64) (oldVal 
 	}
 	if !ok {
 		ms := db.mset.Load()
-		if ms == nil {
-			return
-		}
 		if fz := ms.frozen; fz != nil && fz != m {
 			kv, ok = fz.get(key, x)
 		}

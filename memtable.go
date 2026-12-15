@@ -22,9 +22,10 @@ type memtable struct {
 	// all of them for ordered reads (memtable_shard.go).
 	shards []*memShard
 
-	// mv, if set, gives the version floor, at or below every snapshot a
-	// reader of this memtable has or will take: keyStable.setHV drops
-	// the versions no such snapshot can see. Nil keeps every version.
+	// mv gives the version floor, at or below every snapshot a reader of
+	// this memtable has or will take: keyStable.setHV drops the versions
+	// no such snapshot can see. Its sub-tables' unlinked versions wait
+	// out its grace periods before reuse. Never nil.
 	mv *mvccState
 	// deferredOut, if set, counts the writes deferKeyLocked records
 	// (FlexDB.autoVacuumDeferred).
@@ -123,8 +124,11 @@ type memtable struct {
 	flushCorrectedAny     bool
 }
 
-func newMemtable(memWalFD vfs.File) *memtable {
+// newMemtable makes a memtable with the MVCC state mv, which must not be
+// nil: a database's memtables share its own (FlexDB.newMemtable).
+func newMemtable(memWalFD vfs.File, mv *mvccState) *memtable {
 	mt := &memtable{
+		mv:                mv,
 		memWalFD:          memWalFD,
 		memWalBuf:         make([]byte, 0, memtableWalBufCap),
 		memWalWriteOffset: memWalHeaderSize,
@@ -187,19 +191,7 @@ func (m *memtable) put(kv KV, x bool) (KV, bool) {
 	return old, replaced
 }
 
-// setMV gives m, and its sub-tables, the database's MVCC state: then a
-// sub-table's unlinked versions wait out a grace period before reuse.
-func (m *memtable) setMV(mv *mvccState) {
-	m.mv = mv
-	for _, sh := range m.shards {
-		sh.ks.mv = mv
-	}
-}
-
 func (m *memtable) floorHLC() HLC {
-	if m.mv == nil {
-		return 0
-	}
 	return HLC(m.mv.floor.Load())
 }
 
@@ -207,7 +199,7 @@ func (m *memtable) floorHLC() HLC {
 // old is above the floor, setHV kept every version, and the floor has to
 // move before any of them can go.
 func (m *memtable) keptAbove(replaced bool, old KV, floor HLC) {
-	if replaced && m.mv != nil && old.Hlc > floor {
+	if replaced && old.Hlc > floor {
 		m.mv.noteKept()
 	}
 }
