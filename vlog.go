@@ -122,6 +122,17 @@ type valueLog struct {
 	syncPending bool
 	syncResult  chan error
 	syncErr     error
+	// writeEnd: the end of the entries a batch commit is writing in the
+	// background (startWrite), 0 if none; they are in the file once
+	// waitSync has its result, and only then does wbufOff pass them. A
+	// reader trusts every byte below wbufOff to be in the file: a scan's
+	// readahead reads a window up to it. A read of one entry, which reads
+	// up to its longest possible extent, stops at writeStart. writing is
+	// writeEnd != 0, for those readers, and for the appends that must
+	// wait for that write before they move wbufOff.
+	writeEnd   int64
+	writeStart atomic.Int64 // where that write begins, while writing
+	writing    atomic.Bool
 
 	// The file's memory mapping for reads (vlog_mmap.go): mapIdent is
 	// the vl.fd it may map (zero: none), mapping the current one, mapMu
@@ -227,7 +238,13 @@ func (vl *valueLog) readUpTo(buf []byte, off int64, what string) (int, error) {
 }
 
 func (vl *valueLog) readUpToLocked(buf []byte, off int64, what string) (int, error) {
-	n := min(int64(len(buf)), max(vl.tail-off, 0))
+	end := vl.tail
+	if vl.writing.Load() {
+		// A batch's entries, from writeStart, are still being written
+		// (startWrite): not in the file yet.
+		end = min(end, vl.writeStart.Load())
+	}
+	n := min(int64(len(buf)), max(end-off, 0))
 	buf = buf[:n]
 	fileEnd := off + n
 	if ws := vl.wbufOff.Load(); len(vl.wbuf) > 0 && off+n > ws {
@@ -267,6 +284,13 @@ func (vl *valueLog) append(value []byte, hlc HLC) (VPtr, error) {
 
 // appendLocked appends a value while mu is already held.
 func (vl *valueLog) appendLocked(value []byte, hlc HLC) (VPtr, error) {
+	if vl.writing.Load() {
+		// A batch's entries are being written below the tail: wbufOff
+		// may pass them only once they are in the file (waitSync).
+		if err := vl.waitSync(); err != nil {
+			return VPtr{}, err
+		}
+	}
 	var stored []byte
 	var codec CompressCodec
 	c, lvl := vl.codecFor(len(value))
@@ -465,7 +489,7 @@ func (vl *valueLog) appendBatchOneHLCAsync(values [][]byte, hlc HLC, doSync bool
 	written := base - start
 	atomic.AddInt64(&vl.VLOGBytesWritten, written)
 	vl.tail = base
-	vl.wbufOff.Store(base)
+	// wbufOff stays: the entries are not in the file until waitSync.
 	return ptrs, nil
 }
 
@@ -482,6 +506,11 @@ func (vl *valueLog) appendBatchOneHLCAndSync(values [][]byte, hlc HLC, skipSync 
 }
 
 func (vl *valueLog) appendBatchOneHLCAndSyncLocked(values [][]byte, hlc HLC, skipSync bool) ([]VPtr, error) {
+	if vl.writing.Load() {
+		if err := vl.waitSync(); err != nil { // as appendLocked
+			return nil, err
+		}
+	}
 	// The batch is written at the tail, after anything buffered.
 	if err := vl.flushBufLocked(); err != nil {
 		return nil, err
@@ -712,6 +741,13 @@ func (vl *valueLog) startWrite(bufs [][]byte, at int64, doSync bool) error {
 	if doSync {
 		atomic.AddInt64(&vl.VLOGFsyncs, 1)
 	}
+	end := at
+	for _, b := range bufs {
+		end += int64(len(b))
+	}
+	vl.writeEnd = end
+	vl.writeStart.Store(at)
+	vl.writing.Store(true)
 	fd, res := vl.fd, vl.syncResult
 	go func() {
 		for _, b := range bufs {
@@ -736,10 +772,20 @@ func (vl *valueLog) waitSync() error {
 	vl.syncWaitMu.Lock()
 	defer vl.syncWaitMu.Unlock()
 	if vl.syncPending {
-		if err := <-vl.syncResult; err != nil && vl.syncErr == nil {
+		err := <-vl.syncResult
+		if err != nil && vl.syncErr == nil {
 			vl.syncErr = fmt.Errorf("vlog: batch sync: %w", err)
 		}
 		vl.syncPending = false
+		if vl.writeEnd != 0 {
+			// The batch's entries are in the file now, unless the write
+			// failed: then wbufOff stays below them, and the error stays.
+			if err == nil && vl.writeEnd > vl.wbufOff.Load() {
+				vl.wbufOff.Store(vl.writeEnd)
+			}
+			vl.writeEnd = 0
+			vl.writing.Store(false)
+		}
 	}
 	return vl.syncErr
 }
@@ -777,6 +823,9 @@ func (vl *valueLog) size() int64 {
 func (vl *valueLog) reopen(path string) error {
 	vl.mu.Lock()
 	defer vl.mu.Unlock()
+	if err := vl.waitSync(); err != nil { // nothing still writing to the old file
+		return err
+	}
 	if _, err := vl.closeLocked(); err != nil {
 		return err
 	}
