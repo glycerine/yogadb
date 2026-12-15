@@ -356,7 +356,7 @@ func (it *Iter) nextLeased() bool {
 		return true
 	}
 	it.prefetchFillFlexSpaceOnly()
-	if it.pfSpanCount == 0 || !it.servePrefetch() {
+	if !it.serveRefilling() {
 		it.valid = false
 	}
 	return true
@@ -529,6 +529,34 @@ func (it *Iter) servePrefetch() bool {
 	}
 	// All spans exhausted (possibly all tombstones). Don't set valid=false;
 	// let the caller fall through to refill.
+	return false
+}
+
+// serveRefilling serves the next entry of the prefetch spans the caller
+// has just filled, filling them again from the FlexSpace cursor as long
+// as what they hold is all tombstones: a fill takes at most
+// iterPreFetchKeyCount entries, and a run of deleted keys longer than
+// that (an op log's truncated prefix) must not end the scan. It reports
+// false only when a fill finds nothing more. Each fill takes at least one
+// entry, so it ends.
+func (it *Iter) serveRefilling() bool {
+	for it.pfSpanCount > 0 {
+		if it.servePrefetch() {
+			return true
+		}
+		it.prefetchFillFlexSpaceOnly()
+	}
+	return false
+}
+
+// serveRefillingReverse is serveRefilling for a backward scan.
+func (it *Iter) serveRefillingReverse() bool {
+	for it.pfSpanCount > 0 {
+		if it.servePrefetchReverse() {
+			return true
+		}
+		it.prefetchFillFlexSpaceReverse()
+	}
 	return false
 }
 
@@ -1400,7 +1428,7 @@ func (it *Iter) Seek(target string) {
 	// Prefetch fast path: memtable empty -> fill buffer from FlexSpace.
 	if it.memEmpty() {
 		it.prefetchFillFlexSpaceOnly()
-		if it.pfSpanCount == 0 || !it.servePrefetch() {
+		if !it.serveRefilling() {
 			it.valid = false
 		}
 		return
@@ -1498,7 +1526,7 @@ func (it *Iter) seekLE(target string, strict bool) {
 			it.retreatFlexCursorBefore(target, true)
 		}
 		it.prefetchFillFlexSpaceReverse()
-		if it.pfSpanCount == 0 || !it.servePrefetchReverse() {
+		if !it.serveRefillingReverse() {
 			it.valid = false
 		}
 		return
@@ -1530,7 +1558,7 @@ func (it *Iter) SeekLast() {
 	// Prefetch fast path: memtable empty -> fill buffer backward from FlexSpace.
 	if it.memEmpty() {
 		it.prefetchFillFlexSpaceReverse()
-		if it.pfSpanCount == 0 || !it.servePrefetchReverse() {
+		if !it.serveRefillingReverse() {
 			it.valid = false
 		}
 		return
@@ -1691,7 +1719,7 @@ func (it *Iter) Next() {
 			//it.cntFullRefill++
 			it.prefetchFillFlexSpaceOnly()
 			it.snapshotHLC = currentHLC
-			if it.pfSpanCount == 0 || !it.servePrefetch() {
+			if !it.serveRefilling() {
 				it.valid = false
 			}
 			return
@@ -1721,7 +1749,7 @@ func (it *Iter) Next() {
 		// Position cursor past curKey (strict > curKey).
 		it.positionFlexCursorForSeek(curKey, true)
 		it.prefetchFillFlexSpaceOnly()
-		if it.pfSpanCount == 0 || !it.servePrefetch() {
+		if !it.serveRefilling() {
 			it.valid = false
 		}
 		it.dir = 1
@@ -1837,7 +1865,7 @@ func (it *Iter) Prev() {
 			}
 			it.prefetchFillFlexSpaceReverse()
 			it.snapshotHLC = currentHLC
-			if it.pfSpanCount == 0 || !it.servePrefetchReverse() {
+			if !it.serveRefillingReverse() {
 				it.valid = false
 			}
 			return
@@ -1868,7 +1896,7 @@ func (it *Iter) Prev() {
 	// Try prefetch on fresh cursor if memtable is empty.
 	if it.memEmpty() {
 		it.prefetchFillFlexSpaceReverse()
-		if it.pfSpanCount == 0 || !it.servePrefetchReverse() {
+		if !it.serveRefillingReverse() {
 			it.valid = false
 		}
 		it.dir = -1
