@@ -358,7 +358,8 @@ Checked in the models (built): `ViewGate.tla`'s Views nest to `MaxNest`
 per goroutine, by `NMu` and `VRejoin` (viewMu, count + 1, no turnstile).
 `ViewGate_Live_nested` passes; `ViewGate_Bug_nestturn_live`, nested Views
 through the turnstile as before, fails `NestedOpens` (D-9); the invariants
-`NestedNeverWaits` and `RejoinInGroup` hold in `ViewGate_nested`. This is
+`NestedNeverWaits` and `RejoinInGroup` hold in `ViewGate_nested`, with
+every other ViewGate invariant (201,400,066 states). This is
 the one change to the lock protocol in this plan.
 
 Its cost, found by `ViewGate_LiveAll_nested`: a goroutine that always
