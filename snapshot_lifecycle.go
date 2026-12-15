@@ -521,6 +521,20 @@ func (db *FlexDB) reloadInstalled(st snapshotState, next *FlexDB) error {
 		return err
 	}
 	db.ff, db.tree, db.cache, db.vlog = next.ff, next.tree, next.cache, next.vlog
+	// The cache comes with what next left for its publishLower, which it
+	// never ran: the views its interval splits held (holdView), which
+	// would otherwise stay held, frozen as the build left them, for every
+	// lock-free reader; and the anchors queued for publishLocs.
+	db.heldViews = append(db.heldViews, next.heldViews...)
+	next.heldViews = nil
+	next.locMu.Lock()
+	q := next.locQ
+	next.locQ = nil
+	next.locMu.Unlock()
+	db.locMu.Lock()
+	db.locQ = append(db.locQ, q...)
+	db.locMu.Unlock()
+	db.locGCGen = next.locGCGen
 	db.installVLOGOrderingHooks()
 	db.cache.db = db
 	for i := range db.cache.partitions {
