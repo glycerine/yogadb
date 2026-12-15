@@ -1,7 +1,7 @@
 #!/bin/bash
 # Runs every config except the large one (Safety_all) and prints one line
 # each. Configs named Bug_*, *_nopending and *_noturn* are expected to
-# report a violation (ViewSlots_Bug_*, TotalLocs_Bug_* and GraceYield_Bug_* too), and so is Reach_viewmidflush: it shows that a View
+# report a violation (ViewSlots_Bug_*, TotalLocs_Bug_*, GraceYield_Bug_*, Wake_Bug_* and GraceWake_Bug_* too), and so is Reach_viewmidflush: it shows that a View
 # does run part-way through a flush. The liveness configs take a few minutes each.
 cd "$(dirname "$0")"
 run() { # module config [extra TLC args]
@@ -41,3 +41,19 @@ run GraceYield GraceYield_two
 run GraceYield GraceYield_Bug_noyield
 run GraceYield GraceYield_Bug_wait
 run GraceYield GraceYield_Bug_twowait
+run GraceYield GraceYield_Bug_noclosewake
+run GraceYield GraceYield_Bug_noawaitwake
+# A blocked waiter is always woken, with no clock (wake.go): count, take the generation, check, block; store, then wake.
+run Wake Wake
+for c in token checkfirst countlate wakefirst; do
+  run Wake Wake_Bug_$c
+done
+# The waiters of a grace period (mvcc.go graceWait, graceWaitReads), one at a time: the flusher, and a WriteTx's
+# begin, which gives up on a View once its timer runs out. A few minutes each. The three with both waiters at once
+# (GraceWake, GraceWake_free, GraceWake_Bug_token) are larger, and left to ./check.sh.
+run GraceWake GraceWake_flusher
+run GraceWake GraceWake_reads
+run GraceWake GraceWake_reads_atonce
+for c in tryfirst noleavewake noretrywake noreleasewake nomissrecheck noawaitwake noviewcheck viewcountlate notimeoutwake; do
+  run GraceWake GraceWake_Bug_$c
+done

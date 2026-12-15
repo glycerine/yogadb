@@ -1620,13 +1620,91 @@ chunks (`flushAwaited`, `yieldFlush`, FYield in NewLocking.tla), which
 needs the grace period to be suspendable (`graceBusy` is held across the
 wait) and the second frozen slot; that is a change to the locking
 protocol, to be modeled in NewLocking.tla first. Modeled in `GraceYield.tla`
-(aa60d9f) and built: the flusher's grace period polls
-`graceEndedSince` and yields `flushMu` to a waiter (`lockFlushWaiter`,
+(aa60d9f) and built: the flusher's grace period tries
+`graceEndedSince` (polling it then; blocked between tries now, below) and yields `flushMu` to a waiter (`lockFlushWaiter`,
 which a WriteTx begun with a View open uses); a WriteTx that must
 install a frozen memtable whose grace period has not ended fails with
 `ErrMemoryFull` instead of waiting, as a Put at the hard cap does. One
 frozen slot suffices; a second without the failure would still hang
 (`GraceYield_Bug_twowait`). `TestUpdateWhileViewOpenBehindFlush`.
+
+**The waits block: no sleep, yield or spin (af9afdc).** The grace period,
+`commitWait`, the lock waits of locks.go and the interval cache's wait for
+a load all polled: `runtime.Gosched`, then `time.Sleep`. A sleep needs the
+clock, and under `testing/synctest` the clock moves only when every
+goroutine of the bubble is durably blocked; one waiting for a `sync.Mutex`
+is not. A caller that held its own mutex across `Sync`, with another
+goroutine waiting for that mutex, stopped the clock, and the flusher's
+sleep in its grace period never ended (brief, `TestDST_PerDocLinearizable`;
+here `TestSyncUnderCallerMutexInBubble`). Now each of these waits is a
+`waker` (wake.go): a `sync.Cond`, whose `Wait` is durably blocking, and a
+generation counter. The waiter counts itself, takes the generation, checks
+its condition with no lock held, and blocks until the generation has
+moved; whoever changes the condition stores the change, then moves the
+generation and broadcasts, if a waiter is counted. `TestNoPollingInTheDatabase`
+scans the production source for `time.Sleep`, `runtime.Gosched` and
+empty-bodied loops. Three timers remain, and none is a wait for a
+condition: `flusherPause` (the turn a flush leaves the readers between two
+chunks), the flusher's ticker, and `graceViewWait`, 2ms, after which a
+WriteTx's begin gives up on a View in its way and returns `ErrMemoryFull`
+(giving up at once refused 97% of the Updates of a mixed workload; the
+View's closing wakes the waiter whatever the clock does).
+
+What wakes a grace period's waiter: a reader whose decrement empties its
+counter, if the epoch has moved since it registered (`unregister`), and
+always on `register`'s retry; whoever lets `graceBusy` go, if a waiter's
+try failed on it meanwhile (`missed`); `awaitFlush`; the timer. Views are
+counted by parity (`views`) before they count as readers, so that the
+waiter that must not wait long for one can tell. Modeled: `Wake.tla` is
+the waker alone, `GraceWake.tla` the grace period's two waiters, the
+flusher (`graceWait`) and a WriteTx's begin (`graceWaitReads`); each rule
+has a switch, and with it off a waiter sleeps for good (`Returns`,
+`WaitersReturn`).
+
+| Config | Instance | Distinct states | Result |
+|---|---|---|---|
+| `Wake` | 3 waiters, 2 changers, 4 changes | 24,207 | pass |
+| `Wake_Bug_token` | a wake that wakes one waiter, not all | 12,879 | `Returns` violated |
+| `Wake_Bug_checkfirst` | the condition checked before the generation is taken | 24,778 | `Returns` violated |
+| `Wake_Bug_countlate` | the waiter counted after its check | 70,569 | `Returns` violated |
+| `Wake_Bug_wakefirst` | the wake before the store | 25,878 | `Returns` violated |
+| `GraceYield_Bug_noclosewake` | no wake when the View closes | 9,055 | `FlushCompletes` violated |
+| `GraceYield_Bug_noawaitwake` | no wake when an Update starts to wait for `flushMu` | 9,919 | `UpdatesReturn`, `FlushCompletes` violated |
+| `GraceWake_flusher` | the flusher, 2 readers (one a View), 2 stripes, an advancing writer | 4,709,636 | pass |
+| `GraceWake_reads` | a WriteTx's begin, the same, with the timer | 4,322,121 | pass |
+| `GraceWake_reads_atonce` | as `GraceWake_reads`, giving up on a View at once | 1,691,161 | pass |
+| `GraceWake_Bug_tryfirst` | the try before the generation is taken | | `WaitersReturn` violated |
+| `GraceWake_Bug_noleavewake` | no wake by the reader that empties its counter | | `WaitersReturn` violated |
+| `GraceWake_Bug_noretrywake` | no wake on `register`'s retry | | `WaitersReturn` violated |
+| `GraceWake_Bug_noreleasewake` | no wake when `graceBusy` is let go | | `WaitersReturn` violated |
+| `GraceWake_Bug_nomissrecheck` | `graceBusy` not read again after `missed` is set | | `WaitersReturn` violated |
+| `GraceWake_Bug_noawaitwake` | no wake by `awaitFlush` | | `WaitersReturn` violated |
+| `GraceWake_Bug_noviewcheck` | the WriteTx's begin does not look for a View | | `WaitersReturn` violated |
+| `GraceWake_Bug_viewcountlate` | a View counted in `views` after it counts as a reader | | `WaitersReturn` violated |
+| `GraceWake_Bug_notimeoutwake` | the timer sets its flag and wakes no one | | `WaitersReturn` violated |
+
+**Fail-stop (b4ec998, c5dcbf2 and the commit after; failstop.go).** A
+write to the disk that fails inside the database panics. A flush that
+panicked kept `flushMu`, and at times the read stripes and the writers;
+so did a WriteTx's begin that installs what is frozen (`beginSharedTx`).
+`lockMaint`, and Update, BeginUpdate, DeleteRange and Clear on the
+exclusive path, finish the flush under way before their defer of the
+unlock is in place, and kept the exclusive lock. A caller that recovered
+the panic and called `Close` waited for a lock that no one held (tube's
+backend fault matrix, an hour at its first failed block write). Now the
+panic stops the database (`failStop`) and lets every lock go before it
+goes on; a stopped database writes nothing more: a session's calls return
+a `FailStopError`, the flusher does nothing, no auto-vacuum starts from
+the defer of the panicking call, and `Close` closes the files without
+flushing, so that the directory reopens as after a crash at the failed
+write (what was written with no Sync after it and was still in the
+MEMWAL's buffer is lost, as in a crash). `TestCloseAfterFlushPanic`,
+`TestLockMaintPanicLetsGo`, `TestCloseAfterExclusivePanic`,
+`TestExclusiveBeginPanicLetsGo`, `TestSharedTxBeginPanicLetsGo`. A read
+that fails (`iterIOErr`) stops nothing: its caller returns it as an
+error. Not covered: a panic inside a WriteTx that its caller began with
+BeginUpdate (the caller rolls it back), and the snapshot calls, which
+turn panics into errors themselves (`snapshotIOError`).
 
 **Newer unified_bench (gomap `recent`, b66b508e6), 20a3152 against
 master, 3 rounds a configuration.** Prefix Scan 2.0-2.9M keys/s against
