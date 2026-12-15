@@ -512,7 +512,7 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 		}
 		// A batch is not part of an open WriteTx; CommitGetMetrics
 		// takes the whole database.
-		if ses.inMerge > 0 || ses.tx() != nil || (wantMetrics && ses.holding() != "") {
+		if ses.inMerge() || ses.tx() != nil || (wantMetrics && ses.holds()) {
 			return HLCInterval{}, nil, ses.nested(op)
 		}
 	}
@@ -4678,8 +4678,8 @@ func (db *FlexDB) find(s *SessionPerGoro, smod SearchModifier, key string) (kvc 
 		return nil, false, err
 	}
 	if s != nil {
-		s.views++ // a View of the session's while it lasts
-		defer func() { s.views-- }()
+		s.pushOp(opFind) // a View of the session's while it lasts
+		defer s.popOp(opFind)
 	}
 	defer tx.Close()
 	kvc, exact, err = tx.Find(smod, key)

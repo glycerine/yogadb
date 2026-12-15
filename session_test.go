@@ -165,8 +165,8 @@ func TestSessionInsideView(t *testing.T) {
 	noHang(t, "after View", func() {
 		wantOK(t, "Sync after View", s.Sync())
 		wantOK(t, "Update after View", s.Update(func(*WriteTx) error { return nil }))
-		if s.views != 0 {
-			t.Fatalf("views = %d after View", s.views)
+		if s.holds() {
+			t.Fatalf("open = %v after View", s.open)
 		}
 	})
 }
@@ -350,8 +350,8 @@ func TestSessionInsideMerge(t *testing.T) {
 			return s.Merge("m3", check("session Merge inside Update", rw))
 		}))
 	})
-	if s.inMerge != 0 {
-		t.Fatalf("inMerge = %d", s.inMerge)
+	if s.holds() {
+		t.Fatalf("open = %v after the merges", s.open)
 	}
 	for _, k := range []string{"m", "m2", "m3"} {
 		if _, ok, _, _, _ := s.Get(k); !ok {
@@ -374,8 +374,8 @@ func TestMergePanicReleasesStripe(t *testing.T) {
 	if !did {
 		t.Fatalf("Merge did not pass on the callback's panic")
 	}
-	if s.inMerge != 0 {
-		t.Fatalf("inMerge = %d after a panic", s.inMerge)
+	if s.holds() {
+		t.Fatalf("open = %v after a panic", s.open)
 	}
 	noHang(t, "writes after the panic", func() {
 		for i := 0; i < 100; i++ {
@@ -460,8 +460,8 @@ func TestReadOnlyTxDoubleClose(t *testing.T) {
 	if !SessionDebug {
 		ro.Close()
 	}
-	if s.views != 0 {
-		t.Fatalf("views = %d", s.views)
+	if s.holds() {
+		t.Fatalf("open = %v", s.open)
 	}
 	// A Close inside View, of the View's own tx, does not end it early.
 	wantOK(t, "View", s.View(func(ro *ReadOnlyTx) error {
@@ -584,14 +584,22 @@ func TestSessionNestedErrorSaysWhat(t *testing.T) {
 	s := db.NewSessionPerGoro()
 	s.View(func(*ReadOnlyTx) error {
 		err := s.Sync()
-		if err == nil || !strings.Contains(err.Error(), "Sync inside a View") {
+		want := "Sync inside 1 View"
+		if SessionDebug {
+			want = "Sync inside View"
+		}
+		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("err = %v", err)
 		}
 		return nil
 	})
 	s.Update(func(*WriteTx) error {
 		err := s.Sync()
-		if err == nil || !strings.Contains(err.Error(), "Sync inside a WriteTx") {
+		want := "Sync inside 1 Update"
+		if SessionDebug {
+			want = "Sync inside Update"
+		}
+		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("err = %v", err)
 		}
 		return nil
@@ -745,4 +753,87 @@ func TestIterGetAnySizeInlineHlc(t *testing.T) {
 		}
 		return nil
 	}))
+}
+
+// nestViews opens depth Views, each inside the last, as helper functions
+// that each open their own would, and calls fn in the innermost.
+func nestViews(t *testing.T, s *SessionPerGoro, depth int, fn func()) {
+	if depth == 0 {
+		fn()
+		return
+	}
+	wantOK(t, "nested View", s.View(func(ro *ReadOnlyTx) error {
+		if _, ok, _, _, _ := ro.Get("a"); !ok {
+			t.Fatalf("View at depth %d lost a", depth)
+		}
+		// An ordered Find and a BeginView in each.
+		kvc, _, err := s.Find(GTE, "")
+		wantOK(t, "Find", err)
+		kvc.Close()
+		bv, err := s.BeginView()
+		wantOK(t, "BeginView", err)
+		defer bv.Close()
+		nestViews(t, s, depth-1, fn)
+		return nil
+	}))
+}
+
+// TestSessionDeepNesting: Views nest to any depth, as helper functions
+// open them; the rules hold at every depth, and the session ends with
+// nothing open.
+func TestSessionDeepNesting(t *testing.T) {
+	db, _ := openTestDB(t, nil)
+	s := db.NewSessionPerGoro()
+	_, err := s.Put("a", []byte("1"), 0)
+	wantOK(t, "Put", err)
+	noHang(t, "deep", func() {
+		nestViews(t, s, 20, func() {
+			if n := s.viewsOpen(); n != 40 {
+				t.Fatalf("viewsOpen = %d, want 40", n)
+			}
+			err := s.Sync()
+			wantNested(t, "Sync at depth 20", err)
+			if !SessionDebug && !strings.Contains(err.Error(), "20 View, 20 BeginView") {
+				t.Fatalf("err = %v", err)
+			}
+			if SessionDebug && !strings.Contains(err.Error(), "View > BeginView > View") {
+				t.Fatalf("err = %v", err)
+			}
+			_, err = s.Put("b", []byte("2"), 0)
+			wantOK(t, "Put at depth 20", err)
+		})
+		// A BeginView handle that outlives the View it was opened in.
+		var kept *ReadOnlyTx
+		wantOK(t, "View", s.View(func(*ReadOnlyTx) error {
+			kept, err = s.BeginView()
+			return err
+		}))
+		wantNested(t, "Sync with a BeginView open", s.Sync())
+		kept.Close()
+		if s.holds() {
+			t.Fatalf("open = %v at the end", s.open)
+		}
+		wantOK(t, "Sync", s.Sync())
+	})
+}
+
+// TestSessionNoAllocs: the checks a Get makes allocate nothing.
+func TestSessionNoAllocs(t *testing.T) {
+	if SessionDebug {
+		t.Skip("debug mode records stacks")
+	}
+	db, _ := openTestDB(t, nil)
+	s := db.NewSessionPerGoro()
+	s.Put("a", []byte("1"), 0)
+	n := testing.AllocsPerRun(100, func() {
+		if err := s.inMergeErr("Get"); err != nil {
+			t.Fatal(err)
+		}
+		s.pushOp(opView)
+		s.popOp(opView)
+		_ = s.holds()
+	})
+	if n != 0 {
+		t.Fatalf("allocs = %v", n)
+	}
 }

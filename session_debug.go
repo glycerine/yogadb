@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"weak"
 )
@@ -38,14 +39,44 @@ type sessionDebug struct {
 	s    weak.Pointer[SessionPerGoro]
 	db   *FlexDB
 	goid int
-	// open is what the session has open, innermost last, with the stack
-	// where each began.
-	open []openRec
+	// ops is what the session has open, outermost first, with where
+	// each began.
+	ops []opRec
 }
 
-type openRec struct {
-	what  string
+type opRec struct {
+	op    sessOp
 	stack string
+}
+
+func (d *sessionDebug) push(op sessOp) {
+	if d != nil {
+		d.ops = append(d.ops, opRec{op: op, stack: string(thisStack())})
+	}
+}
+
+// pop removes the newest entry of kind op.
+func (d *sessionDebug) pop(op sessOp) {
+	if d == nil {
+		return
+	}
+	for i := len(d.ops) - 1; i >= 0; i-- {
+		if d.ops[i].op == op {
+			d.ops = append(d.ops[:i], d.ops[i+1:]...)
+			return
+		}
+	}
+}
+
+func (d *sessionDebug) chain() string {
+	var b strings.Builder
+	for i, r := range d.ops {
+		if i > 0 {
+			b.WriteString(" > ")
+		}
+		b.WriteString(r.op.String())
+	}
+	return b.String()
 }
 
 // sessionRegistry maps a goroutine's number to the debug state of its
@@ -117,25 +148,6 @@ func goroSessions(goid int) []*sessionDebug {
 	return out
 }
 
-func (d *sessionDebug) opened(what string) {
-	if d == nil {
-		return
-	}
-	d.open = append(d.open, openRec{what: what, stack: string(thisStack())})
-}
-
-func (d *sessionDebug) closed(what string) {
-	if d == nil {
-		return
-	}
-	for i := len(d.open) - 1; i >= 0; i-- {
-		if d.open[i].what == what {
-			d.open = append(d.open[:i], d.open[i+1:]...)
-			return
-		}
-	}
-}
-
 func (d *sessionDebug) doubleClose(op string) {
 	if d == nil {
 		return
@@ -157,11 +169,11 @@ func (s *SessionPerGoro) checkOwner() {
 // openedAt says, in debug mode, where the session's innermost open
 // transaction began.
 func (s *SessionPerGoro) openedAt() string {
-	if s == nil || s.dbg == nil || len(s.dbg.open) == 0 {
+	if s == nil || s.dbg == nil || len(s.dbg.ops) == 0 {
 		return ""
 	}
-	r := s.dbg.open[len(s.dbg.open)-1]
-	return fmt.Sprintf(" (%s opened at:\n%s)", r.what, r.stack)
+	r := s.dbg.ops[len(s.dbg.ops)-1]
+	return fmt.Sprintf(" (%s opened at:\n%s)", r.op, r.stack)
 }
 
 // sessionDebugCheckClose panics if a session of the calling goroutine

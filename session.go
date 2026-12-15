@@ -3,6 +3,7 @@ package yogadb
 import (
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // SessionPerGoro is one goroutine's handle on the database. Every read,
@@ -39,18 +40,82 @@ import (
 //     callback is a function of the old value.
 type SessionPerGoro struct {
 	db *FlexDB
-	// views is the number of Views this session has open: View,
-	// BeginView, and ordered Finds under way. Views backed by a WriteTx
-	// are not counted.
-	views int32
+	// open counts what the session has open, by kind: Views (any number,
+	// nested to any depth, as helper functions open them), a WriteTx,
+	// Merge callbacks. In debug mode dbg.ops also keeps them in order,
+	// with where each began.
+	open [opKinds]int32
 	// wtx is the WriteTx this session has open, if any. tx() clears it
 	// once it is done.
-	wtx *WriteTx
-	// inMerge is set while a Merge callback of this session runs.
-	inMerge int32
-	closed  bool
+	wtx    *WriteTx
+	closed bool
 	// dbg is set when SessionDebug was on at NewSessionPerGoro.
 	dbg *sessionDebug
+}
+
+// sessOp is a kind of thing a session can have open.
+type sessOp uint8
+
+const (
+	opView        sessOp = iota + 1 // View
+	opBeginView                     // BeginView, until Close
+	opFind                          // an ordered Find's internal View
+	opTxView                        // a View or BeginView backed by the open WriteTx
+	opUpdate                        // Update
+	opBeginUpdate                   // BeginUpdate, until Commit or Rollback
+	opMerge                         // a Merge callback
+	opKinds
+)
+
+func (o sessOp) String() string {
+	switch o {
+	case opView:
+		return "View"
+	case opBeginView:
+		return "BeginView"
+	case opFind:
+		return "Find"
+	case opTxView:
+		return "View of the WriteTx"
+	case opUpdate:
+		return "Update"
+	case opBeginUpdate:
+		return "BeginUpdate"
+	case opMerge:
+		return "Merge callback"
+	}
+	return "?"
+}
+
+// pushOp records that op is open.
+func (s *SessionPerGoro) pushOp(op sessOp) {
+	s.open[op]++
+	s.dbg.push(op)
+}
+
+// popOp records that op has ended. Entries made by View, Update, Merge
+// and an ordered Find end in LIFO order; a BeginView or BeginUpdate ends
+// when its handle is closed, which may be out of order.
+func (s *SessionPerGoro) popOp(op sessOp) {
+	if s.open[op] > 0 {
+		s.open[op]--
+		s.dbg.pop(op)
+	}
+}
+
+// holds reports whether the session has anything open.
+func (s *SessionPerGoro) holds() bool {
+	s.tx()
+	return s.open != [opKinds]int32{}
+}
+
+// inMerge reports whether a Merge callback of the session is running.
+func (s *SessionPerGoro) inMerge() bool { return s.open[opMerge] > 0 }
+
+// viewsOpen is the number of the session's real Views: those in the view
+// group, which a View opened now rejoins (SESSIONS.md 4.4).
+func (s *SessionPerGoro) viewsOpen() int32 {
+	return s.open[opView] + s.open[opBeginView] + s.open[opFind]
 }
 
 // ErrNestedTx is returned by a call that would wait for its own
@@ -96,21 +161,35 @@ func (s *SessionPerGoro) Close() error {
 func (s *SessionPerGoro) tx() *WriteTx {
 	if s.wtx != nil && s.wtx.done {
 		s.wtx = nil
+		// Its Views ended with it, closed or not.
+		for s.open[opTxView] > 0 {
+			s.popOp(opTxView)
+		}
+		s.popOp(opBeginUpdate)
 	}
 	return s.wtx
 }
 
-// holding names what the session has open, or is "" if nothing.
+// holding names what the session has open, or is "" if nothing: in
+// debug mode in order, outermost first ("View > Update > Merge
+// callback"), otherwise by kind ("2 View, 1 Merge callback").
 func (s *SessionPerGoro) holding() string {
-	switch {
-	case s.inMerge > 0:
-		return "a Merge callback"
-	case s.tx() != nil:
-		return "a WriteTx"
-	case s.views > 0:
-		return "a View"
+	if !s.holds() {
+		return ""
 	}
-	return ""
+	if s.dbg != nil {
+		return s.dbg.chain()
+	}
+	var b strings.Builder
+	for op := sessOp(1); op < opKinds; op++ {
+		if n := s.open[op]; n > 0 {
+			if b.Len() > 0 {
+				b.WriteString(", ")
+			}
+			fmt.Fprintf(&b, "%d %v", n, op)
+		}
+	}
+	return b.String()
 }
 
 // ready returns ErrClosed if the session or its database is closed.
@@ -137,7 +216,7 @@ func (s *SessionPerGoro) refuse(op string) error {
 	if err := s.ready(); err != nil {
 		return err
 	}
-	if s.holding() != "" || s.dbg.othersHolding() != "" {
+	if s.holds() || s.dbg.othersHolding() != "" {
 		return s.nested(op)
 	}
 	return nil
@@ -150,7 +229,7 @@ func (s *SessionPerGoro) mayWaitForViews(op string) error {
 	if s == nil {
 		return nil
 	}
-	if s.holding() != "" || s.dbg.othersHolding() != "" {
+	if s.holds() || s.dbg.othersHolding() != "" {
 		return s.nested(op)
 	}
 	return nil
@@ -161,7 +240,7 @@ func (s *SessionPerGoro) inMergeErr(op string) error {
 	if err := s.ready(); err != nil {
 		return err
 	}
-	if s.inMerge > 0 {
+	if s.inMerge() {
 		return s.nested(op)
 	}
 	return nil
@@ -170,8 +249,8 @@ func (s *SessionPerGoro) inMergeErr(op string) error {
 // mergeFn wraps a Merge callback so the session knows it is inside one.
 func (s *SessionPerGoro) mergeFn(fn func(oldVal []byte, exists bool, oldVtyp uint64) (newVal []byte, write bool, doDelete bool, newVtyp uint64)) func(oldVal []byte, exists bool, oldVtyp uint64) (newVal []byte, write bool, doDelete bool, newVtyp uint64) {
 	return func(oldVal []byte, exists bool, oldVtyp uint64) ([]byte, bool, bool, uint64) {
-		s.inMerge++
-		defer func() { s.inMerge-- }()
+		s.pushOp(opMerge)
+		defer s.popOp(opMerge)
 		return fn(oldVal, exists, oldVtyp)
 	}
 }
@@ -473,16 +552,16 @@ func (s *SessionPerGoro) View(fn func(ro *ReadOnlyTx) error) (err error) {
 	if tx := s.tx(); tx != nil {
 		ro := tx.backedView()
 		ro.managed = true
-		defer func() { ro.done = true }()
+		s.pushOp(opTxView)
+		defer func() {
+			ro.done = true
+			s.popOp(opTxView)
+		}()
 		defer recoverIterIOErr(&err)
 		return fn(ro)
 	}
-	s.views++
-	s.dbg.opened("View")
-	defer func() {
-		s.views--
-		s.dbg.closed("View")
-	}()
+	s.pushOp(opView)
+	defer s.popOp(opView)
 	return s.db.view(s, fn)
 }
 
@@ -492,15 +571,17 @@ func (s *SessionPerGoro) BeginView() (*ReadOnlyTx, error) {
 		return nil, err
 	}
 	if tx := s.tx(); tx != nil {
-		return tx.backedView(), nil
+		ro := tx.backedView()
+		ro.op = opTxView
+		s.pushOp(opTxView)
+		return ro, nil
 	}
 	ro, err := s.db.beginView(s)
 	if err != nil {
 		return nil, err
 	}
-	ro.counted = true
-	s.views++
-	s.dbg.opened("BeginView")
+	ro.op = opBeginView
+	s.pushOp(opBeginView)
 	return ro, nil
 }
 
@@ -546,10 +627,13 @@ func (s *SessionPerGoro) Update(fn func(rw *WriteTx) error) (err error) {
 	return s.db.update(func(rw *WriteTx) error {
 		rw.ses = s
 		s.wtx = rw
-		s.dbg.opened("Update")
+		s.pushOp(opUpdate)
 		defer func() {
 			s.wtx = nil
-			s.dbg.closed("Update")
+			s.popOp(opUpdate)
+			for s.open[opTxView] > 0 {
+				s.popOp(opTxView)
+			}
 		}()
 		return fn(rw)
 	})
@@ -566,7 +650,7 @@ func (s *SessionPerGoro) BeginUpdate() (*WriteTx, error) {
 	}
 	tx.ses = s
 	s.wtx = tx
-	s.dbg.opened("BeginUpdate")
+	s.pushOp(opBeginUpdate)
 	return tx, nil
 }
 
@@ -777,7 +861,7 @@ func (s *SessionPerGoro) CumulativeMetrics() (*Metrics, error) {
 	if err := s.ready(); err != nil {
 		return nil, err
 	}
-	if s.inMerge > 0 || s.tx() != nil {
+	if s.inMerge() || s.tx() != nil {
 		return nil, s.nested("CumulativeMetrics")
 	}
 	return s.db.cumulativeMetrics(), nil

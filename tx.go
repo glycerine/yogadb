@@ -316,7 +316,7 @@ func (tx *WriteTx) usable() error {
 		if err := tx.checkOpen(); err != nil {
 			return err
 		}
-		if s.inMerge > 0 {
+		if s.inMerge() {
 			return s.nested("a WriteTx call")
 		}
 	}
@@ -822,8 +822,9 @@ var _ ReadOnlyDB = (*ReadOnlyTx)(nil)
 // transaction. Methods must not be used after the callback returns.
 type ReadOnlyTx struct {
 	txBase
-	// counted: a session's BeginView, counted in its views until Close.
-	counted bool
+	// op is the session's stack entry for a BeginView (opBeginView, or
+	// opTxView backed by a WriteTx), which Close removes; 0 for others.
+	op sessOp
 	// managed: the View's own transaction, ended by View, not by Close.
 	managed bool
 	// w is set for a View backed by a WriteTx: one opened by a session
@@ -1284,12 +1285,15 @@ func (rtx *ReadOnlyTx) Close() {
 	}
 	if rtx.w != nil {
 		rtx.done = true
+		// After the WriteTx ended, its session already let its Views go.
+		if s := rtx.ses; s != nil && rtx.op != 0 && !rtx.w.done {
+			s.popOp(rtx.op)
+		}
 		return
 	}
 	rtx.end()
 	rtx.db.topMutRW.RUnlock()
-	if s := rtx.ses; s != nil && rtx.counted {
-		s.views--
-		s.dbg.closed("BeginView")
+	if s := rtx.ses; s != nil && rtx.op != 0 {
+		s.popOp(rtx.op)
 	}
 }
