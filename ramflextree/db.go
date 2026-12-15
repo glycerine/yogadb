@@ -1948,21 +1948,19 @@ func (db *FlexDB) writeLockHeldCoversAllKeys(begKey, endKey string, begInclusive
 // Caller must hold topMutRW.Lock().
 func (db *FlexDB) writeLockHeldDeleteAll() error {
 
-	if db.curTx != nil && db.curTx.saveBeforeWipe() {
-		// The open WriteTx has kept the structures we are about to
-		// drop, for its Rollback; it gets a fresh memtable to clear
-		// and its cache must not be destroyed.
-		db.mt.bt = newMemtable().bt
-	} else {
-		db.cache.destroyAll()
+	if db.curTx != nil {
+		// Inside a WriteTx the delete-all is not undone: it becomes the
+		// transaction's rollback baseline, as in yogadb.
+		db.curTx.newBaseline()
 	}
+	db.cache.destroyAll()
 
 	// 1. Clear memtable.
 	db.mt.bt.Clear()
 	db.mt.empty = true
 	db.mt.size = 0
 
-	// 2. The interval cache was destroyed above (unless a WriteTx kept it).
+	// 2. The interval cache was destroyed above.
 
 	// 3. Re-create a fresh FlexSpace.
 	db.ff = NewFlexSpace()

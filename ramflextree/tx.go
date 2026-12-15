@@ -237,12 +237,6 @@ type WriteTx struct {
 	// order the keys were first written. touched indexes it by key.
 	undo    []txUndo
 	touched map[string]struct{}
-
-	// wiped holds what the database was just before the first fast
-	// delete-all (Clear(true), or a DeleteRange covering every key) in
-	// the transaction, so that Rollback can put it all back. Writes
-	// after it are not logged: restoring wiped discards them.
-	wiped *txWipeSave
 }
 
 // txUndo is one undo-log record: key's version before the transaction
@@ -253,18 +247,6 @@ type txUndo struct {
 	value   []byte
 	vtyp    uint64
 	hlc     HLC
-}
-
-// txWipeSave is the database state a fast delete-all replaces.
-type txWipeSave struct {
-	mt                  memtable
-	ff                  *FlexSpace
-	tree                *memSparseIndexTree
-	cache               *intervalCache
-	liveKeys            int64
-	liveBigKeys         int64
-	liveSmallKeys       int64
-	logicalBytesWritten int64
 }
 
 var _ WritableDB = (*WriteTx)(nil)
@@ -310,9 +292,6 @@ func (tx *WriteTx) backedView() *ReadOnlyTx {
 // the transaction writes key. Called by writeLockHeldPutAt just before
 // it changes key.
 func (tx *WriteTx) touch(key string) error {
-	if tx.wiped != nil {
-		return nil // Rollback restores the wipe's save, which discards this write.
-	}
 	if _, ok := tx.touched[key]; ok {
 		return nil
 	}
@@ -346,46 +325,19 @@ func (tx *WriteTx) touch(key string) error {
 	return nil
 }
 
-// saveBeforeWipe is called by writeLockHeldDeleteAll before it drops the
-// database's memtable, FlexSpace, sparse index and cache. On the
-// transaction's first wipe it keeps them for Rollback and returns true:
-// the caller must then neither clear the kept memtable nor destroy the
-// kept cache.
-func (tx *WriteTx) saveBeforeWipe() bool {
-	if tx.wiped != nil {
-		return false
-	}
-	db := tx.db
-	tx.wiped = &txWipeSave{
-		mt:                  db.mt,
-		ff:                  db.ff,
-		tree:                db.tree,
-		cache:               db.cache,
-		liveKeys:            db.liveKeys,
-		liveBigKeys:         db.liveBigKeys,
-		liveSmallKeys:       db.liveSmallKeys,
-		logicalBytesWritten: db.LogicalBytesWritten,
-	}
-	return true
+// newBaseline is called by writeLockHeldDeleteAll inside the transaction:
+// a delete-all (Clear(true), or a DeleteRange covering every key) is not
+// rolled back, as in yogadb. It becomes the rollback baseline: the undo
+// log is dropped, and later writes are logged as in a fresh transaction.
+func (tx *WriteTx) newBaseline() {
+	tx.undo = nil
+	tx.touched = nil
 }
 
 // undoAll puts the database back as it was when the transaction began.
 func (tx *WriteTx) undoAll() (err error) {
 	db := tx.db
 	defer recoverIterIOErr(&err)
-	if w := tx.wiped; w != nil {
-		db.cache.destroyAll()
-		db.mt = w.mt
-		db.ff = w.ff
-		db.tree = w.tree
-		db.cache = w.cache
-		db.liveKeys = w.liveKeys
-		db.liveBigKeys = w.liveBigKeys
-		db.liveSmallKeys = w.liveSmallKeys
-		db.LogicalBytesWritten = w.logicalBytesWritten
-		db.flushSeq++
-		tx.wiped = nil
-	}
 	for i := len(tx.undo) - 1; i >= 0; i-- {
 		u := tx.undo[i]
 		var err error
@@ -412,7 +364,6 @@ func (tx *WriteTx) finish() {
 	tx.closeAll()
 	tx.undo = nil
 	tx.touched = nil
-	tx.wiped = nil
 	if tx.db.curTx == tx {
 		tx.db.curTx = nil
 	}
@@ -576,9 +527,16 @@ func (tx *WriteTx) LenBigSmallExact() (big, small int64) {
 // and empty endKey continues through the last key. When includeLarge is false,
 // VLOG-stored keys are skipped (in RAM-only mode there are none).
 // If allGone is true, the fast delete-all path reinitialized the database
-// and all previously obtained iterators and KV references are invalidated.
+// immediately and cannot be rolled back; previously obtained iterators and KV
+// references are invalidated.
 //
-// Rollback restores every key DeleteRange removed, allGone or not.
+// Transactional caveat: when allGone is true inside a WriteTx, DeleteRange
+// immediately applies this destructive operation and makes the resulting
+// database state the new rollback baseline for the same WriteTx. Later writes
+// in the transaction are allowed and behave as if a fresh WriteTx had just
+// started: Commit keeps them, while Rollback discards only those later writes.
+// The allGone delete itself is not rolled back. Rollback restores what a
+// DeleteRange or Clear that was not allGone removed.
 func (tx *WriteTx) DeleteRange(includeLarge bool, begKey, endKey string, begInclusive, endInclusive bool) (n int64, allGone bool, err error) {
 	if err := tx.usable(); err != nil {
 		return 0, false, err
@@ -590,8 +548,16 @@ func (tx *WriteTx) DeleteRange(includeLarge bool, begKey, endKey string, begIncl
 // keys are deleted; VLOG-stored keys survive (in RAM-only mode every
 // value is inline). When allGone is true, the database was reinitialized
 // and all previously obtained iterators and KV references are invalidated.
+// The fast allGone path cannot be rolled back; Rollback can only discard
+// later writes in the same WriteTx.
 //
-// Rollback restores every key Clear removed, allGone or not.
+// Transactional caveat: when allGone is true inside a WriteTx, Clear
+// immediately applies this destructive operation and makes the resulting
+// database state the new rollback baseline for the same WriteTx. Later writes
+// in the transaction are allowed and behave as if a fresh WriteTx had just
+// started: Commit keeps them, while Rollback discards only those later writes.
+// The allGone clear itself is not rolled back. Rollback restores what a
+// DeleteRange or Clear that was not allGone removed.
 func (tx *WriteTx) Clear(includeLarge bool) (allGone bool, err error) {
 	if err := tx.usable(); err != nil {
 		return false, err

@@ -314,22 +314,6 @@ func TestWriteTxRollbackRestores(t *testing.T) {
 				t.Fatalf("DeleteRange: n=%d allGone=%v err=%v", n, allGone, err)
 			}
 		}},
-		{"delete range all (allGone)", func(t *testing.T, tx *WriteTx) {
-			_, allGone, err := tx.DeleteRange(true, "", "", false, false)
-			if err != nil || !allGone {
-				t.Fatalf("DeleteRange: allGone=%v err=%v", allGone, err)
-			}
-			if tx.LenExact() != 0 {
-				t.Fatalf("LenExact after delete-all = %d", tx.LenExact())
-			}
-			// writes after the wipe are undone too
-			if _, err := tx.Put("k001", []byte("after wipe"), 5); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := tx.Put("zz", []byte("after wipe"), 5); err != nil {
-				t.Fatal(err)
-			}
-		}},
 		{"clear small", func(t *testing.T, tx *WriteTx) {
 			allGone, err := tx.Clear(false)
 			if err != nil || allGone {
@@ -337,27 +321,6 @@ func TestWriteTxRollbackRestores(t *testing.T) {
 			}
 			if tx.LenExact() != 0 {
 				t.Fatalf("LenExact after Clear(false) = %d", tx.LenExact())
-			}
-		}},
-		{"writes then clear all", func(t *testing.T, tx *WriteTx) {
-			if _, err := tx.Put("k002", []byte("before wipe"), 8); err != nil {
-				t.Fatal(err)
-			}
-			if err := tx.Delete("k007"); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := tx.Put("aaa", []byte("before wipe"), 8); err != nil {
-				t.Fatal(err)
-			}
-			allGone, err := tx.Clear(true)
-			if err != nil || !allGone {
-				t.Fatalf("Clear(true): allGone=%v err=%v", allGone, err)
-			}
-			if _, err := tx.Put("k002", []byte("after wipe"), 9); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := tx.Clear(true); err != nil {
-				t.Fatal(err)
 			}
 		}},
 	}
@@ -989,6 +952,77 @@ func TestDeleteRangeOpenBounds(t *testing.T) {
 		_, allGone, err = s.DeleteRange(true, "", "", true, true)
 		if err != nil || !allGone || must(s.LenExact()) != 0 {
 			t.Fatalf("all: allGone=%v err=%v len=%d", allGone, err, must(s.LenExact()))
+		}
+	}
+}
+
+// TestWriteTxDeleteAllIsBaseline: as in yogadb, a delete-all inside a
+// WriteTx (Clear(true), or a DeleteRange covering every key) is not rolled
+// back. It becomes the rollback baseline: writes before it are gone with
+// it, and Rollback discards only the writes after it, which Commit keeps.
+func TestWriteTxDeleteAllIsBaseline(t *testing.T) {
+	wipes := map[string]func(t *testing.T, tx *WriteTx){
+		"Clear(true)": func(t *testing.T, tx *WriteTx) {
+			allGone, err := tx.Clear(true)
+			if err != nil || !allGone {
+				t.Fatalf("Clear(true): allGone=%v err=%v", allGone, err)
+			}
+		},
+		"DeleteRange all": func(t *testing.T, tx *WriteTx) {
+			_, allGone, err := tx.DeleteRange(true, "", "", false, false)
+			if err != nil || !allGone {
+				t.Fatalf("DeleteRange: allGone=%v err=%v", allGone, err)
+			}
+		},
+	}
+	for name, wipe := range wipes {
+		for _, commit := range []bool{false, true} {
+			for _, synced := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/commit=%v/synced=%v", name, commit, synced), func(t *testing.T) {
+					db := openTestDB(t, nil)
+					apiPopulate(t, db, 40, synced)
+					tx, err := db.sess().BeginUpdate()
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, err := tx.Put("before", []byte("x"), 1); err != nil {
+						t.Fatal(err)
+					}
+					wipe(t, tx)
+					if _, err := tx.Put("after", []byte("y"), 2); err != nil {
+						t.Fatal(err)
+					}
+					if commit {
+						err = tx.Commit()
+					} else {
+						err = tx.Rollback()
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					n := must(db.sess().LenExact())
+					_, after, _, _, _ := db.sess().Get("after")
+					_, before, _, _, _ := db.sess().Get("before")
+					_, k001, _, _, _ := db.sess().Get("k001")
+					if before || k001 {
+						t.Fatalf("the wipe was rolled back: before=%v k001=%v", before, k001)
+					}
+					if commit && (!after || n != 1) {
+						t.Fatalf("after Commit: after=%v LenExact=%d, want true, 1", after, n)
+					}
+					if !commit && (after || n != 0) {
+						t.Fatalf("after Rollback: after=%v LenExact=%d, want false, 0", after, n)
+					}
+					apiCheckIntegrity(t, db)
+					// The state still takes writes, and syncs.
+					if _, err := db.sess().Put("k001", []byte("later"), 1); err != nil {
+						t.Fatal(err)
+					}
+					if err := db.sess().Sync(); err != nil {
+						t.Fatal(err)
+					}
+				})
+			}
 		}
 	}
 }
