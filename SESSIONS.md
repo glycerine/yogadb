@@ -1,6 +1,6 @@
 # Sessions: one handle per goroutine (`SessionPerGoro`)
 
-Status: plan, not yet built (2026-12-14).
+Status: built (steps 1 to 7 of section 10: 160fc9b through bc9924d). Still to do: only what is marked later (the watchdog of section 7, section 9).
 
 ## 1. The problem
 
