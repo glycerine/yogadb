@@ -172,7 +172,6 @@ func txFind(tx *txBase, smod SearchModifier, key string, x bool) (kvc *KVcloser,
 				kvc.Key = resultKey
 				kvc.Vtyp = vtyp
 				kvc.lockHeld = true
-			kvc.owner = tx
 				kvc.owner = tx
 				kvc.x = x
 				return
@@ -1220,9 +1219,10 @@ func (db *FlexDB) beginWriteTxLocked(managedByUpdate bool) (*WriteTx, error) {
 }
 
 // view is the body of SessionPerGoro.View.
-func (db *FlexDB) view(s *SessionPerGoro, fn func(ro *ReadOnlyTx) error) (err error) {
+// rejoin is set when the session has a View open already.
+func (db *FlexDB) view(s *SessionPerGoro, rejoin bool, fn func(ro *ReadOnlyTx) error) (err error) {
 	db.requireReadsAllowed()
-	db.topMutRW.RLock()
+	db.lockViewFor(rejoin)
 	tx := db.beginReadOnlyTx()
 	tx.ses = s
 	tx.managed = true
@@ -1253,11 +1253,21 @@ func (db *FlexDB) beginUpdate() (*WriteTx, error) {
 	return tx, nil
 }
 
+// lockViewFor joins the view group: by the turnstile, or, for a session
+// that has a View open already, by rejoinView.
+func (db *FlexDB) lockViewFor(rejoin bool) {
+	if rejoin {
+		db.topMutRW.rejoinView()
+	} else {
+		db.topMutRW.RLock()
+	}
+}
+
 // beginView is the body of SessionPerGoro.BeginView. s is the session
 // it is for, or nil for an internal caller.
 func (db *FlexDB) beginView(s *SessionPerGoro) (*ReadOnlyTx, error) {
 	db.requireReadsAllowed()
-	db.topMutRW.RLock()
+	db.lockViewFor(s != nil && s.viewsOpen() > 0)
 	if err := db.snapshotFault; err != nil {
 		db.topMutRW.RUnlock()
 		return nil, err

@@ -1628,11 +1628,11 @@ type FlexDB struct {
 	// (closed, snap, ...) off its cache line.
 	_ [56]byte
 
-	mergeOrder                    uint64
-	closed                        bool // idempotent Close.
+	mergeOrder uint64
+	closed     bool // idempotent Close.
 	// closedA is set as Close begins: sessions refuse new calls with
 	// ErrClosed from then on.
-	closedA atomic.Bool
+	closedA                       atomic.Bool
 	directoryLock                 io.Closer
 	snapshotLifetime              sync.Mutex // serializes Close with an End building outside topMutRW
 	snap                          *activeSnapshot

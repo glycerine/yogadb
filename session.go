@@ -344,8 +344,6 @@ func (s *SessionPerGoro) GetKV(key string) (kv *KVcloser, err error) {
 // an owned copy of the KV (safe to retain indefinitely). For scanning
 // beyond the found key, use Find inside a View or Update transaction.
 //
-// Goroutine safe. Acquires the read lock internally.
-//
 // Warning: if kvc != nil, the user must call Close() on the
 // returned kvc *KVcloser when done copying any Value out, or
 // else memory and resource leaks will ensue.
@@ -367,8 +365,6 @@ func (s *SessionPerGoro) Find(smod SearchModifier, key string) (kvc *KVcloser, e
 // is stored in the VLOG (kv.Large() returns true). For inline
 // values, it simply returns kv.Value. The returned bytes are
 // a fresh copy safe to retain.
-//
-// Goroutine safe. Acquires the read lock internally.
 func (s *SessionPerGoro) FetchLarge(kv *KV) (val []byte, vtyp uint64, hlc HLC, err error) {
 	if err = s.inMergeErr("FetchLarge"); err != nil {
 		return
@@ -385,7 +381,7 @@ func (s *SessionPerGoro) FetchLarge(kv *KV) (val []byte, vtyp uint64, hlc HLC, e
 // version is below the active memtable (a write does not look below it;
 // the flush settles the count). Exact after a flush with no writes since.
 // O(1): it reads the counters with no lock, so it never waits for a
-// writer. LenExact gives the exact count. Goroutine safe.
+// writer. LenExact gives the exact count.
 func (s *SessionPerGoro) LenApprox() int64 {
 	s.checkOwner()
 	if tx := s.tx(); tx != nil {
@@ -398,7 +394,7 @@ func (s *SessionPerGoro) LenApprox() int64 {
 // location.
 // big: keys whose values are stored in the VLOG (> 64 bytes).
 // small: keys whose values are stored inline.
-// O(1), with no lock. Goroutine safe.
+// O(1), with no lock.
 func (s *SessionPerGoro) LenApproxBigSmall() (big int64, small int64) {
 	s.checkOwner()
 	if tx := s.tx(); tx != nil {
@@ -412,7 +408,6 @@ func (s *SessionPerGoro) LenApproxBigSmall() (big int64, small int64) {
 // corrections together, so it waits for writes in flight (a large Batch,
 // an open WriteTx), and writers wait for it; the corrections may need
 // lookups in the lower layer. LenApprox estimates with no wait.
-// Goroutine safe.
 func (s *SessionPerGoro) LenExact() (int64, error) {
 	if err := s.inMergeErr("LenExact"); err != nil {
 		return 0, err
@@ -424,7 +419,7 @@ func (s *SessionPerGoro) LenExact() (int64, error) {
 }
 
 // LenBigSmallExact returns LenExact's count partitioned by storage
-// location (see LenApproxBigSmall). Goroutine safe.
+// location (see LenApproxBigSmall).
 func (s *SessionPerGoro) LenBigSmallExact() (big int64, small int64, err error) {
 	if err = s.inMergeErr("LenBigSmallExact"); err != nil {
 		return
@@ -526,25 +521,32 @@ func (s *SessionPerGoro) NewBatch() (b *Batch) {
 	return b
 }
 
-// View runs fn inside a read-only transaction. The read lock
-// (topMutRW.RLock()) is held for the duration of fn. The View reads at a
-// snapshot: writers, point reads and the flush worker go on, and only a
-// maintenance operation waits for it to return.
+// View runs fn inside a read-only transaction, a View. The View reads at
+// a snapshot taken as it opens: writers, point reads and the flush worker
+// go on, and only a maintenance operation (a vacuum, a merge, a snapshot's
+// begin or end, CheckIntegrity, Close, and a Sync or WriteTx that needs
+// everyone out) waits for it to return.
 //
-// Do NOT open a View inside fn and wait for it. A maintenance operation
-// that asks for the database meanwhile (a vacuum, a merge, a snapshot's
-// begin or end, CheckIntegrity, Close, a Sync or WriteTx in a state that
-// needs everyone out) waits for the outer View and keeps new Views out
-// while it does, the inner one included, which then never opens: fn
-// never returns. It is the rule of a sync.RWMutex
-// read-locked twice by one goroutine, and for the same reason: readers
-// that keep coming must not hold a writer off for ever. An Update inside
-// fn is allowed (see Update).
+// Inside fn, use ro or the session (s), never another session:
+//   - Reads, writes (Put, Delete, Merge, Batch.Commit) and ordered Finds
+//     work. A write sees nothing of the View change: ro reads at its
+//     snapshot.
+//   - Views nest to any depth: a View or BeginView inside fn, as a
+//     helper function may open, joins the outer one's group, and opens
+//     even while a maintenance call waits for the outer one.
+//   - A call that would wait for fn to return (Update, BeginUpdate, Sync,
+//     CheckIntegrity, the metrics, DeleteRange, Clear, the vacuums, the
+//     snapshot calls, MergeFrom, and a write that needs the whole
+//     database, as while a snapshot is active) returns ErrNestedTx.
+//   - Do not wait for another goroutine's database call: it may be
+//     waiting for this View to close.
 //
-// All iterators created within fn via roDB.NewIter() or roDB.FindIt()
-// are automatically closed when fn returns.
+// Inside an open WriteTx of the session, View gives fn a read-only face
+// of that WriteTx: it reads the transaction's writes, takes no lock, and
+// ends with it.
 //
-// Do NOT call db.Get inside fn - use roDB methods instead (deadlock).
+// Iterators made from ro are closed when fn returns, and ro, and what
+// was found through it, return ErrTxClosed after.
 func (s *SessionPerGoro) View(fn func(ro *ReadOnlyTx) error) (err error) {
 	if err = s.inMergeErr("View"); err != nil {
 		return
@@ -560,12 +562,16 @@ func (s *SessionPerGoro) View(fn func(ro *ReadOnlyTx) error) (err error) {
 		defer recoverIterIOErr(&err)
 		return fn(ro)
 	}
+	rejoin := s.viewsOpen() > 0
 	s.pushOp(opView)
 	defer s.popOp(opView)
-	return s.db.view(s, fn)
+	return s.db.view(s, rejoin, fn)
 }
 
-// BeginView is FlexDB.BeginView.
+// BeginView opens a View and returns it, as View does for its fn. It is
+// open until its Close, which may come after the session's other Views
+// close: the session's later Views join its group until then. Close it
+// exactly once; a second Close does nothing (in debug mode it panics).
 func (s *SessionPerGoro) BeginView() (*ReadOnlyTx, error) {
 	if err := s.inMergeErr("BeginView"); err != nil {
 		return nil, err
@@ -585,41 +591,31 @@ func (s *SessionPerGoro) BeginView() (*ReadOnlyTx, error) {
 	return ro, nil
 }
 
-// Update runs fn inside an exclusive write transaction. The write lock
-// (topMutRW.Lock()) is held for the duration of fn, blocking all other
-// readers and writers including the flush worker.
+// Update runs fn inside a write transaction, a WriteTx. It commits if fn
+// returns nil, and rolls back and returns the error if fn returns one.
+// Readers go on during it; other writers wait for it.
 //
 // Update requires AllowReads. Before AllowReads, data must be loaded with
 // Batch.Set, Batch.SetBytes, and Batch.Delete only.
 //
-// All iterators created within fn via rwDB.NewIter() or rwDB.FindIt()
-// are automatically closed when fn returns.
+// Iterators made from rw are closed when fn returns.
 //
-// Before fn runs, existing memtable contents are flushed so rollback can
-// discard this transaction's memtable changes. If fn returns nil, Update calls
-// Commit. If fn returns an error, Update calls Rollback and returns the error.
 // If fn calls Clear(true) or a DeleteRange that returns allGone=true, that
 // destructive operation immediately becomes the rollback baseline for the same
 // WriteTx. Later writes are allowed and behave like writes in a fresh
 // transaction: Commit keeps them, while Rollback discards only those later
 // writes.
 //
-// Do NOT call db.Put/db.Get/db.Delete/db.Sync inside fn - use rw
-// methods on the WriteTx instead (to avoid deadlock).
+// Inside fn the session's calls go to rw, as on a database connection
+// with an open transaction: s.Get reads the transaction's writes, s.Put
+// is part of it, and a View is a read-only face of it. Update,
+// BeginUpdate, Batch commits, Sync, the metrics, CheckIntegrity, the
+// vacuums, the snapshot calls and MergeFrom return ErrNestedTx. Do not
+// wait for another goroutine's database call: it may be waiting for this
+// transaction to end.
 //
-// Update inside a View's fn works: with a View open, Update begins by
-// rotating the memtable rather than flushing it, which would wait for the
-// open Views. If an older memtable is frozen, its install still waiting
-// for an open View, and the active one holds writes too, Update fails
-// with ErrMemoryFull rather than wait for that View, which may be its
-// own (GraceYield.tla); the flusher, waiting for Views, lets it in.
-//
-// Not so when the transaction needs the database to itself (sharedTxOK
-// is false): with Config.AutoVacuumPct set, a snapshot or a restore
-// active, or a memtable other than the default. Update then takes the
-// exclusive lock, which waits for every open View: called inside a
-// View's fn, for that View too, and it never returns
-// (formal/tla/ViewGate_Known_txexclusive.cfg).
+// Update inside one of the session's Views, or inside a Merge callback,
+// returns ErrNestedTx: it would wait for that View or that key.
 func (s *SessionPerGoro) Update(fn func(rw *WriteTx) error) (err error) {
 	if err := s.refuse("Update"); err != nil {
 		return err
@@ -639,7 +635,9 @@ func (s *SessionPerGoro) Update(fn func(rw *WriteTx) error) (err error) {
 	})
 }
 
-// BeginUpdate is FlexDB.BeginUpdate.
+// BeginUpdate begins a WriteTx and returns it, as Update does for its
+// fn: the session's calls go to it until its Commit or Rollback, one of
+// which must be called.
 func (s *SessionPerGoro) BeginUpdate() (*WriteTx, error) {
 	if err := s.refuse("BeginUpdate"); err != nil {
 		return nil, err
@@ -688,8 +686,9 @@ func (s *SessionPerGoro) Sync() (err error) {
 //	DeleteRange(false, a, z, true,  true)   // [a, z] - both inclusive, skip large values
 //	DeleteRange(true, "", "", false, false) // all keys, include large values
 //
-// Goroutine safe. Concurrent reads and writes are serialized via the
-// database write lock. However, when allGone is returned true, all
+// It takes the database to itself, so inside one of the session's Views
+// it returns ErrNestedTx; inside its WriteTx it is part of that. When
+// allGone is returned true, all
 // previously held iterators, cursors, and references are invalidated.
 //
 // DeleteRange requires AllowReads.
@@ -717,8 +716,8 @@ func (s *SessionPerGoro) DeleteRange(includeLarge bool, begKey, endKey string, b
 // case, ALL previously held iterators, cursors, and pointers into the
 // database are invalid and must be re-acquired.
 //
-// Goroutine safe. Acquires the database write lock for the
-// duration of the call, serializing against all other operations.
+// It takes the database to itself, so inside one of the session's Views
+// it returns ErrNestedTx; inside its WriteTx it is part of that.
 //
 // Clear requires AllowReads.
 func (s *SessionPerGoro) Clear(includeLarge bool) (allGone bool, err error) {

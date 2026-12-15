@@ -24,7 +24,8 @@ run() { # module config [extra TLC args]
   n=$(echo "$out" | grep -oE '[0-9,]+ distinct states found' | grep -oE '^[0-9,]+' | tail -1 | tr -d ,)
   printf '%-32s %-11s %-13s %s\n' "$c" "${n:--}" "$ok" "$r"
 }
-all="ViewGate ViewGate_maint ViewGate_two ViewGate_twosync ViewGate_syncmaint
+all="ViewGate ViewGate_maint ViewGate_two ViewGate_twosync ViewGate_syncmaint ViewGate_nested
+     ViewGate_Live_nested ViewGate_LiveAll_nested ViewGate_Bug_nestturn_live
      ViewGate_Bug_idletick ViewGate_Bug_idletick_gate ViewGate_Bug_idletick_tx
      ViewGate_Bug_writerturn ViewGate_Bug_txgrace ViewGate_Bug_sparegrace
      ViewGate_Known_maintprobe

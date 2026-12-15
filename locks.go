@@ -389,6 +389,23 @@ func (l *dbLocks) lockView() {
 	l.viewMu.Unlock()
 }
 
+// rejoinView joins the view group for a goroutine that is in it already:
+// its session has a View open (SESSIONS.md 4.4). The group cannot be
+// empty, so viewGate is the group's, and the turnstile is not passed: a
+// maintenance call waiting at it for this goroutine's open View holds it,
+// and lockView would wait for that call, which waits for this goroutine
+// (D-9). ViewGate.tla checks it: VRejoin, NMu, ViewGate_Live_nested.cfg.
+// It is left by unlockView.
+func (l *dbLocks) rejoinView() {
+	l.viewMu.Lock()
+	if l.viewCount == 0 {
+		l.viewMu.Unlock()
+		panic("yogadb: rejoinView with no view group")
+	}
+	l.viewCount++
+	l.viewMu.Unlock()
+}
+
 // unlockView leaves the view group. The goroutine that releases the group's
 // locks need not be the one that took them.
 func (l *dbLocks) unlockView() {

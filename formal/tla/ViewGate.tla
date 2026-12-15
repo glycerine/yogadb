@@ -114,7 +114,10 @@ CONSTANTS Views, Writers, Stoppers, Maints, Txs, Flushers, Syncers, Group, None,
           SyncNeedsRotation,   \* Sync is done only after a rotation
           SyncCountsOwn,       \* Sync waits for its own memtables only, counted in flushAwaited
           MaxStarts,           \* at most so many ticks, Syncs and WriteTxs start; 0: any number
-          InitActive           \* the active memtable may hold writes at the start
+          InitActive,          \* the active memtable may hold writes at the start
+          MaxNest,             \* a View's goroutine may open up to so many more Views inside
+                               \* it (helper functions nest them to any depth); 0: none
+          NestedRejoins        \* ... which rejoin the view group, past the turnstile (SESSIONS.md 4.4)
 
 DoFl  == Flushers \cup Syncers \cup Txs        \* callers of doFlush
 Xers  == Maints \cup DoFl                      \* callers of dbLocks.Lock
@@ -153,7 +156,10 @@ VARIABLES
   ydata,     \* [Syncers -> where what was written before it still is: "A", "F"; and
              \*  "E": the empty memtable its swapToSpare rotated is still frozen]
   ylook,     \* [Syncers -> which of its acquisitions of flushMu]
-  starts     \* ticks, Syncs and WriteTxs started, if MaxStarts bounds them
+  starts,    \* ticks, Syncs and WriteTxs started, if MaxStarts bounds them
+  npc,       \* [Views -> its goroutine's nested View opening or closing, if one is:
+             \*  "n_none", "n_turn", "n_mu", "n_xmu"]
+  nest       \* [Views -> the number of nested Views its goroutine has open]
 
 L1 == <<turn, vmu, vcount, gate>>
 L2 == <<fmu, wmu, wh>>
@@ -163,17 +169,24 @@ GV == <<gOn, gSet, gAfter, gdone, rotOpen, g2bad>>
 TXa == <<fx, tex>>
 TXb == <<txw, txv, tsaw, tbusy, tph>>
 SY == <<need, swapped, sold, ydata, ylook>>
-vars == <<pc, L1, L2, L3, M, GV, TXa, TXb, SY, starts>>
+vars == <<pc, L1, L2, L3, M, GV, TXa, TXb, SY, starts, npc, nest>>
 
 (* starts changes when an operation that goes ahead at flushMu starts, and *)
 (* in no other step. The steps below say nothing of it: Begin and NS do.   *)
-NS(A) == A /\ UNCHANGED starts
+NS(A) == A /\ UNCHANGED <<starts, npc, nest>>
 Begin(A) == /\ MaxStarts = 0 \/ starts < MaxStarts
             /\ A
             /\ starts' = IF MaxStarts = 0 THEN starts ELSE starts + 1
+            /\ UNCHANGED <<npc, nest>>
+\* A step of a nested View: it changes npc or nest.
+NN(A) == A /\ UNCHANGED starts
 
 Rel(p, l) == IF l = p THEN None ELSE l
-Open == {v \in Views : pc[v] = "v_open"}      \* the registered Views
+\* The registered Views. A goroutine with several Views open is one reader
+\* here, gone when all have closed: grace periods wait for it at least as
+\* long as they wait for any of its Views (each is an ordinary reader to
+\* MVCC.tla).
+Open == {v \in Views : pc[v] = "v_open" \/ nest[v] > 0}
 Goto(p, l) == pc' = [pc EXCEPT ![p] = l]
 
 Init ==
@@ -198,6 +211,7 @@ Init ==
   /\ sold = [y \in Syncers |-> {}] /\ ydata = [y \in Syncers |-> {}]
   /\ ylook = [y \in Syncers |-> "first"]
   /\ starts = 0
+  /\ npc = [v \in Views |-> "n_none"] /\ nest = [v \in Views |-> 0]
 
 -----------------------------------------------------------------------------
 (* The grace period (mvcc.go). A reader registers in the current epoch's   *)
@@ -268,9 +282,23 @@ GAdvance ==
 (* in takes viewGate for the group, holding viewMu while it waits for it.  *)
 (* Open, it is a registered reader until it closes.                        *)
 
+(* A goroutine is busy while one of its Views is opening or closing: it   *)
+(* can start nothing else then.                                             *)
+VBusy(v) == \/ pc[v] \in {"v_turn", "v_mu", "v_cnt", "v_gate", "v_xmu", "v_xcnt", "v_rj"}
+            \/ npc[v] \in {"n_turn", "n_mu", "n_xmu"}
+
+(* A goroutine whose nested Views are still open (BeginViews that outlived *)
+(* the first) rejoins the group with its next View, as nested ones do.     *)
 VStart(v) ==
-  /\ pc[v] = "v_idle" /\ Goto(v, "v_turn")
+  /\ pc[v] = "v_idle" /\ ~VBusy(v)
+  /\ Goto(v, IF nest[v] > 0 /\ NestedRejoins THEN "v_rj" ELSE "v_turn")
   /\ UNCHANGED <<L1, L2, L3, M, GV, TXa, TXb, SY>>
+
+\* rejoinView: viewMu, the count, no turnstile; viewGate is the group's.
+VRejoin(v) ==
+  /\ pc[v] = "v_rj" /\ vmu = None
+  /\ vcount' = vcount + 1 /\ Goto(v, "v_open")
+  /\ UNCHANGED <<turn, vmu, gate, L2, L3, M, GV, TXa, TXb, SY>>
 
 VTurn(v) ==
   /\ pc[v] = "v_turn" /\ turn = None /\ Goto(v, "v_mu")
@@ -296,9 +324,10 @@ VGate(v) ==
 \* The caller's fn returns, or its ReadOnlyTx is closed: when it likes.
 \* Its registration ends (ReadOnlyTx.end).
 VClose(v) ==
-  /\ pc[v] = "v_open" /\ Goto(v, "v_xmu")
-  /\ gSet' = gSet \ {v} /\ rotOpen' = rotOpen \ {v}
-  /\ sold' = [y \in Syncers |-> sold[y] \ {v}]
+  /\ pc[v] = "v_open" /\ ~VBusy(v) /\ Goto(v, "v_xmu")
+  /\ LET gone == IF nest[v] > 0 THEN {} ELSE {v} IN
+       /\ gSet' = gSet \ gone /\ rotOpen' = rotOpen \ gone
+       /\ sold' = [y \in Syncers |-> sold[y] \ gone]
   /\ UNCHANGED <<L1, L2, L3, M, gOn, gAfter, gdone, g2bad, TXa, TXb, need, swapped, ydata, ylook>>
 
 \* Rule L5: it waits for viewMu while the group holds viewGate.
@@ -315,8 +344,50 @@ VExit(v) ==
   /\ UNCHANGED <<turn, L2, L3, M, GV, TXa, TXb, SY>>
 
 \* Every step of a View but the two its caller decides on.
-VMove(v) == VTurn(v) \/ VMu(v) \/ VCnt(v) \/ VGate(v) \/ VExitMu(v) \/ VExit(v)
+VMove(v) == VTurn(v) \/ VMu(v) \/ VCnt(v) \/ VGate(v) \/ VExitMu(v) \/ VExit(v) \/ VRejoin(v)
 ViewNext(v) == VStart(v) \/ VClose(v) \/ VMove(v)
+
+(* A View opened while the goroutine has one open: View or BeginView      *)
+(* inside a View, an ordered Find inside a View, at any depth. With        *)
+(* NestedRejoins it rejoins the group (rejoinView); without, it takes      *)
+(* lockView's way, past the turnstile, as before SESSIONS.md (D-9). The    *)
+(* goroutine does one thing at a time, so one nested View at most is       *)
+(* opening or closing; they close in any order (a BeginView may outlive    *)
+(* the View it was opened in). viewMu is held for a count change only,     *)
+(* with no wait, so its steps are taken as one.                            *)
+NStart(v) ==
+  /\ nest[v] < MaxNest /\ (pc[v] = "v_open" \/ nest[v] > 0) /\ ~VBusy(v)
+  /\ npc' = [npc EXCEPT ![v] = IF NestedRejoins THEN "n_mu" ELSE "n_turn"]
+  /\ UNCHANGED <<pc, L1, L2, L3, M, GV, TXa, TXb, SY, nest>>
+
+NTurn(v) ==
+  /\ npc[v] = "n_turn" /\ turn = None
+  /\ npc' = [npc EXCEPT ![v] = "n_mu"]
+  /\ UNCHANGED <<pc, L1, L2, L3, M, GV, TXa, TXb, SY, nest>>
+
+NMu(v) ==
+  /\ npc[v] = "n_mu" /\ vmu = None
+  /\ vcount' = vcount + 1
+  /\ nest' = [nest EXCEPT ![v] = @ + 1] /\ npc' = [npc EXCEPT ![v] = "n_none"]
+  /\ UNCHANGED <<pc, turn, vmu, gate, L2, L3, M, GV, TXa, TXb, SY>>
+
+NClose(v) ==
+  /\ nest[v] > 0 /\ ~VBusy(v)
+  /\ nest' = [nest EXCEPT ![v] = @ - 1] /\ npc' = [npc EXCEPT ![v] = "n_xmu"]
+  /\ LET gone == IF pc[v] = "v_open" \/ nest[v] > 1 THEN {} ELSE {v} IN
+       /\ gSet' = gSet \ gone /\ rotOpen' = rotOpen \ gone
+       /\ sold' = [y \in Syncers |-> sold[y] \ gone]
+  /\ UNCHANGED <<pc, L1, L2, L3, M, gOn, gAfter, gdone, g2bad, TXa, TXb, need, swapped, ydata, ylook>>
+
+NExit(v) ==
+  /\ npc[v] = "n_xmu" /\ vmu = None
+  /\ vcount' = vcount - 1
+  /\ gate' = IF vcount = 1 THEN None ELSE gate
+  /\ npc' = [npc EXCEPT ![v] = "n_none"]
+  /\ UNCHANGED <<pc, turn, vmu, L2, L3, M, GV, TXa, TXb, SY, nest>>
+
+NMove(v) == NTurn(v) \/ NMu(v) \/ NExit(v)
+NestedNext(v) == NStart(v) \/ NClose(v) \/ NMove(v)
 
 -----------------------------------------------------------------------------
 (* Writers: lockWrite. A stripe at once if no sweep is announced; else the *)
@@ -838,6 +909,7 @@ TxNext(t) == Begin(TStart(t)) \/ NS(TEnd(t) \/ TMove(t))
 
 Next ==
   \/ \E v \in Views : NS(ViewNext(v))
+  \/ \E v \in Views : NN(NestedNext(v))
   \/ \E w \in Writers : NS(WriterNext(w))
   \/ \E s \in Stoppers : NS(StopperNext(s))
   \/ \E m \in Maints : NS(MaintNext(m))
@@ -854,7 +926,7 @@ Spec == Init /\ [][Next]_vars
 (* that has waited 1ms), and for a waiter's getting flushMu with           *)
 (* flushWaiting clear, between two callers of lockFlush.                   *)
 Fair ==
-  /\ \A v \in Views : SF_vars(NS(VMove(v)))
+  /\ \A v \in Views : SF_vars(NS(VMove(v))) /\ SF_vars(NN(NMove(v)))
   /\ \A w \in Writers : SF_vars(NS(WMove(w)))
   /\ \A s \in Stoppers : SF_vars(NS(SMove(s)))
   /\ \A m \in Maints : SF_vars(NS(MMove(m))) /\ SF_vars(NS(XFmuAdmit(m)))
@@ -868,10 +940,16 @@ LiveSpec == Spec /\ Fair
 \* A View may stay open for ever; every WriteTx ends.
 LiveTxSpec == Spec /\ Fair /\ \A t \in Txs : WF_vars(NS(TEnd(t)))
 
-\* Every View closes and every WriteTx ends.
+(* Every View closes and every WriteTx ends. A View's goroutine may be    *)
+(* busy opening or closing a nested View at times, hence strong fairness. *)
+(* And every goroutine at times has no View open: one that always opens   *)
+(* its next View before it closes its last, nested Views rejoining the     *)
+(* group past the turnstile, keeps maintenance out as one View left open   *)
+(* does (ViewGate_LiveAll_nested.cfg fails without this).                  *)
 FairAll ==
   /\ Fair
-  /\ \A v \in Views : WF_vars(NS(VClose(v)))
+  /\ \A v \in Views : SF_vars(NS(VClose(v))) /\ SF_vars(NN(NClose(v)))
+  /\ \A v \in Views : []<>(pc[v] \notin {"v_open", "v_xmu", "v_xcnt", "v_rj"} /\ nest[v] = 0 /\ npc[v] = "n_none")
   /\ \A t \in Txs : WF_vars(NS(TEnd(t)))
 LiveAllSpec == Spec /\ FairAll
 
@@ -881,7 +959,9 @@ LiveAllSpec == Spec /\ FairAll
 TypeOK ==
   /\ turn \in Procs \cup {None}
   /\ vmu \in Views \cup {None}
-  /\ vcount \in 0..Cardinality(Views)
+  /\ vcount \in 0..(Cardinality(Views) * (1 + MaxNest))
+  /\ npc \in [Views -> {"n_none", "n_turn", "n_mu", "n_xmu"}]
+  /\ nest \in [Views -> 0..MaxNest]
   /\ gate \in Xers \cup {Group, None}
   /\ fmu \in Xers \cup {None}
   /\ wmu \in Xers \cup Stoppers \cup {None}
@@ -891,14 +971,23 @@ TypeOK ==
   /\ gSet \subseteq Views /\ rotOpen \subseteq Views
   /\ ylook \in [Syncers -> {"first", "peek", "flush", "spare", "loop", "final"}]
   /\ starts \in 0..MaxStarts
+  /\ npc \in [Views -> {"n_none", "n_turn", "n_mu", "n_xmu"}]
+  /\ nest \in [Views -> 0..MaxNest]
   /\ \A y \in Syncers : ydata[y] \subseteq {"A", "F", "E"}
 
 InGroupPcs == {"v_open", "v_xmu", "v_xcnt"}
+
+\* The nested Views open, over all goroutines.
+SumNest ==
+  LET S[X \in SUBSET Views] ==
+        IF X = {} THEN 0 ELSE LET x == CHOOSE y \in X : TRUE IN nest[x] + S[X \ {x}]
+  IN S[Views]
 
 \* The view group holds viewGate exactly while it has members.
 GroupOK ==
   /\ (gate = Group) <=> (vcount > 0)
   /\ vcount = Cardinality({v \in Views : pc[v] \in InGroupPcs})
+             + SumNest + Cardinality({v \in Views : npc[v] = "n_xmu"})
 
 FmuPcs == {"f_wmu", "f_wait", "f_look", "f_inst", "x_wmu", "x_wait", "x_work",
            "t_peeked", "t_wmu", "t_wait", "t_begin", "t_rot", "t_inst", "t_grace", "t_body",
@@ -955,7 +1044,7 @@ GateHeldForCause == GateForCause
 \* What a View waits for, if it waits.
 VWaitsFor(v) ==
   IF pc[v] = "v_turn" THEN turn
-  ELSE IF pc[v] \in {"v_mu", "v_xmu"} THEN vmu
+  ELSE IF pc[v] \in {"v_mu", "v_xmu", "v_rj"} THEN vmu
   ELSE IF pc[v] = "v_gate" THEN gate
   ELSE None
 
@@ -967,6 +1056,25 @@ ViewWaitsOnlyForMaint ==
     LET h == VWaitsFor(v) IN
     h # None => \/ MaintPending
                 \/ h \in Views /\ VWaitsFor(h) = None
+
+\* What a goroutine's second View waits for, if it waits.
+NWaitsFor(v) ==
+  IF npc[v] = "n_turn" THEN turn
+  ELSE IF npc[v] \in {"n_mu", "n_xmu"} THEN vmu
+  ELSE None
+
+(* A View that rejoins never waits for maintenance: only for viewMu, held  *)
+(* by a View that is not itself waiting. That is what makes a View inside  *)
+(* a View safe while maintenance waits at viewGate for the outer one.      *)
+NestedNeverWaits ==
+  \A v \in Views :
+    LET h == NWaitsFor(v) IN
+    /\ npc[v] \in {"n_mu", "n_xmu"} /\ h # None => h \in Views /\ VWaitsFor(h) = None
+    /\ pc[v] = "v_rj" /\ vmu # None => VWaitsFor(vmu) = None
+
+\* A View rejoins a group that has viewGate: it is never empty then.
+RejoinInGroup ==
+  \A v \in Views : (npc[v] = "n_mu" \/ pc[v] = "v_rj") => vcount > 0 /\ gate = Group
 
 (* Rule L5's side condition, for the Lean no-deadlock theorem: a View      *)
 (* leaving its group waits for viewMu while the group holds viewGate, and  *)
@@ -999,6 +1107,14 @@ ProbeMeansView ==
 \* A View that starts to open, opens, unless maintenance is pending.
 ViewsOpen ==
   \A v \in Views : pc[v] = "v_turn" ~> (pc[v] = "v_open" \/ MaintPending)
+
+(* A View inside a View opens, though maintenance waits for the outer     *)
+(* one (D-9 without NestedRejoins), and closes.                             *)
+NestedOpens ==
+  /\ \A v \in Views : npc[v] \in {"n_turn", "n_mu"} ~> npc[v] = "n_none"
+  /\ \A v \in Views : pc[v] = "v_rj" ~> pc[v] = "v_open"
+NestedCloses ==
+  \A v \in Views : npc[v] = "n_xmu" ~> npc[v] = "n_none"
 
 (* An Update inside a View begins, or fails, though the View stays open:   *)
 (* a WriteTx that starts with a view group open has begun or failed by     *)

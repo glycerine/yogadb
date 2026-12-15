@@ -837,3 +837,172 @@ func TestSessionNoAllocs(t *testing.T) {
 		t.Fatalf("allocs = %v", n)
 	}
 }
+
+// waitMaintAtGate waits until a maintenance call holds the turnstile,
+// waiting at viewGate for the open View group.
+func waitMaintAtGate(t *testing.T, db *FlexDB) {
+	t.Helper()
+	for i := 0; ; i++ {
+		if !db.topMutRW.viewTurn.TryLock() {
+			return
+		}
+		db.topMutRW.viewTurn.Unlock()
+		if i > 10000 {
+			t.Fatalf("no maintenance call waiting")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// TestNestedViewWhileMaintWaits (D-9): a View inside a View passed the
+// turnstile, which a maintenance call waiting for the outer View held:
+// the nested View waited for the call, the call for the outer View, and
+// the outer View for the nested one. A session's nested Views now rejoin
+// the view group past the turnstile (rejoinView), at any depth.
+func TestNestedViewWhileMaintWaits(t *testing.T) {
+	db, _ := openTestDB(t, nil)
+	s := db.NewSessionPerGoro()
+	_, err := s.Put("a", []byte("1"), 0)
+	wantOK(t, "Put", err)
+	var kept *ReadOnlyTx
+	maintDone := make(chan error, 1)
+	noHang(t, "nested Views", func() {
+		wantOK(t, "View", s.View(func(*ReadOnlyTx) error {
+			go func() {
+				_, err := db.NewSessionPerGoro().VacuumKV()
+				maintDone <- err
+			}()
+			waitMaintAtGate(t, db)
+			nestViews(t, s, 5, func() {
+				select {
+				case <-maintDone:
+					t.Fatalf("maintenance ran with Views open")
+				default:
+				}
+			})
+			// A BeginView that outlives this View.
+			kept, err = s.BeginView()
+			return err
+		}))
+		// The group holds on while kept is open; a View opened now
+		// rejoins too.
+		wantOK(t, "View with a BeginView open", s.View(func(ro *ReadOnlyTx) error {
+			_, _, _, _, err := ro.Get("a")
+			return err
+		}))
+		select {
+		case <-maintDone:
+			t.Fatalf("maintenance ran with a BeginView open")
+		case <-time.After(50 * time.Millisecond):
+		}
+		kept.Close()
+		wantOK(t, "VacuumKV", <-maintDone)
+	})
+	if v := db.topMutRW.viewCount; v != 0 {
+		t.Fatalf("viewCount = %d", v)
+	}
+}
+
+// TestViewInsideUpdateWhileMaintWaits (D-2): a View inside an Update
+// passed the turnstile, which a maintenance call held while it waited
+// for the Update to end. The session's View inside its Update is now the
+// WriteTx's own read-only face, with no lock: it never waits.
+func TestViewInsideUpdateWhileMaintWaits(t *testing.T) {
+	db, _ := openTestDB(t, nil)
+	s := db.NewSessionPerGoro()
+	_, err := s.Put("a", []byte("1"), 0)
+	wantOK(t, "Put", err)
+	maintDone := make(chan error, 1)
+	noHang(t, "View inside Update", func() {
+		wantOK(t, "Update", s.Update(func(rw *WriteTx) error {
+			_, err := rw.Put("b", []byte("2"), 0)
+			wantOK(t, "rw.Put", err)
+			go func() {
+				_, err := db.NewSessionPerGoro().VacuumKV()
+				maintDone <- err
+			}()
+			time.Sleep(50 * time.Millisecond) // the call is waiting for this WriteTx
+			return s.View(func(ro *ReadOnlyTx) error {
+				for _, k := range []string{"a", "b"} {
+					if _, ok, _, _, err := ro.Get(k); err != nil || !ok {
+						t.Fatalf("View inside Update: Get %s = %v %v", k, ok, err)
+					}
+				}
+				kvc, _, err := s.Find(GTE, "")
+				wantOK(t, "ordered Find", err)
+				kvc.Close()
+				return nil
+			})
+		}))
+		wantOK(t, "VacuumKV", <-maintDone)
+	})
+}
+
+// TestViewInsideExclusiveUpdate: an Update that has the database to
+// itself (a snapshot is active) has Views inside it backed by it, which
+// read its writes; a real View would wait for it for ever.
+func TestViewInsideExclusiveUpdate(t *testing.T) {
+	db, _ := openTestDB(t, nil)
+	s := db.NewSessionPerGoro()
+	_, err := s.Put("a", []byte("1"), 0)
+	wantOK(t, "Put", err)
+	_, err = s.BeginSnapshot()
+	wantOK(t, "BeginSnapshot", err)
+	noHang(t, "View inside exclusive Update", func() {
+		wantOK(t, "Update", s.Update(func(rw *WriteTx) error {
+			if rw.shared {
+				t.Skip("the Update ran shared: this test needs one that has the database to itself")
+			}
+			_, err := s.Put("b", []byte("2"), 0)
+			wantOK(t, "Put", err)
+			wantOK(t, "nested Views", s.View(func(ro *ReadOnlyTx) error {
+				return s.View(func(ro2 *ReadOnlyTx) error {
+					n := 0
+					ro2.Ascend("", func(string, []byte, uint64, HLC) bool { n++; return true })
+					if n != 2 {
+						t.Fatalf("Ascend saw %d keys, want 2", n)
+					}
+					return nil
+				})
+			}))
+			return nil
+		}))
+	})
+	_, err = s.EndSnapshot()
+	wantOK(t, "EndSnapshot", err)
+}
+
+// TestPutInsideViewFullMemtableSameSession: inside a View, a write that
+// finds the memtable full writes anyway past the target and fails with
+// ErrMemoryFull at the hard cap; it never waits for room, which would
+// wait for its own View.
+func TestPutInsideViewFullMemtableSameSession(t *testing.T) {
+	db, _ := openTestDB(t, &Config{DisableBackgroundFlush: true})
+	s := db.NewSessionPerGoro()
+	noHang(t, "full memtable", func() {
+		wantOK(t, "View", s.View(func(*ReadOnlyTx) error {
+			db.mset.Load().mt.size.Store(memtableCap)
+			_, err := s.Put("b", []byte("2"), 0)
+			wantOK(t, "Put past the target", err)
+			db.mset.Load().mt.size.Store(memtableCap)
+			b := s.NewBatch()
+			b.Set("c", []byte("3"), 0)
+			_, err = b.Commit(false)
+			wantOK(t, "Batch past the target", err)
+			db.mset.Load().mt.size.Store(memtableHardCap)
+			if _, err := s.Put("d", []byte("4"), 0); !errors.Is(err, ErrMemoryFull) {
+				t.Fatalf("Put at the hard cap: %v, want ErrMemoryFull", err)
+			}
+			db.mset.Load().mt.size.Store(memtableHardCap)
+			if err := s.Merge("e", func([]byte, bool, uint64) ([]byte, bool, bool, uint64) {
+				return []byte("5"), true, false, 0
+			}); !errors.Is(err, ErrMemoryFull) {
+				t.Fatalf("Merge at the hard cap: %v, want ErrMemoryFull", err)
+			}
+			return nil
+		}))
+		db.mset.Load().mt.size.Store(0)
+		_, err := s.Put("f", []byte("6"), 0)
+		wantOK(t, "Put after the View", err)
+	})
+}
