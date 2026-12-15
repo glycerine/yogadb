@@ -168,14 +168,7 @@ func (db *FlexDB) lockMaint() {
 		db.topMutRW.Unlock()
 		panic(f)
 	}
-	defer func() {
-		if r := recover(); r != nil {
-			db.failStop(r)
-			db.topMutRW.Unlock()
-			panic(r)
-		}
-	}()
-	db.mustDrainFrozenXLocked()
+	db.drainFrozenOrLetGo()
 }
 
 func (db *FlexDB) mustDrainFrozenXLocked() {

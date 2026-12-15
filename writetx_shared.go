@@ -42,8 +42,21 @@ func (db *FlexDB) sharedSyncOK() bool {
 // A View is a reader the grace period waits for whenever it opened; asking
 // whether one is open (viewsOpen) says only what was so at that moment
 // (TestUpdateBeginDoesNotWaitForView; ViewGate.tla, WritersRun).
+//
+// A panic in it (a write to the disk that failed, installing what was
+// frozen) stops the database and lets go what it holds before it goes on.
 func (db *FlexDB) beginSharedTx(managedByUpdate bool) (*WriteTx, error) {
 	L := &db.topMutRW
+	held := false // this goroutine holds flushMu
+	defer func() {
+		if r := recover(); r != nil {
+			db.failStop(r)
+			if held {
+				L.releaseFlushAfterPanic()
+			}
+			panic(r)
+		}
+	}()
 	for {
 		// With a View open, another goroutine's, which may stay open as
 		// long as its caller likes, flushMu is taken as a waiter, which a
@@ -55,8 +68,10 @@ func (db *FlexDB) beginSharedTx(managedByUpdate bool) (*WriteTx, error) {
 		}
 		// The memtables change only under flushMu.
 		lock()
+		held = true
 		ok := db.sharedTxOK()
 		busy := !db.mt.empty.Load() || db.frozen != nil
+		held = false
 		L.unlockFlush()
 		if !ok {
 			return nil, nil
@@ -77,9 +92,11 @@ func (db *FlexDB) beginSharedTx(managedByUpdate bool) (*WriteTx, error) {
 			}
 		}
 		lock()
+		held = true
 		L.flusherStopWriters()
 		release := func() {
 			L.flusherResumeWriters()
+			held = false
 			L.unlockFlush()
 		}
 		if !db.sharedTxOK() {

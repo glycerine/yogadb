@@ -5233,7 +5233,7 @@ func (db *FlexDB) someLockHeldGet(key string, x bool) (val []byte, found bool, v
 }
 
 // delete is the body of SessionPerGoro.Delete.
-func (db *FlexDB) delete(s *SessionPerGoro, key string) error {
+func (db *FlexDB) delete(s *SessionPerGoro, key string) (err error) {
 	db.requireReadsAllowed()
 	if w, ok, err := db.beginWrite(); err != nil {
 		return err
@@ -5252,22 +5252,6 @@ func (db *FlexDB) delete(s *SessionPerGoro, key string) error {
 		return err
 	}
 	db.lockSnapshotWriter()
-	_, err := db.writeLockHeldPutWithHook(nil, key, nil, 0, true)
-	autoVacuumHandoff := false
-	if err == nil {
-		autoVacuumHandoff = db.maybeStartAutoVacuumXLocked()
-	}
-	if !autoVacuumHandoff {
-		db.topMutRW.Unlock()
-	}
-	return err
-}
-
-// deleteRange is the body of SessionPerGoro.DeleteRange.
-func (db *FlexDB) deleteRange(includeLarge bool, begKey, endKey string, begInclusive, endInclusive bool) (n int64, allGone bool, err error) {
-	db.requireReadsAllowed()
-	db.lockSnapshotWriter()
-	db.mustDrainFrozenXLocked()
 	autoVacuumHandoff := false
 	defer func() {
 		if err == nil {
@@ -5277,6 +5261,26 @@ func (db *FlexDB) deleteRange(includeLarge bool, begKey, endKey string, begInclu
 			db.topMutRW.Unlock()
 		}
 	}()
+	defer db.stopOnPanic()
+	_, err = db.writeLockHeldPutWithHook(nil, key, nil, 0, true)
+	return err
+}
+
+// deleteRange is the body of SessionPerGoro.DeleteRange.
+func (db *FlexDB) deleteRange(includeLarge bool, begKey, endKey string, begInclusive, endInclusive bool) (n int64, allGone bool, err error) {
+	db.requireReadsAllowed()
+	db.lockSnapshotWriter()
+	db.drainFrozenOrLetGo()
+	autoVacuumHandoff := false
+	defer func() {
+		if err == nil {
+			autoVacuumHandoff = db.maybeStartAutoVacuumXLocked()
+		}
+		if !autoVacuumHandoff {
+			db.topMutRW.Unlock()
+		}
+	}()
+	defer db.stopOnPanic()
 	n, allGone, err = db.writeLockHeldDeleteRange(includeLarge, begKey, endKey, begInclusive, endInclusive)
 	return n, allGone, err
 }
@@ -5395,7 +5399,7 @@ func (db *FlexDB) tombstoneMemRange(beforeWrite func() error, includeLarge bool,
 func (db *FlexDB) clear(includeLarge bool) (allGone bool, err error) {
 	db.requireReadsAllowed()
 	db.lockSnapshotWriter()
-	db.mustDrainFrozenXLocked()
+	db.drainFrozenOrLetGo()
 	autoVacuumHandoff := false
 	defer func() {
 		if err == nil {
@@ -5405,6 +5409,7 @@ func (db *FlexDB) clear(includeLarge bool) (allGone bool, err error) {
 			db.topMutRW.Unlock()
 		}
 	}()
+	defer db.stopOnPanic()
 	allGone, err = db.writeLockHeldClear(includeLarge)
 	return allGone, err
 }

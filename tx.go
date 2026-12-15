@@ -1130,8 +1130,7 @@ func (db *FlexDB) update(fn func(rw *WriteTx) error) (err error) {
 		return db.updateShared(tx, fn)
 	}
 	db.lockSnapshotWriter()
-	db.mustDrainFrozenXLocked()
-	tx, err := db.beginWriteTxLocked(true)
+	tx, err := db.beginExclusiveTx(true)
 	if err != nil {
 		db.topMutRW.Unlock()
 		return err
@@ -1198,6 +1197,17 @@ func (db *FlexDB) updateShared(tx *WriteTx, fn func(rw *WriteTx) error) (err err
 	return fn(tx)
 }
 
+// beginExclusiveTx begins a WriteTx for a caller that has just taken the
+// exclusive lock, which it keeps: the flush under way is finished and
+// the memtable synced first. If one of them panics (a write to the disk
+// that failed), the database stops and the lock is let go before the
+// panic goes on: no defer of the caller's is in place yet.
+func (db *FlexDB) beginExclusiveTx(managedByUpdate bool) (*WriteTx, error) {
+	defer db.unlockOnPanic()
+	db.mustDrainFrozenXLocked()
+	return db.beginWriteTxLocked(managedByUpdate)
+}
+
 func (db *FlexDB) beginWriteTxLocked(managedByUpdate bool) (*WriteTx, error) {
 	if err := db.writeLockHeldSync(); err != nil {
 		return nil, fmt.Errorf("flexdb: begin write transaction sync: %w", err)
@@ -1244,8 +1254,7 @@ func (db *FlexDB) beginUpdate() (*WriteTx, error) {
 		return tx, err
 	}
 	db.lockSnapshotWriter()
-	db.mustDrainFrozenXLocked()
-	tx, err := db.beginWriteTxLocked(false)
+	tx, err := db.beginExclusiveTx(false)
 	if err != nil {
 		db.topMutRW.Unlock()
 		return nil, err

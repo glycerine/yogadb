@@ -336,17 +336,8 @@ func TestLockMaintPanicLetsGo(t *testing.T) {
 			db.AllowReads()
 			sess := db.NewSessionPerGoro()
 			failStopPut(sess, keys, val)
-			// Rotate the writes into the frozen memtable, uninstalled.
+			freezeForTest(db)
 			L := &db.topMutRW
-			L.lockFlush()
-			L.flusherStopWriters()
-			nm, err := db.rotatePrepare()
-			panicOn(err)
-			L.sweepR()
-			db.rotateSwap(nm)
-			L.unsweepR()
-			L.flusherResumeWriters()
-			L.unlockFlush()
 
 			fs.armed.Store(true)
 			var v any
@@ -437,6 +428,153 @@ func TestCloseAfterExclusivePanic(t *testing.T) {
 			failStopCheck(t, inner, dir, keys, val)
 		})
 	}
+}
+
+// freezeForTest rotates the active memtable into the frozen position and
+// leaves it there, uninstalled.
+func freezeForTest(db *FlexDB) {
+	L := &db.topMutRW
+	L.lockFlush()
+	L.flusherStopWriters()
+	nm, err := db.rotatePrepare()
+	panicOn(err)
+	L.sweepR()
+	db.rotateSwap(nm)
+	L.unsweepR()
+	L.flusherResumeWriters()
+	L.unlockFlush()
+}
+
+// The calls that take the exclusive lock themselves and finish the flush
+// under way before their own defer of the unlock is in place: an Update
+// and a BeginUpdate on the exclusive path (here: auto-vacuum configured),
+// DeleteRange, Clear. A write of that flush fails: the lock is let go,
+// the database stops, Close returns, the directory reopens with every key
+// (the range delete and the Clear never began).
+func TestExclusiveBeginPanicLetsGo(t *testing.T) {
+	const keys = 3000
+	val := []byte(strings.Repeat("v", 512))
+	for _, call := range []string{"Update", "BeginUpdate", "DeleteRange", "Clear"} {
+		t.Run(call, func(t *testing.T) {
+			inner, dir := newTestFS(t)
+			fs := &faultFS{FS: inner, file: "FLEXSPACE.KV.SLOT_BLOCKS"}
+			db, err := OpenFlexDB(dir, &Config{FS: fs, DisableBackgroundFlush: true, AutoVacuumPct: 0.5})
+			panicOn(err)
+			db.AllowReads()
+			sess := db.NewSessionPerGoro()
+			failStopPut(sess, keys, val)
+			freezeForTest(db)
+
+			fs.armed.Store(true)
+			var v any
+			switch call {
+			case "Update":
+				v = panicOf(func() { _ = sess.Update(func(rw *WriteTx) error { return nil }) })
+			case "BeginUpdate":
+				v = panicOf(func() {
+					if tx, err := sess.BeginUpdate(); err == nil {
+						tx.Rollback()
+					}
+				})
+			case "DeleteRange":
+				v = panicOf(func() { _, _, _ = sess.DeleteRange(true, "", "", true, true) })
+			case "Clear":
+				v = panicOf(func() { _, _ = sess.Clear(true) })
+			}
+			fs.armed.Store(false)
+			if fs.fired.Load() == 0 {
+				t.Fatalf("%v wrote nothing to the block file", call)
+			}
+			if v == nil {
+				t.Fatalf("%v did not panic though the write failed", call)
+			}
+			if !db.topMutRW.tryLockExclusiveForTest() {
+				t.Fatalf("%v panicked (%v) and left a lock held", call, v)
+			}
+			if db.failed.Load() == nil {
+				t.Fatalf("%v panicked (%v) and the database has not stopped", call, v)
+			}
+			if _, err := sess.Put("late", val, 0); !errors.Is(err, ErrFailStop) {
+				t.Errorf("Put on a stopped database: %v, want ErrFailStop", err)
+			}
+			func() { defer func() { _ = recover() }(); sess.Close() }()
+			if v := closesIn(t, db, "after "+call+" panicked"); v != nil {
+				t.Errorf("Close after %v panicked: %v", call, v)
+			}
+			failStopCheck(t, inner, dir, keys, val)
+		})
+	}
+}
+
+// An Update begun beside another goroutine's View, over a frozen
+// memtable whose grace period has ended and an active one with writes in
+// it: its begin installs the frozen one itself, holding flushMu with the
+// writers stopped, to make room to rotate (beginSharedTx). A write of
+// that install fails: the locks are let go, the database stops, the
+// View's goroutine closes it, Close returns, and the directory reopens
+// with every key of the frozen memtable, whose MEMWAL the rotation wrote
+// out. (The Puts after it were in the MEMWAL's buffer, with no Sync: a
+// stopped database writes nothing more, that buffer included, as a crash
+// would not have.)
+func TestSharedTxBeginPanicLetsGo(t *testing.T) {
+	const keys = 3000
+	val := []byte(strings.Repeat("v", 512))
+	inner, dir := newTestFS(t)
+	fs := &faultFS{FS: inner, file: "FLEXSPACE.KV.SLOT_BLOCKS"}
+	db, err := OpenFlexDB(dir, &Config{FS: fs, DisableBackgroundFlush: true})
+	panicOn(err)
+	db.AllowReads()
+	sess := db.NewSessionPerGoro()
+	failStopPut(sess, keys, val)
+	freezeForTest(db)
+	db.mvcc.flushGrace() // a grace period begun after the freeze has ended
+
+	opened, shut, viewDone := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	go func() {
+		vs := db.NewSessionPerGoro()
+		defer vs.Close()
+		viewDone <- vs.View(func(ro *ReadOnlyTx) error {
+			close(opened)
+			<-shut
+			return nil
+		})
+	}()
+	<-opened
+	for i := keys; i < keys+100; i++ { // the active memtable is not empty
+		_, err := sess.Put(fmt.Sprintf("key%07d", i), val, 0)
+		panicOn(err)
+	}
+
+	fs.armed.Store(true)
+	ran := false
+	v := panicOf(func() {
+		if err := sess.Update(func(rw *WriteTx) error { ran = true; return nil }); err != nil {
+			panic(err)
+		}
+	})
+	fs.armed.Store(false)
+	close(shut)
+	if err := <-viewDone; err != nil {
+		t.Errorf("the View beside the failed Update: %v", err)
+	}
+	if fs.fired.Load() == 0 {
+		t.Fatalf("the Update's begin wrote nothing to the block file (ran %v, failed with %v)", ran, v)
+	}
+	if v == nil || ran {
+		t.Fatalf("the Update ran (%v) though its begin's write failed: %v", ran, v)
+	}
+	t.Logf("the Update, its begin's write failing: %v", v)
+	if !db.topMutRW.tryLockExclusiveForTest() {
+		t.Fatalf("the Update's begin failed (%v) and left a lock held", v)
+	}
+	if db.failed.Load() == nil {
+		t.Fatalf("the Update's begin failed (%v) and the database has not stopped", v)
+	}
+	func() { defer func() { _ = recover() }(); sess.Close() }()
+	if v := closesIn(t, db, "after the Update's begin failed"); v != nil {
+		t.Errorf("Close after the Update's begin failed panicked: %v", v)
+	}
+	failStopCheck(t, inner, dir, keys, val)
 }
 
 // tryLockExclusiveForTest reports whether flushMu and writeMu are free.

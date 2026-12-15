@@ -24,9 +24,16 @@ import (
 //     done over an image that a restart can still recover.
 //
 // It covers a panic in a flush (doFlushHeld: the flusher's, a Sync's, a
-// full memtable's; TestCloseAfterFlushPanic) and one under the exclusive
-// lock in a Sync, a flush, a vacuum, AllowReads or Close (stopOnPanic;
-// those let the lock go with a defer). TestCloseAfterExclusivePanic.
+// full memtable's; TestCloseAfterFlushPanic), in the begin of a WriteTx
+// (beginSharedTx, beginExclusiveTx), and one under the exclusive lock in
+// a Sync, a flush, a vacuum, a Delete, DeleteRange, Clear, AllowReads or
+// Close: stopOnPanic where a defer lets the lock go, unlockOnPanic where
+// none is in place yet (lockMaint and the others that finish the flush
+// under way first). TestLockMaintPanicLetsGo, TestCloseAfterExclusivePanic,
+// TestExclusiveBeginPanicLetsGo, TestSharedTxBeginPanicLetsGo.
+//
+// A read that fails panics too, with an iterIOErr, which its caller
+// turns into an error (recoverIterIOErr): that stops nothing.
 
 // ErrFailStop is what errors.Is finds in a FailStopError.
 var ErrFailStop = errors.New("yogadb: the database has stopped after an internal failure")
@@ -48,9 +55,38 @@ func (e *FailStopError) Unwrap() error { return ErrFailStop }
 // the database before anyone else can take the lock, and goes on.
 func (db *FlexDB) stopOnPanic() {
 	if r := recover(); r != nil {
-		db.failStop(r)
+		db.failStopUnlessRead(r)
 		panic(r)
 	}
+}
+
+// unlockOnPanic is deferred by a holder of the exclusive lock around
+// what it does before its own defer of the unlock is in place (finishing
+// the flush under way, first of all): a panic stops the database and
+// lets the lock go, and goes on. A panic that left the lock held would
+// leave everyone who came after waiting for a lock that nobody holds.
+func (db *FlexDB) unlockOnPanic() {
+	if r := recover(); r != nil {
+		db.failStopUnlessRead(r)
+		db.topMutRW.Unlock()
+		panic(r)
+	}
+}
+
+// drainFrozenOrLetGo is mustDrainFrozenXLocked for a caller that has
+// just taken the exclusive lock and has not deferred its unlock yet.
+func (db *FlexDB) drainFrozenOrLetGo() {
+	defer db.unlockOnPanic()
+	db.mustDrainFrozenXLocked()
+}
+
+// failStopUnlessRead is failStop, but for a read that failed (iterIOErr):
+// its caller returns that as an error, and nothing was written.
+func (db *FlexDB) failStopUnlessRead(cause any) {
+	if _, ok := cause.(iterIOErr); ok {
+		return
+	}
+	db.failStop(cause)
 }
 
 // failStop stops the database: cause is the panic under way. The first
