@@ -728,3 +728,21 @@ func TestSessionDebugOffIsCheap(t *testing.T) {
 		t.Fatalf("LenApprox allocates %v", allocs)
 	}
 }
+
+// TestIterGetAnySizeInlineHlc: GetAnySize returned an HLC of 0 for an
+// inline value (found by matching ramflextree's API).
+func TestIterGetAnySizeInlineHlc(t *testing.T) {
+	db, _ := openTestDB(t, nil)
+	s := db.NewSessionPerGoro()
+	h, err := s.Put("k", []byte("small"), 0)
+	wantOK(t, "Put", err)
+	wantOK(t, "View", s.View(func(ro *ReadOnlyTx) error {
+		it := ro.NewIter()
+		it.SeekFirst()
+		_, v, _, hlc, found, err := it.GetAnySize()
+		if err != nil || !found || string(v) != "small" || hlc != h {
+			t.Fatalf("GetAnySize: %q found=%v hlc=%v want %v err=%v", v, found, hlc, h, err)
+		}
+		return nil
+	}))
+}

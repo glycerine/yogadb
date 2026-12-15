@@ -1937,6 +1937,7 @@ func (it *Iter) GetAnySize() (key string, val []byte, vtyp uint64, hlc HLC, foun
 		return
 	}
 	vtyp = it.pKV.Vtyp()
+	hlc = it.pKV.Hlc
 	val = it.currentValueBytes(it.pKV.Value)
 	return
 }
