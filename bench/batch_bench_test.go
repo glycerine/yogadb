@@ -27,6 +27,7 @@ func BenchmarkDeleteRange(b *testing.B) {
 				if err != nil {
 					b.Fatal(err)
 				}
+				sess := db.NewSessionPerGoro()
 				defer db.Close()
 
 				// Compute range to delete.
@@ -48,13 +49,13 @@ func BenchmarkDeleteRange(b *testing.B) {
 				// We measure the whole cycle since StopTimer/StartTimer
 				// causes b.N to ramp excessively when setup >> measured work.
 				for i := 0; i < b.N; i++ {
-					batch := db.NewBatch()
+					batch := sess.NewBatch()
 					for k := 0; k < totalKeys; k++ {
 						batch.Set(string(keys[k]), vals[k], 0)
 					}
 					batch.Commit(false)
 					db.AllowReads()
-					n, _, err := db.DeleteRange(true, string(startKey), string(endKey), true, true)
+					n, _, err := sess.DeleteRange(true, string(startKey), string(endKey), true, true)
 					if err != nil {
 						b.Fatal(err)
 					}
@@ -77,13 +78,14 @@ func BenchmarkBatchPutDeleteCycle(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
+			sess := db.NewSessionPerGoro()
 			defer db.Close()
 
 			b.ResetTimer()
 			var totalTombstones int64
 			for i := 0; i < b.N; i++ {
 				// Batch put
-				batch := db.NewBatch()
+				batch := sess.NewBatch()
 				for k := 0; k < batchSize; k++ {
 					key := fmt.Sprintf("c%08d_%08d", i, k)
 					val := fmt.Sprintf("v%08d", k)
@@ -97,7 +99,7 @@ func BenchmarkBatchPutDeleteCycle(b *testing.B) {
 				// Delete first half
 				startKey := fmt.Sprintf("c%08d_%08d", i, 0)
 				endKey := fmt.Sprintf("c%08d_%08d", i, batchSize/2-1)
-				n, _, err := db.DeleteRange(true, startKey, endKey, true, true)
+				n, _, err := sess.DeleteRange(true, startKey, endKey, true, true)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -201,6 +203,7 @@ func BenchmarkYogaDB_BigRandomRWBatch(b *testing.B) {
 					if err != nil {
 						b.Fatalf("OpenFlexDB: %v", err)
 					}
+					sess := db.NewSessionPerGoro()
 					defer db.Close()
 
 					//value := newValue(123)
@@ -232,7 +235,7 @@ func BenchmarkYogaDB_BigRandomRWBatch(b *testing.B) {
 					b.ResetTimer()
 					t0 := time.Now()
 					ki := 0
-					batch := db.NewBatch()
+					batch := sess.NewBatch()
 					needCommit := false
 					for i := 0; i < b.N; i++ {
 
@@ -253,7 +256,7 @@ func BenchmarkYogaDB_BigRandomRWBatch(b *testing.B) {
 						b.ResetTimer()
 						t0 = time.Now()
 						for cid := range dup {
-							val, found, _, _, _ := db.Get(cid)
+							val, found, _, _, _ := sess.Get(cid)
 							if !found {
 								// we might not write all now that b.N controls how many we write.
 								//b.Fatalf("why not found '%v'", cid)
@@ -267,13 +270,14 @@ func BenchmarkYogaDB_BigRandomRWBatch(b *testing.B) {
 					}
 
 					if !eagerFsync {
-						db.Sync() // flush memtable to disk for accurate size measurement + safety.
+						sess.Sync() // flush memtable to disk for accurate size measurement + safety.
 					}
 					elap := time.Since(t0)
 					ourRate := float64(int64(elap)) / float64(totalOps)
 					b.StopTimer()
 
-					m := db.SessionMetrics()
+					m, merr := sess.MetricsSinceOpen()
+					panicOn(merr)
 
 					//m := db.Close()
 
@@ -306,6 +310,7 @@ func BenchmarkYogaDB_Put(b *testing.B) {
 	if err != nil {
 		b.Fatalf("OpenFlexDB: %v", err)
 	}
+	sess := db.NewSessionPerGoro()
 	defer db.Close()
 
 	value := newValue(123)
@@ -323,13 +328,14 @@ func BenchmarkYogaDB_Put(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		db.Put(string(keys[i]), value, 0)
+		sess.Put(string(keys[i]), value, 0)
 	}
 	b.StopTimer()
 
-	db.Sync()
+	sess.Sync()
 
-	m := db.SessionMetrics()
+	m, merr := sess.MetricsSinceOpen()
+	panicOn(merr)
 	diskBytes := mustDirSize(vfs.Default, dir)
 	wa := float64(diskBytes) / float64(logicalBytes)
 
@@ -500,6 +506,7 @@ func BenchmarkYogaDB_Batch(b *testing.B) {
 				if err != nil {
 					b.Fatalf("OpenFlexDB: %v", err)
 				}
+				sess := db.NewSessionPerGoro()
 				defer db.Close()
 
 				value := newValue(123)
@@ -522,7 +529,7 @@ func BenchmarkYogaDB_Batch(b *testing.B) {
 				b.ResetTimer()
 				ki := 0
 				for i := 0; i < b.N; i++ {
-					batch := db.NewBatch()
+					batch := sess.NewBatch()
 					for j := 0; j < batchSize; j++ {
 						batch.Set(string(keys[ki]), value, 0)
 						ki++
@@ -532,9 +539,10 @@ func BenchmarkYogaDB_Batch(b *testing.B) {
 				}
 				b.StopTimer()
 
-				db.Sync() // flush memtable to disk for accurate size measurement
+				sess.Sync() // flush memtable to disk for accurate size measurement
 
-				m := db.SessionMetrics()
+				m, merr := sess.MetricsSinceOpen()
+				panicOn(merr)
 				diskBytes := mustDirSize(vfs.Default, dir)
 				wa := float64(diskBytes) / float64(logicalBytes)
 

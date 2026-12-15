@@ -141,38 +141,39 @@ func auditRun(t *testing.T, eng string, keys, vals, newVals [][]byte) (r auditRe
 		bulk := strings.Contains(eng, "bulk")
 		db, err := yogadb.OpenFlexDB(dir, &yogadb.Config{OmitMemWalFsync: true})
 		panicOn(err)
+		sess := db.NewSessionPerGoro()
 		defer db.Close()
 		if !bulk {
 			db.AllowReads()
 		}
 		t0 := time.Now()
-		b := db.NewBatch()
+		b := sess.NewBatch()
 		for i, k := range keys {
 			panicOn(b.SetBytes(k, vals[i], 0))
 			if (i+1)%10000 == 0 {
 				_, err := b.Commit(false)
 				panicOn(err)
-				b = db.NewBatch()
+				b = sess.NewBatch()
 			}
 		}
 		_, err = b.Commit(false)
 		panicOn(err)
-		panicOn(db.Sync())
+		panicOn(sess.Sync())
 		db.AllowReads()
 		r.insert = time.Since(t0)
 		r.pre = auditDirSize(dir)
 
 		t0 = time.Now()
-		_, err = db.VacuumKV()
+		_, err = sess.VacuumKV()
 		panicOn(err)
-		_, err = db.VacuumVLOG()
+		_, err = sess.VacuumVLOG()
 		panicOn(err)
 		r.compact = time.Since(t0)
 		r.post = auditDirSize(dir)
 
 		t0 = time.Now()
 		cnt := 0
-		db.View(func(ro *yogadb.ReadOnlyTx) error {
+		sess.View(func(ro *yogadb.ReadOnlyTx) error {
 			it := ro.NewIter()
 			for it.SeekFirst(); it.Valid(); it.Next() {
 				_ = it.Key()
@@ -184,7 +185,7 @@ func auditRun(t *testing.T, eng string, keys, vals, newVals [][]byte) (r auditRe
 		r.scanCnt = float64(time.Since(t0).Nanoseconds()) / float64(cnt)
 		t0 = time.Now()
 		cnt, sum := 0, 0
-		db.View(func(ro *yogadb.ReadOnlyTx) error {
+		sess.View(func(ro *yogadb.ReadOnlyTx) error {
 			ro.Ascend("", func(key string, value []byte, vtyp uint64, hlc yogadb.HLC) bool {
 				cnt++
 				sum += len(value)
@@ -200,7 +201,7 @@ func auditRun(t *testing.T, eng string, keys, vals, newVals [][]byte) (r auditRe
 		t0 = time.Now()
 		for i := 0; i < auditOps; i++ {
 			j := probe(i)
-			v, found, _, _, err := db.Get(string(keys[j]))
+			v, found, _, _, err := sess.Get(string(keys[j]))
 			panicOn(err)
 			if !found || len(v) != len(vals[j]) {
 				t.Fatalf("%s: bad get", eng)
@@ -212,10 +213,10 @@ func auditRun(t *testing.T, eng string, keys, vals, newVals [][]byte) (r auditRe
 		t0 = time.Now()
 		for i := 0; i < puts; i++ {
 			j := probe(i + n/2)
-			_, err := db.Put(string(keys[j]), newVals[j], 0)
+			_, err := sess.Put(string(keys[j]), newVals[j], 0)
 			panicOn(err)
 		}
-		panicOn(db.Sync()) // count the deferred flush work
+		panicOn(sess.Sync()) // count the deferred flush work
 		r.onlinePut = time.Since(t0) / time.Duration(puts)
 		r.afterPuts = auditDirSize(dir)
 		return

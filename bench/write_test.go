@@ -26,6 +26,7 @@ func Test202_write_performance_yoga_versus_pebble(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenFlexDB: %v", err)
 	}
+	sess := yoga.NewSessionPerGoro()
 	//defer db.Close()
 
 	//var logicalBytes int64
@@ -54,7 +55,7 @@ func Test202_write_performance_yoga_versus_pebble(t *testing.T) {
 	{
 		t0 := time.Now()
 		ki := 0
-		batch := yoga.NewBatch()
+		batch := sess.NewBatch()
 		for i := 0; i < totalOps; i++ {
 
 			if i%batchSize == 0 && i > 0 {

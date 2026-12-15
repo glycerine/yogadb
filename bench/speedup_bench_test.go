@@ -26,20 +26,21 @@ func Benchmark_LoadOnly_YogaDB_Ascending(b *testing.B) {
 		cfg := &yogadb.Config{}
 		db, err := yogadb.OpenFlexDB(dir, cfg)
 		panicOn(err)
+		sess := db.NewSessionPerGoro()
 		b.StartTimer()
 
-		batch := db.NewBatch()
+		batch := sess.NewBatch()
 		for i, k := range keys {
 			panicOn(batch.SetBytes(k, k, 0))
 			if (i+1)%10000 == 0 {
 				_, err := batch.Commit(false)
 				panicOn(err)
-				batch = db.NewBatch()
+				batch = sess.NewBatch()
 			}
 		}
 		_, err = batch.Commit(false)
 		panicOn(err)
-		panicOn(db.Sync())
+		panicOn(sess.Sync())
 		b.StopTimer()
 		db.Close()
 		b.StartTimer()

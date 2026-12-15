@@ -37,22 +37,23 @@ func Benchmark_Iter_YogaDB_Ascend(b *testing.B) {
 	cfg := &yogadb.Config{}
 	db, err := yogadb.OpenFlexDB(dir, cfg)
 	panicOn(err)
+	sess := db.NewSessionPerGoro()
 	defer db.Close()
 
 	keys := generateBenchKeys()
 
 	// Insert all keys, reporting insert time.
 	t0 := time.Now()
-	batch := db.NewBatch()
+	batch := sess.NewBatch()
 	for i, k := range keys {
 		batch.SetBytes(k, k, 0)
 		if (i+1)%10000 == 0 {
 			batch.Commit(false)
-			batch = db.NewBatch()
+			batch = sess.NewBatch()
 		}
 	}
 	batch.Commit(false)
-	db.Sync()
+	sess.Sync()
 	db.AllowReads()
 	insertElapsed := time.Since(t0)
 
@@ -65,7 +66,7 @@ func Benchmark_Iter_YogaDB_Ascend(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		t0 := time.Now()
-		db.View(func(roDB *yogadb.ReadOnlyTx) error {
+		sess.View(func(roDB *yogadb.ReadOnlyTx) error {
 			it := roDB.NewIter()
 			it.SeekFirst()
 			count := 0
@@ -92,22 +93,23 @@ func Benchmark_Iter_YogaDB_Descend(b *testing.B) {
 	cfg := &yogadb.Config{}
 	db, err := yogadb.OpenFlexDB(dir, cfg)
 	panicOn(err)
+	sess := db.NewSessionPerGoro()
 	defer db.Close()
 
 	keys := generateBenchKeys()
 
 	// Insert all keys, reporting insert time.
 	t0 := time.Now()
-	batch := db.NewBatch()
+	batch := sess.NewBatch()
 	for i, k := range keys {
 		batch.SetBytes(k, k, 0)
 		if (i+1)%10000 == 0 {
 			batch.Commit(false)
-			batch = db.NewBatch()
+			batch = sess.NewBatch()
 		}
 	}
 	batch.Commit(false)
-	db.Sync()
+	sess.Sync()
 	db.AllowReads()
 	insertElapsed := time.Since(t0)
 
@@ -120,7 +122,7 @@ func Benchmark_Iter_YogaDB_Descend(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		t0 := time.Now()
-		db.View(func(roDB *yogadb.ReadOnlyTx) error {
+		sess.View(func(roDB *yogadb.ReadOnlyTx) error {
 			it := roDB.NewIter()
 			it.SeekLast()
 			count := 0
@@ -191,20 +193,21 @@ func Benchmark_LoadOnly_YogaDB(b *testing.B) {
 		cfg := &yogadb.Config{}
 		db, err := yogadb.OpenFlexDB(dir, cfg)
 		panicOn(err)
+		sess := db.NewSessionPerGoro()
 		b.StartTimer()
 
-		batch := db.NewBatch()
+		batch := sess.NewBatch()
 		for i, k := range keys {
 			panicOn(batch.SetBytes(k, k, 0))
 			if (i+1)%10000 == 0 {
 				_, err := batch.Commit(false)
 				panicOn(err)
-				batch = db.NewBatch()
+				batch = sess.NewBatch()
 			}
 		}
 		_, err = batch.Commit(false)
 		panicOn(err)
-		panicOn(db.Sync())
+		panicOn(sess.Sync())
 		db.AllowReads()
 		b.StopTimer()
 		db.Close()

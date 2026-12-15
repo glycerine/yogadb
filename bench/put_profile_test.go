@@ -77,23 +77,24 @@ func TestPutProfile(t *testing.T) {
 		dir := t.TempDir()
 		db, err := yogadb.OpenFlexDB(dir, &yogadb.Config{OmitMemWalFsync: true})
 		panicOn(err)
+		sess := db.NewSessionPerGoro()
 		db.AllowReads()
-		b := db.NewBatch()
+		b := sess.NewBatch()
 		for i, k := range keys {
 			panicOn(b.SetBytes(k, vals[i], 0))
 			if (i+1)%10000 == 0 {
 				_, err := b.Commit(false)
 				panicOn(err)
-				b = db.NewBatch()
+				b = sess.NewBatch()
 			}
 		}
 		_, err = b.Commit(false)
 		panicOn(err)
-		panicOn(db.Sync())
+		panicOn(sess.Sync())
 		profile("yogadb", func(k, v []byte) {
-			_, err := db.Put(string(k), v, 0)
+			_, err := sess.Put(string(k), v, 0)
 			panicOn(err)
-		}, func() { panicOn(db.Sync()) })
+		}, func() { panicOn(sess.Sync()) })
 		db.Close()
 	}
 	for _, p := range []struct {

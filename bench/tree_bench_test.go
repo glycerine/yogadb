@@ -608,11 +608,13 @@ func BenchmarkReadWriteYogaDB(b *testing.B) {
 
 			b.RunParallel(func(pb *testing.PB) {
 				rng := rand.New(rand.NewSource(testBenchSeed))
+				sess := db.NewSessionPerGoro() // one per goroutine
+				defer sess.Close()
 				for pb.Next() {
 					if rng.Float32() < readFrac {
-						db.Get(string(randomKey2(rng)))
+						sess.Get(string(randomKey2(rng)))
 					} else {
-						db.Put(string(randomKey2(rng)), value, 0)
+						sess.Put(string(randomKey2(rng)), value, 0)
 					}
 				}
 			})
