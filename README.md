@@ -12,6 +12,14 @@ stomped LSM-trees on reads).
 news
 ----
 
+* 2026 Dec 15 News: Each goroutine client uses its own session handle to access
+  YogaDB now, the dev/user/client calls NewSessionPerGoro to get a new session.
+  Each client goroutine needs its own session, and sharing is not allowed. This
+  let's us get cleaner MVCC (readers and writers not blocking each other) and
+  prevents a bunch of deadlock/liveness issues. New lean proofs and TLC
+  model checking verified the design. It is however a backwards incompatible API change
+  as of the latest version, v0.27.0.
+
 * 2026 Dec 14 News: we added MVCC, so writers and readers do not block each other.
 Maintenance operations Vacuum, Clear, and DeleteRange do block Readers to avoid
 ballooning disk use.
