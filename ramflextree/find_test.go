@@ -412,7 +412,7 @@ func TestFetchLarge_InlineValue(t *testing.T) {
 		t.Fatal("expected inline value, got large")
 	}
 	// FetchLarge on an inline value should return the value.
-	val, _, err := db.sess().FetchLarge(&kvc.KV)
+	val, _, _, err := db.sess().FetchLarge(&kvc.KV)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -431,7 +431,8 @@ func TestFind_LazySmall(t *testing.T) {
 	for i := 1; i <= 10; i++ {
 		k := fmt.Sprintf("key%03d", i)
 		v := fmt.Sprintf("val%03d", i)
-		panicOn(db.sess().Put(k, []byte(v), uint64(i)))
+		_, perr := db.sess().Put(k, []byte(v), uint64(i))
+		panicOn(perr)
 	}
 	db.sess().Sync()
 
@@ -486,7 +487,8 @@ func TestFind_SkipValues(t *testing.T) {
 	for i := 1; i <= 10; i++ {
 		k := fmt.Sprintf("key%03d", i)
 		v := fmt.Sprintf("val%03d", i)
-		panicOn(db.sess().Put(k, []byte(v), uint64(i)))
+		_, perr := db.sess().Put(k, []byte(v), uint64(i))
+		panicOn(perr)
 	}
 	db.sess().Sync()
 
@@ -542,7 +544,7 @@ func TestFind_SkipValues(t *testing.T) {
 			}
 			_ = empty
 			_ = large
-			fv, _, fe := it.FetchV()
+			fv, _, _, fe := it.FetchV()
 			if fv != nil || fe != nil {
 				t.Fatalf("FetchV should be nil with SKIP_VALUES, key=%s", it.Key())
 			}
@@ -566,7 +568,7 @@ func TestLockedIter_PutGetDelete(t *testing.T) {
 
 	err := db.sess().Update(func(rwDB *WriteTx) error {
 		// Get existing key.
-		val, ok, _, gerr := rwDB.Get("key005")
+		val, ok, _, _, gerr := rwDB.Get("key005")
 		panicOn(gerr)
 		if !ok {
 			t.Fatal("Get key005: not found")
@@ -576,12 +578,12 @@ func TestLockedIter_PutGetDelete(t *testing.T) {
 		}
 
 		// Put a new key.
-		if err := rwDB.Put("key005a", []byte("inserted"), 0); err != nil {
+		if _, err := rwDB.Put("key005a", []byte("inserted"), 0); err != nil {
 			t.Fatal(err)
 		}
 
 		// Read-your-writes: Get the just-inserted key.
-		val2, ok2, _, gerr2 := rwDB.Get("key005a")
+		val2, ok2, _, _, gerr2 := rwDB.Get("key005a")
 		panicOn(gerr2)
 		if !ok2 {
 			t.Fatal("Get key005a: not found after Put")
@@ -596,7 +598,7 @@ func TestLockedIter_PutGetDelete(t *testing.T) {
 		}
 
 		// Read-your-writes: deleted key should be gone.
-		_, ok3, _, gerr3 := rwDB.Get("key003")
+		_, ok3, _, _, gerr3 := rwDB.Get("key003")
 		panicOn(gerr3)
 		if ok3 {
 			t.Fatal("Get key003: should not be found after Delete")
@@ -632,19 +634,20 @@ func TestLockedIter_PutGetDelete(t *testing.T) {
 	}
 }
 
-// TestLockedIter_Sync verifies that rwDB.Sync flushes the memtable.
+// TestLockedIter_Sync verifies that data written before a Sync is
+// still readable in a later transaction. (WriteTx has no Sync, as in
+// yogadb.)
 func TestLockedIter_Sync(t *testing.T) {
 	db := openTestDB(t, nil)
 	populateFindTestDB(t, db)
 
+	if err := db.sess().Sync(); err != nil {
+		t.Fatal(err)
+	}
 	err := db.sess().Update(func(rwDB *WriteTx) error {
-		// Sync should not error.
-		if err := rwDB.Sync(); err != nil {
-			t.Fatal(err)
-		}
 
 		// After sync, data should still be retrievable.
-		val, ok, _, gerr := rwDB.Get("key007")
+		val, ok, _, _, gerr := rwDB.Get("key007")
 		panicOn(gerr)
 		if !ok {
 			t.Fatal("Get key007 after Sync: not found")

@@ -12,10 +12,10 @@ func TestTx_UpdateBasic(t *testing.T) {
 	mustPut(t, db, "k1", "v1")
 
 	err := db.sess().Update(func(rwDB *WriteTx) error {
-		if err := rwDB.Put("k2", []byte("v2"), 0); err != nil {
+		if _, err := rwDB.Put("k2", []byte("v2"), 0); err != nil {
 			return err
 		}
-		if err := rwDB.Put("k3", []byte("v3"), 0); err != nil {
+		if _, err := rwDB.Put("k3", []byte("v3"), 0); err != nil {
 			return err
 		}
 		return nil
@@ -35,17 +35,17 @@ func TestTx_ViewBasic(t *testing.T) {
 	mustPut(t, db, "k2", "v2")
 
 	err := db.sess().View(func(roDB *ReadOnlyTx) error {
-		val, ok, _, gerr := roDB.Get("k1")
+		val, ok, _, _, gerr := roDB.Get("k1")
 		panicOn(gerr)
 		if !ok || string(val) != "v1" {
 			t.Fatalf("View Get(k1) = %q, %v; want v1, true", val, ok)
 		}
-		val, ok, _, gerr = roDB.Get("k2")
+		val, ok, _, _, gerr = roDB.Get("k2")
 		panicOn(gerr)
 		if !ok || string(val) != "v2" {
 			t.Fatalf("View Get(k2) = %q, %v; want v2, true", val, ok)
 		}
-		_, ok, _, gerr = roDB.Get("k3")
+		_, ok, _, _, gerr = roDB.Get("k3")
 		panicOn(gerr)
 		if ok {
 			t.Fatal("View Get(k3): expected not found")
@@ -63,29 +63,29 @@ func TestTx_UpdateSeesOwnWrites(t *testing.T) {
 
 	err := db.sess().Update(func(rwDB *WriteTx) error {
 		// Should see pre-existing key.
-		val, ok, _, gerr := rwDB.Get("k1")
+		val, ok, _, _, gerr := rwDB.Get("k1")
 		panicOn(gerr)
 		if !ok || string(val) != "v1" {
 			t.Fatalf("Get(k1) before write: %q, %v", val, ok)
 		}
 
 		// Write a new key.
-		if err := rwDB.Put("k2", []byte("v2"), 0); err != nil {
+		if _, err := rwDB.Put("k2", []byte("v2"), 0); err != nil {
 			return err
 		}
 
 		// Should see the write immediately.
-		val, ok, _, gerr = rwDB.Get("k2")
+		val, ok, _, _, gerr = rwDB.Get("k2")
 		panicOn(gerr)
 		if !ok || string(val) != "v2" {
 			t.Fatalf("Get(k2) after write: %q, %v", val, ok)
 		}
 
 		// Overwrite k1.
-		if err := rwDB.Put("k1", []byte("v1-updated"), 0); err != nil {
+		if _, err := rwDB.Put("k1", []byte("v1-updated"), 0); err != nil {
 			return err
 		}
-		val, ok, _, gerr = rwDB.Get("k1")
+		val, ok, _, _, gerr = rwDB.Get("k1")
 		panicOn(gerr)
 		if !ok || string(val) != "v1-updated" {
 			t.Fatalf("Get(k1) after overwrite: %q, %v", val, ok)
@@ -95,7 +95,7 @@ func TestTx_UpdateSeesOwnWrites(t *testing.T) {
 		if err := rwDB.Delete("k1"); err != nil {
 			return err
 		}
-		_, ok, _, gerr = rwDB.Get("k1")
+		_, ok, _, _, gerr = rwDB.Get("k1")
 		panicOn(gerr)
 		if ok {
 			t.Fatal("Get(k1) after delete: expected not found")
@@ -119,7 +119,7 @@ func TestTx_ViewCannotMutate(t *testing.T) {
 	// ReadOnlyDB has no Put or Delete methods -- this is a compile-time
 	// guarantee. We just verify that Get works inside View.
 	err := db.sess().View(func(roDB *ReadOnlyTx) error {
-		val, ok, _, gerr := roDB.Get("k1")
+		val, ok, _, _, gerr := roDB.Get("k1")
 		panicOn(gerr)
 		if !ok || string(val) != "v1" {
 			t.Fatalf("View Get(k1) = %q, %v; want v1, true", val, ok)
@@ -149,7 +149,7 @@ func TestTx_SerializedUpdates(t *testing.T) {
 			defer wg.Done()
 			errs[i] = db.sess().Update(func(rwDB *WriteTx) error {
 				// Read current counter value.
-				val, ok, _, gerr := rwDB.Get("counter")
+				val, ok, _, _, gerr := rwDB.Get("counter")
 				if gerr != nil {
 					return gerr
 				}
@@ -163,7 +163,8 @@ func TestTx_SerializedUpdates(t *testing.T) {
 				}
 				c++
 				newVal := []byte(fmt.Sprintf("%d", c))
-				return rwDB.Put("counter", newVal, 0)
+				_, err := rwDB.Put("counter", newVal, 0)
+				return err
 			})
 		}(i)
 	}
@@ -176,7 +177,7 @@ func TestTx_SerializedUpdates(t *testing.T) {
 	}
 
 	// Because updates are serialized, counter should be exactly n.
-	val, ok, _, gerr := db.sess().Get("counter")
+	val, ok, _, _, gerr := db.sess().Get("counter")
 	panicOn(gerr)
 	if !ok {
 		t.Fatal("counter not found after all updates")
@@ -333,7 +334,7 @@ func TestTx_UpdateAscendDescend(t *testing.T) {
 	err := db.sess().Update(func(rwDB *WriteTx) error {
 		// Ascend from "b".
 		var asc []string
-		rwDB.Ascend("b", func(key string, value []byte) bool {
+		rwDB.Ascend("b", func(key string, value []byte, _ uint64, _ HLC) bool {
 			asc = append(asc, key)
 			return true
 		})
@@ -341,7 +342,7 @@ func TestTx_UpdateAscendDescend(t *testing.T) {
 
 		// Descend from "c".
 		var desc []string
-		rwDB.Descend("c", func(key string, value []byte) bool {
+		rwDB.Descend("c", func(key string, value []byte, _ uint64, _ HLC) bool {
 			desc = append(desc, key)
 			return true
 		})
@@ -349,7 +350,7 @@ func TestTx_UpdateAscendDescend(t *testing.T) {
 
 		// AscendRange [b, d).
 		var rng []string
-		rwDB.AscendRange("b", "d", func(key string, value []byte) bool {
+		rwDB.AscendRange("b", "d", func(key string, value []byte, _ uint64, _ HLC) bool {
 			rng = append(rng, key)
 			return true
 		})
@@ -357,7 +358,7 @@ func TestTx_UpdateAscendDescend(t *testing.T) {
 
 		// DescendRange [c, a).
 		var drng []string
-		rwDB.DescendRange("c", "a", func(key string, value []byte) bool {
+		rwDB.DescendRange("c", "a", func(key string, value []byte, _ uint64, _ HLC) bool {
 			drng = append(drng, key)
 			return true
 		})

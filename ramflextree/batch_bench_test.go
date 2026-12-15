@@ -24,6 +24,7 @@ func BenchmarkDeleteRange(b *testing.B) {
 				if err != nil {
 					b.Fatal(err)
 				}
+				db.AllowReads()
 				defer db.Close()
 
 				// Compute range to delete.
@@ -71,6 +72,7 @@ func BenchmarkBatchPutDeleteCycle(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
+			db.AllowReads()
 			defer db.Close()
 
 			b.ResetTimer()
@@ -121,6 +123,7 @@ func BenchmarkYogaDB_BigRandomRWBatch(b *testing.B) {
 				if err != nil {
 					b.Fatalf("OpenFlexDB: %v", err)
 				}
+				db.AllowReads()
 				defer db.Close()
 
 				var logicalBytes int64
@@ -169,7 +172,7 @@ func BenchmarkYogaDB_BigRandomRWBatch(b *testing.B) {
 					b.ResetTimer()
 					t0 = time.Now()
 					for cid := range dup {
-						val, found, _, _ := db.sess().Get(cid)
+						val, found, _, _, _ := db.sess().Get(cid)
 						if found {
 							sval := string(val)
 							if sval != cid {
@@ -206,6 +209,7 @@ func BenchmarkYogaDB_Put(b *testing.B) {
 	if err != nil {
 		b.Fatalf("OpenFlexDB: %v", err)
 	}
+	db.AllowReads()
 	defer db.Close()
 
 	value := newValue(123)
@@ -247,6 +251,7 @@ func BenchmarkYogaDB_Batch(b *testing.B) {
 			if err != nil {
 				b.Fatalf("OpenFlexDB: %v", err)
 			}
+			db.AllowReads()
 			defer db.Close()
 
 			value := newValue(123)

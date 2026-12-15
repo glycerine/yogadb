@@ -49,7 +49,7 @@ func FuzzFlexDBVtypRoundTrip(f *testing.F) {
 			if rec.viaBatch {
 				continue
 			}
-			if err := db.sess().Put(rec.key, rec.value, rec.vtyp); err != nil {
+			if _, err := db.sess().Put(rec.key, rec.value, rec.vtyp); err != nil {
 				t.Fatalf("Put(%q, len=%d, vtyp=%#x): %v", rec.key, len(rec.value), rec.vtyp, err)
 			}
 		}
@@ -79,7 +79,7 @@ func assertDBVtypFuzzRecords(t *testing.T, db *FlexDB, records []dbVtypFuzzRecor
 	t.Helper()
 
 	for _, rec := range records {
-		got, found, gotVtyp, err := db.sess().Get(rec.key)
+		got, found, gotVtyp, _, err := db.sess().Get(rec.key)
 		if err != nil {
 			t.Fatalf("%s Get(%q): %v", phase, rec.key, err)
 		}
@@ -105,7 +105,7 @@ func assertDBVtypFuzzRecords(t *testing.T, db *FlexDB, records []dbVtypFuzzRecor
 		defer it.Close()
 
 		for it.SeekFirst(); it.Valid(); it.Next() {
-			key, got, gotVtyp, found, err := it.GetAnySize()
+			key, got, gotVtyp, _, found, err := it.GetAnySize()
 			if err != nil {
 				t.Fatalf("%s iterator GetAnySize: %v", phase, err)
 			}

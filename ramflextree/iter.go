@@ -1660,8 +1660,11 @@ func (it *Iter) KV() *KV {
 	return &it.kvBuf
 }
 
-// GetAnySize returns values large or small, if available.
-func (it *Iter) GetAnySize() (key string, val []byte, vtyp uint64, found bool, err error) {
+// GetAnySize returns values large or small, if available, with the
+// value's vtyp and HLC. The returned key and value have the same
+// borrowed lifetime as Key(): valid until the iterator moves (see
+// FetchV). Use GetAnySizeAppend to own the value.
+func (it *Iter) GetAnySize() (key string, val []byte, vtyp uint64, hlc HLC, found bool, err error) {
 	if !it.valid || it.pKV == nil {
 		return
 	}
@@ -1669,12 +1672,24 @@ func (it *Iter) GetAnySize() (key string, val []byte, vtyp uint64, found bool, e
 	key = it.pKV.Key
 
 	if it.pKV.HasVPtr() {
-		val, vtyp, err = it.FetchV()
+		val, vtyp, hlc, err = it.FetchV()
 		return
 	}
 	vtyp = it.pKV.Vtyp()
+	hlc = it.pKV.Hlc
 	val = it.currentValueBytes(it.pKV.Value)
 	return
+}
+
+// GetAnySizeAppend is GetAnySize that appends the value to dst, with
+// the same allocation control as FetchVAppend.
+func (it *Iter) GetAnySizeAppend(dst []byte) (key string, val []byte, vtyp uint64, hlc HLC, found bool, err error) {
+	if !it.valid || it.pKV == nil {
+		return "", dst, 0, 0, false, nil
+	}
+	key = it.pKV.Key
+	val, vtyp, hlc, err = it.FetchVAppend(dst)
+	return key, val, vtyp, hlc, true, err
 }
 
 // Key returns the current key. On the fast path this is a direct pointer
@@ -1763,23 +1778,46 @@ func (it *Iter) Large() bool {
 
 // FetchV fetches the current iterator value
 // from the VLOG if the iterator points to a large value.
+// Like Key() and inline values, the returned bytes are borrowed: they
+// are valid until the iterator next moves. Copy them, or use
+// FetchVAppend(nil), to keep them.
 // For inline values, this is equivalent to Vin(). Returns the value
-// bytes and any error from the VLOG read. If the value is
-// inline and not large, it will still be returned
-// (and the error will be nil).
-func (it *Iter) FetchV() (val []byte, vtyp uint64, err error) {
+// bytes, its vtyp and HLC, and any error from the VLOG read. If the
+// value is inline and not large, it will still be returned
+// (and the error will be nil). In RAM-only mode every value is inline.
+func (it *Iter) FetchV() (val []byte, vtyp uint64, hlc HLC, err error) {
 	if !it.valid || it.pKV == nil || it.skipValues {
-		return nil, 0, nil
+		return nil, 0, 0, nil
 	}
 	if it.pKV.isTombstone() {
-		return nil, 0, ErrTomb
+		return nil, 0, 0, ErrTomb
 	}
 	if !it.pKV.HasVPtr() {
-		return it.Vin(), it.pKV.Vtyp(), nil
+		return it.Vin(), it.pKV.Vtyp(), it.pKV.Hlc, nil
 	}
-	// seems buggy: return it.db.resolveVPtr(KV{Vptr: it.pKV.Vptr})
-	// since resolveVPtr needs to see the kv.Vptr to distinguish large VLOG from inline Value.
-	return it.db.resolveVPtr(*it.pKV)
+	val, vtyp, err = it.db.resolveVPtr(*it.pKV)
+	return val, vtyp, it.pKV.Hlc, err
+}
+
+// FetchVAppend is FetchV that appends the current value to dst and
+// returns the extended slice, so the caller controls allocation: pass
+// nil for a fresh slice, or buf[:0] to reuse buf's capacity (append
+// grows it when it is too small; keep the returned slice for next
+// time). When there is no value to return (invalid iterator,
+// skipValues, tombstone), dst is returned unchanged.
+func (it *Iter) FetchVAppend(dst []byte) (val []byte, vtyp uint64, hlc HLC, err error) {
+	if !it.valid || it.pKV == nil || it.skipValues {
+		return dst, 0, 0, nil
+	}
+	kv := it.pKV
+	if kv.isTombstone() {
+		return dst, 0, 0, ErrTomb
+	}
+	v, vtyp, err := it.db.resolveVPtr(*kv)
+	if err != nil {
+		return dst, 0, 0, err
+	}
+	return append(dst, v...), vtyp, kv.Hlc, nil
 }
 
 // ====================== Callback-based iteration ======================

@@ -31,8 +31,9 @@ func (s *SessionPerGoro) Close() error {
 }
 
 // Get retrieves the value for key. Returns nil, false if not found.
-// Get can return nil, true if a nil value was stored with the key.
-func (s *SessionPerGoro) Get(key string) (value []byte, found bool, vtyp uint64, err error) {
+// Get returns nil, true for a live key with zero value bytes.
+// The returned hlc is the HLC stamped on the key's current version.
+func (s *SessionPerGoro) Get(key string) (value []byte, found bool, vtyp uint64, hlc HLC, err error) {
 	return s.db.get(key)
 }
 
@@ -63,25 +64,38 @@ func (s *SessionPerGoro) Find(smod SearchModifier, key string) (kvc *KVcloser, e
 // FetchLarge retrieves the value bytes for a KV whose value
 // is stored in the VLOG (kv.Large() returns true). For inline
 // values, it simply returns kv.Value.
-// In RAM-only mode, returns kv.Value (no VLOG).
-func (s *SessionPerGoro) FetchLarge(kv *KV) (val []byte, vtyp uint64, err error) {
+// In RAM-only mode, returns kv.Value (no VLOG), its vtyp and kv.Hlc.
+func (s *SessionPerGoro) FetchLarge(kv *KV) (val []byte, vtyp uint64, hlc HLC, err error) {
 	return s.db.fetchLarge(kv)
 }
 
-// Len returns the total number of live (non-tombstone) keys in the database.
-// O(1) - reads a pre-maintained counter.
-// Goroutine safe.
-func (s *SessionPerGoro) Len() int64 {
-	return s.db.len()
+// LenApprox returns the number of live (non-tombstone) keys in the
+// database. In yogadb it is an estimate (never below the true count);
+// in RAM-only mode the counters are always exact, so LenApprox equals
+// LenExact. O(1) - reads a pre-maintained counter. Goroutine safe.
+func (s *SessionPerGoro) LenApprox() int64 {
+	return s.db.lenExact()
 }
 
-// LenBigSmall returns the live key count partitioned by storage location.
-// big: keys whose values are stored in the VLOG (> 64 bytes).
+// LenApproxBigSmall returns LenApprox's count partitioned by storage
+// location.
+// big: keys whose values are stored in the VLOG (none in RAM-only mode).
 // small: keys whose values are stored inline.
-// O(1) - reads pre-maintained counters.
-// Goroutine safe.
-func (s *SessionPerGoro) LenBigSmall() (big int64, small int64) {
-	return s.db.lenBigSmall()
+// O(1). Goroutine safe.
+func (s *SessionPerGoro) LenApproxBigSmall() (big int64, small int64) {
+	return s.db.lenBigSmallExact()
+}
+
+// LenExact returns the exact number of live (non-tombstone) keys in the
+// database. O(1) - reads a pre-maintained counter. Goroutine safe.
+func (s *SessionPerGoro) LenExact() int64 {
+	return s.db.lenExact()
+}
+
+// LenBigSmallExact returns LenExact's count partitioned by storage
+// location (see LenApproxBigSmall). Goroutine safe.
+func (s *SessionPerGoro) LenBigSmallExact() (big int64, small int64) {
+	return s.db.lenBigSmallExact()
 }
 
 // Put writes key -> value. len(value) == 0 is fine, if desired.
@@ -91,7 +105,12 @@ func (s *SessionPerGoro) LenBigSmall() (big int64, small int64) {
 //
 // Puts are buffered in the memtable and flushed to the in-memory
 // FlexSpace on Sync() or Close().
-func (s *SessionPerGoro) Put(key string, value []byte, vtyp uint64) error {
+//
+// Put returns the HLC stamped on the write.
+//
+// Put requires AllowReads. Before AllowReads, load data through Batch.Set,
+// Batch.SetBytes, and Batch.Delete only.
+func (s *SessionPerGoro) Put(key string, value []byte, vtyp uint64) (hlc HLC, err error) {
 	return s.db.put(key, value, vtyp)
 }
 
@@ -101,7 +120,7 @@ func (s *SessionPerGoro) Delete(key string) error {
 }
 
 // Merge performs an atomic read-modify-write on key.
-func (s *SessionPerGoro) Merge(key string, fn func(oldVal []byte, exists bool, oldVtyp uint64) (newVal []byte, write bool, doDelete bool, newVtyp uint64)) error {
+func (s *SessionPerGoro) Merge(key string, fn func(oldVal []byte, exists bool, oldVtyp uint64) (newVal []byte, write bool, doDelete bool, newVtyp uint64)) (err error) {
 	return s.db.merge(key, fn)
 }
 
@@ -134,23 +153,31 @@ func (s *SessionPerGoro) BeginView() *ReadOnlyTx {
 // All iterators created within fn via rwDB.NewIter() or rwDB.FindIt()
 // are automatically closed when fn returns.
 //
-// Writes via rwDB.Put/rwDB.Delete are applied immediately to the
-// database (no buffering, no Commit needed).
+// Writes via rw.Put/rw.Delete are applied immediately to the
+// database, so reads in fn see them. If fn returns nil, Update calls
+// Commit. If fn returns an error, Update calls Rollback, which undoes
+// every write fn made, and returns the error (joined with any error
+// from the rollback). If fn panics, Update rolls back too; a panic
+// from an iterator I/O error is returned as an error, and any other
+// panic is re-raised after the rollback. fn may call rw.Commit or
+// rw.Rollback itself; Update then leaves the outcome alone.
 //
-// Do NOT call db.Put/db.Get/db.Delete/db.Sync inside fn - use rwDB
-// methods instead (deadlock).
+// Do NOT call db.Put/db.Get/db.Delete/db.Sync inside fn - use rw
+// methods on the WriteTx instead (to avoid deadlock).
 func (s *SessionPerGoro) Update(fn func(rw *WriteTx) error) (err error) {
 	return s.db.update(fn)
 }
 
-// BeginUpdate is FlexDB.BeginUpdate.
-func (s *SessionPerGoro) BeginUpdate() *WriteTx {
+// BeginUpdate begins a write transaction, as Update does, and returns
+// it: the caller must end it with Commit or Rollback, which releases
+// the write lock. A deferred Rollback after Commit is a no-op.
+func (s *SessionPerGoro) BeginUpdate() (*WriteTx, error) {
 	return s.db.beginUpdate()
 }
 
 // Sync flushes all in-memory data in the active memtable to
 // the in-memory FlexSpace.
-func (s *SessionPerGoro) Sync() error {
+func (s *SessionPerGoro) Sync() (err error) {
 	return s.db.sync()
 }
 

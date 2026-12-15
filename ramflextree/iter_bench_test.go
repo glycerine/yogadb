@@ -11,6 +11,7 @@ func Benchmark_Iter_YogaDB_Ascend(b *testing.B) {
 	cfg := &Config{}
 	db, err := OpenFlexDB("", cfg)
 	panicOn(err)
+	db.AllowReads()
 	defer db.Close()
 
 	keys := generateBenchKeys()
@@ -61,6 +62,7 @@ func Benchmark_Iter_YogaDB_Descend(b *testing.B) {
 	cfg := &Config{}
 	db, err := OpenFlexDB("", cfg)
 	panicOn(err)
+	db.AllowReads()
 	defer db.Close()
 
 	keys := generateBenchKeys()

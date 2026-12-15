@@ -22,8 +22,8 @@ func FirstDiff(dbA, dbB *FlexDB) string {
 		return ""
 	}
 
-	nA := dbA.len()
-	nB := dbB.len()
+	nA := dbA.lenExact()
+	nB := dbB.lenExact()
 	smaller := min(nA, nB)
 
 	if nA == 0 && nB == 0 {
@@ -67,12 +67,12 @@ func FirstDiff(dbA, dbB *FlexDB) string {
 
 		case va && vb:
 			// both valid, compare them
-			ka, va, vtypa, foundA, errA := itA.GetAnySize()
+			ka, va, vtypa, _, foundA, errA := itA.GetAnySize()
 			panicOn(errA)
 			if !foundA {
 				panicf("i=%v how can itA be valid but return not found?", i)
 			}
-			kb, vb, vtypb, foundB, errB := itB.GetAnySize()
+			kb, vb, vtypb, _, foundB, errB := itB.GetAnySize()
 			panicOn(errB)
 			if !foundB {
 				panicf("i=%v how can itB be valid but return not found?", i)

@@ -159,7 +159,7 @@ func TestFlexDB_IteratorGetAnySizeDoesNotPoisonInlineCache(t *testing.T) {
 		},
 	}
 	for _, rec := range records {
-		if err := db.sess().Put(rec.key, rec.value, rec.vtyp); err != nil {
+		if _, err := db.sess().Put(rec.key, rec.value, rec.vtyp); err != nil {
 			t.Fatalf("Put(%q): %v", rec.key, err)
 		}
 	}
@@ -171,7 +171,7 @@ func TestFlexDB_IteratorGetAnySizeDoesNotPoisonInlineCache(t *testing.T) {
 		it := roDB.NewIter()
 		defer it.Close()
 		for it.SeekFirst(); it.Valid(); it.Next() {
-			if _, _, _, _, err := it.GetAnySize(); err != nil {
+			if _, _, _, _, _, err := it.GetAnySize(); err != nil {
 				return err
 			}
 		}
@@ -181,7 +181,7 @@ func TestFlexDB_IteratorGetAnySizeDoesNotPoisonInlineCache(t *testing.T) {
 	}
 
 	for _, rec := range records {
-		got, found, gotVtyp, err := db.sess().Get(rec.key)
+		got, found, gotVtyp, _, err := db.sess().Get(rec.key)
 		if err != nil {
 			t.Fatalf("Get(%q): %v", rec.key, err)
 		}
@@ -239,7 +239,7 @@ func TestFlexDB_AscendRange(t *testing.T) {
 	db.sess().View(func(roDB *ReadOnlyTx) error {
 		// [bbb, ddd) - should include bbb, ccc but NOT ddd
 		var keys []string
-		roDB.AscendRange("bbb", "ddd", func(key string, value []byte) bool {
+		roDB.AscendRange("bbb", "ddd", func(key string, value []byte, _ uint64, _ HLC) bool {
 			keys = append(keys, key)
 			return true
 		})
@@ -247,7 +247,7 @@ func TestFlexDB_AscendRange(t *testing.T) {
 
 		// Unbounded start: ["", ccc)
 		keys = nil
-		roDB.AscendRange("", "ccc", func(key string, value []byte) bool {
+		roDB.AscendRange("", "ccc", func(key string, value []byte, _ uint64, _ HLC) bool {
 			keys = append(keys, key)
 			return true
 		})
@@ -255,7 +255,7 @@ func TestFlexDB_AscendRange(t *testing.T) {
 
 		// Unbounded end: [ccc, "")
 		keys = nil
-		roDB.AscendRange("ccc", "", func(key string, value []byte) bool {
+		roDB.AscendRange("ccc", "", func(key string, value []byte, _ uint64, _ HLC) bool {
 			keys = append(keys, key)
 			return true
 		})
@@ -263,7 +263,7 @@ func TestFlexDB_AscendRange(t *testing.T) {
 
 		// Both empty: all keys
 		keys = nil
-		roDB.AscendRange("", "", func(key string, value []byte) bool {
+		roDB.AscendRange("", "", func(key string, value []byte, _ uint64, _ HLC) bool {
 			keys = append(keys, key)
 			return true
 		})
@@ -280,7 +280,7 @@ func TestFlexDB_DescendRange(t *testing.T) {
 	db.sess().View(func(roDB *ReadOnlyTx) error {
 		// (bbb, ddd] - should include ddd, ccc but NOT bbb
 		var keys []string
-		roDB.DescendRange("ddd", "bbb", func(key string, value []byte) bool {
+		roDB.DescendRange("ddd", "bbb", func(key string, value []byte, _ uint64, _ HLC) bool {
 			keys = append(keys, key)
 			return true
 		})
@@ -288,7 +288,7 @@ func TestFlexDB_DescendRange(t *testing.T) {
 
 		// Unbounded start (descend from end): (bbb, ""]
 		keys = nil
-		roDB.DescendRange("", "bbb", func(key string, value []byte) bool {
+		roDB.DescendRange("", "bbb", func(key string, value []byte, _ uint64, _ HLC) bool {
 			keys = append(keys, key)
 			return true
 		})
@@ -296,7 +296,7 @@ func TestFlexDB_DescendRange(t *testing.T) {
 
 		// Unbounded end (descend to beginning): ("", ddd]
 		keys = nil
-		roDB.DescendRange("ddd", "", func(key string, value []byte) bool {
+		roDB.DescendRange("ddd", "", func(key string, value []byte, _ uint64, _ HLC) bool {
 			keys = append(keys, key)
 			return true
 		})
@@ -304,7 +304,7 @@ func TestFlexDB_DescendRange(t *testing.T) {
 
 		// Both empty: all keys descending
 		keys = nil
-		roDB.DescendRange("", "", func(key string, value []byte) bool {
+		roDB.DescendRange("", "", func(key string, value []byte, _ uint64, _ HLC) bool {
 			keys = append(keys, key)
 			return true
 		})
@@ -320,7 +320,7 @@ func TestFlexDB_AscendRangeAfterSync(t *testing.T) {
 
 	db.sess().View(func(roDB *ReadOnlyTx) error {
 		var keys []string
-		roDB.AscendRange("bbb", "eee", func(key string, value []byte) bool {
+		roDB.AscendRange("bbb", "eee", func(key string, value []byte, _ uint64, _ HLC) bool {
 			keys = append(keys, key)
 			return true
 		})
@@ -336,7 +336,7 @@ func TestFlexDB_DescendRangeAfterSync(t *testing.T) {
 
 	db.sess().View(func(roDB *ReadOnlyTx) error {
 		var keys []string
-		roDB.DescendRange("ddd", "aaa", func(key string, value []byte) bool {
+		roDB.DescendRange("ddd", "aaa", func(key string, value []byte, _ uint64, _ HLC) bool {
 			keys = append(keys, key)
 			return true
 		})
@@ -352,7 +352,7 @@ func TestFlexDB_AscendValues(t *testing.T) {
 
 	db.sess().View(func(roDB *ReadOnlyTx) error {
 		var pairs []string
-		roDB.Ascend("bbb", func(key string, value []byte) bool {
+		roDB.Ascend("bbb", func(key string, value []byte, _ uint64, _ HLC) bool {
 			pairs = append(pairs, key+"="+string(value))
 			return true
 		})
@@ -369,7 +369,7 @@ func TestFlexDB_DescendValues(t *testing.T) {
 
 	db.sess().View(func(roDB *ReadOnlyTx) error {
 		var pairs []string
-		roDB.Descend("ddd", func(key string, value []byte) bool {
+		roDB.Descend("ddd", func(key string, value []byte, _ uint64, _ HLC) bool {
 			pairs = append(pairs, key+"="+string(value))
 			return true
 		})
@@ -446,7 +446,7 @@ func TestFlexDB_AscendManyKeys(t *testing.T) {
 	db.sess().View(func(roDB *ReadOnlyTx) error {
 		// Ascend from key000100
 		var keys []string
-		roDB.Ascend("key000100", func(key string, value []byte) bool {
+		roDB.Ascend("key000100", func(key string, value []byte, _ uint64, _ HLC) bool {
 			keys = append(keys, key)
 			return true
 		})
@@ -455,7 +455,7 @@ func TestFlexDB_AscendManyKeys(t *testing.T) {
 
 		// Descend from key000050
 		var dkeys []string
-		roDB.Descend("key000050", func(key string, value []byte) bool {
+		roDB.Descend("key000050", func(key string, value []byte, _ uint64, _ HLC) bool {
 			dkeys = append(dkeys, string(key))
 			return true
 		})
@@ -467,7 +467,7 @@ func TestFlexDB_AscendManyKeys(t *testing.T) {
 
 		// AscendRange [key000010, key000015)
 		var rangeKeys []string
-		roDB.AscendRange("key000010", "key000015", func(key string, value []byte) bool {
+		roDB.AscendRange("key000010", "key000015", func(key string, value []byte, _ uint64, _ HLC) bool {
 			rangeKeys = append(rangeKeys, string(key))
 			return true
 		})
@@ -487,7 +487,7 @@ func TestFlexDB_HLC_PutMonotonic(t *testing.T) {
 	keys := []string{"aaa", "bbb", "ccc"}
 	hlcs := make([]HLC, len(keys))
 	for i, k := range keys {
-		err := db.sess().Put(k, []byte("v"), 0)
+		_, err := db.sess().Put(k, []byte("v"), 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -682,7 +682,7 @@ func TestFlexDB_IteratorDeleteAllForward(t *testing.T) {
 	})
 
 	// DB should be empty
-	val, ok, _, gerr := db.sess().Get("a")
+	val, ok, _, _, gerr := db.sess().Get("a")
 	panicOn(gerr)
 	if ok {
 		t.Fatalf("expected empty DB, got key 'a' val=%q", val)
@@ -706,7 +706,7 @@ func TestFlexDB_IteratorPutDuringForward(t *testing.T) {
 			k := it.Key()
 			got = append(got, k)
 			if k == "c" {
-				if err := rwDB.Put("d", []byte("v:d"), 0); err != nil {
+				if _, err := rwDB.Put("d", []byte("v:d"), 0); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -773,7 +773,7 @@ func TestFlexDB_IteratorDeleteOldTimestamps(t *testing.T) {
 	// Only new keys should remain
 	db.sess().View(func(roDB *ReadOnlyTx) error {
 		var remaining []string
-		roDB.Ascend("", func(key string, value []byte) bool {
+		roDB.Ascend("", func(key string, value []byte, _ uint64, _ HLC) bool {
 			remaining = append(remaining, key)
 			return true
 		})
@@ -890,7 +890,7 @@ func TestFlexDB_IteratorDeleteAllBackward(t *testing.T) {
 	})
 
 	// DB should be empty
-	val, ok, _, gerr := db.sess().Get("c")
+	val, ok, _, _, gerr := db.sess().Get("c")
 	panicOn(gerr)
 	if ok {
 		t.Fatalf("expected empty DB, got key 'c' val=%q", val)

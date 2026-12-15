@@ -59,6 +59,32 @@ func (db *FlexDB) newBatch() (b *Batch) {
 // original memory is safe to be re-used by the
 // caller immediately after Set returns.
 func (s *Batch) Set(key string, value []byte, vtyp uint64) (err error) {
+	return s.set(key, value, vtyp, false)
+}
+
+// SetOwned is Set for a value the caller gives up: the batch keeps value
+// itself rather than a copy, so the caller must not change it afterwards.
+func (s *Batch) SetOwned(key string, value []byte, vtyp uint64) (err error) {
+	return s.set(key, value, vtyp, true)
+}
+
+// SetBytes is the byte-slice form of Set. The key and value are
+// copied, so the caller may re-use them as soon as SetBytes returns.
+func (s *Batch) SetBytes(key []byte, value []byte, vtyp uint64) (err error) {
+	return s.set(string(key), value, vtyp, false)
+}
+
+// SetBytesView is SetBytes without copying a large value: in yogadb the
+// batch may refer to the caller's value until Commit returns, so the
+// caller must not change it before then. Once Commit (or Reset) returns
+// nothing refers to it. In ramflextree every value is kept inline in
+// memory past Commit, so SetBytesView copies the value, exactly as
+// SetBytes does.
+func (s *Batch) SetBytesView(key []byte, value []byte, vtyp uint64) (err error) {
+	return s.set(string(key), value, vtyp, false)
+}
+
+func (s *Batch) set(key string, value []byte, vtyp uint64, owned bool) (err error) {
 	if err := validateUserKey(key); err != nil {
 		if s.err == nil {
 			s.err = err
@@ -70,7 +96,11 @@ func (s *Batch) Set(key string, value []byte, vtyp uint64) (err error) {
 	// Nil and empty values are the same zero-length live value.
 	var valueCopy []byte
 	if len(value) > 0 {
-		valueCopy = append([]byte{}, value...)
+		if owned {
+			valueCopy = value
+		} else {
+			valueCopy = append([]byte{}, value...)
+		}
 	}
 	pkv := &KV{
 		Key:   key,
@@ -585,6 +615,14 @@ type FlexDB struct {
 	liveKeys      int64 // total live (non-tombstone) keys = liveBigKeys + liveSmallKeys
 	liveBigKeys   int64 // keys whose values are in VLOG (HasVPtr=true)
 	liveSmallKeys int64 // keys with inline values
+
+	// allowReads is set by AllowReads: the end of the load phase, in
+	// which only Batch writes are allowed (as in yogadb).
+	allowReads atomic.Bool
+
+	// curTx is the open WriteTx, if any (under topMutRW.Lock()).
+	// Its undo log records each key's prior version on first write.
+	curTx *WriteTx
 }
 
 // keyState classifies a key's storage state for live-key counter tracking.
@@ -641,16 +679,20 @@ func (db *FlexDB) writeLockHeldKeyState(key string) keyState {
 	return kvToState(kv)
 }
 
-// len is the body of SessionPerGoro.Len.
-func (db *FlexDB) len() int64 {
+// lenExact is the body of SessionPerGoro.LenExact and LenApprox:
+// in memory the live-key counters are always exact.
+func (db *FlexDB) lenExact() int64 {
+	db.requireReadsAllowed()
 	db.topMutRW.RLock()
 	v := db.liveKeys
 	db.topMutRW.RUnlock()
 	return v
 }
 
-// lenBigSmall is the body of SessionPerGoro.LenBigSmall.
-func (db *FlexDB) lenBigSmall() (big int64, small int64) {
+// lenBigSmallExact is the body of SessionPerGoro.LenBigSmallExact and
+// LenApproxBigSmall: in memory the counters are always exact.
+func (db *FlexDB) lenBigSmallExact() (big int64, small int64) {
+	db.requireReadsAllowed()
 	db.topMutRW.RLock()
 	big = db.liveBigKeys
 	small = db.liveSmallKeys
@@ -707,8 +749,41 @@ func (db *FlexDB) recomputeKeyCountsLocked() {
 	db.liveSmallKeys = small
 }
 
+// AllowReads ends the database's read-disabled load phase, enabling
+// general-purpose reads and writes. It matches yogadb's contract, so
+// that code written against ramflextree runs unchanged on yogadb:
+//
+// Before AllowReads, the only supported data-loading sequence is:
+//
+//	b := sess.NewBatch()
+//	b.Set(key, value, vtyp) // or b.SetBytes(...)
+//	b.Delete(key)
+//	b.Commit(doFsync)
+//
+// Additional batches and explicit Sync calls are also allowed before
+// AllowReads. All reads, transactions, single-key Put/Delete,
+// DeleteRange, Clear, Merge, vacuum, and integrity operations require
+// AllowReads first and will panic if used during the initial load phase.
+//
+// Idempotent. The second call is ignored.
+func (db *FlexDB) AllowReads() {
+	db.allowReads.Store(true)
+}
+
+// requireReadsAllowed panics unless AllowReads has been called.
+func (db *FlexDB) requireReadsAllowed() {
+	if !db.allowReads.Load() {
+		panic("must call db.AllowReads() first. AllowReads() marks the end of the read-disabled load phase.")
+	}
+}
+
 // OpenFlexDB opens or creates a RAM-only FlexDB.
 // The path argument is stored for identification but no files are created.
+//
+// Every newly opened handle starts in a read-disabled load phase, as in
+// yogadb: only Batch.Set, Batch.SetBytes, Batch.Delete, Batch.Commit and
+// Sync are supported until FlexDB.AllowReads is called. Violations of
+// this contract panic immediately.
 func OpenFlexDB(path string, pCfg *Config) (*FlexDB, error) {
 	cfg := Config{CacheMB: 32}
 	if pCfg != nil {
@@ -923,20 +998,21 @@ func (db *FlexDB) resolveVPtr(kv KV) (val []byte, vtyp uint64, err error) {
 }
 
 // fetchLarge is the body of SessionPerGoro.FetchLarge.
-func (db *FlexDB) fetchLarge(kv *KV) (val []byte, vtyp uint64, err error) {
+func (db *FlexDB) fetchLarge(kv *KV) (val []byte, vtyp uint64, hlc HLC, err error) {
+	db.requireReadsAllowed()
 	if kv == nil {
-		return nil, 0, fmt.Errorf("flexdb: FetchLarge called with nil KV")
+		return nil, 0, 0, fmt.Errorf("flexdb: FetchLarge called with nil KV")
 	}
-	return kv.Value, kv.Vtyp(), nil
+	return kv.Value, kv.Vtyp(), kv.Hlc, nil
 }
 
 // lockHeldFetchLarge is the lock-held body of FetchLarge.
 // Caller must hold topMutRW.RLock() or topMutRW.Lock().
-func (db *FlexDB) lockHeldFetchLarge(kv *KV) (val []byte, vtyp uint64, err error) {
+func (db *FlexDB) lockHeldFetchLarge(kv *KV) (val []byte, vtyp uint64, hlc HLC, err error) {
 	if kv == nil {
-		return nil, 0, fmt.Errorf("flexdb: FetchLarge called with nil KV")
+		return nil, 0, 0, fmt.Errorf("flexdb: FetchLarge called with nil KV")
 	}
-	return kv.Value, kv.Vtyp(), nil
+	return kv.Value, kv.Vtyp(), kv.Hlc, nil
 }
 
 // VacuumVLOGStats reports the results of a VacuumVLOG operation.
@@ -961,6 +1037,7 @@ func (z *VacuumVLOGStats) String() (r string) {
 
 // vacuumVLOG is the body of SessionPerGoro.VacuumVLOG.
 func (db *FlexDB) vacuumVLOG() (*VacuumVLOGStats, error) {
+	db.requireReadsAllowed()
 	return &VacuumVLOGStats{}, nil
 }
 
@@ -986,6 +1063,7 @@ func (z *VacuumKVStats) String() (r string) {
 
 // vacuumKV is the body of SessionPerGoro.VacuumKV.
 func (db *FlexDB) vacuumKV() (*VacuumKVStats, error) {
+	db.requireReadsAllowed()
 	return &VacuumKVStats{}, nil
 }
 
@@ -1002,6 +1080,7 @@ func (e IntegrityError) Error() string {
 
 // checkIntegrity is the body of SessionPerGoro.CheckIntegrity.
 func (db *FlexDB) checkIntegrity() []IntegrityError {
+	db.requireReadsAllowed()
 	db.topMutRW.Lock()
 	defer db.topMutRW.Unlock()
 
@@ -1257,25 +1336,40 @@ func recoverIterIOErr(errp *error) {
 }
 
 // put is the body of SessionPerGoro.Put.
-func (db *FlexDB) put(key string, value []byte, vtyp uint64) error {
+func (db *FlexDB) put(key string, value []byte, vtyp uint64) (HLC, error) {
+	db.requireReadsAllowed()
 	db.topMutRW.Lock()
 	defer db.topMutRW.Unlock()
 	return db.writeLockHeldPut(key, value, vtyp, false)
 }
 
-func (db *FlexDB) writeLockHeldPut(key string, value []byte, vtyp uint64, doDelete bool) error {
+// writeLockHeldPut writes key with a freshly ticked HLC and returns
+// that HLC. Caller must hold topMutRW.Lock().
+func (db *FlexDB) writeLockHeldPut(key string, value []byte, vtyp uint64, doDelete bool) (HLC, error) {
+	return db.writeLockHeldPutAt(key, value, vtyp, doDelete, 0)
+}
+
+// writeLockHeldPutAt is writeLockHeldPut with a given HLC: when
+// hlcVal is 0 a fresh HLC is ticked (a user write); otherwise hlcVal
+// is stored as is, and the write is a WriteTx rollback restoring a
+// key's prior version (it is neither counted as logical bytes nor
+// recorded in a transaction's undo log).
+// Caller must hold topMutRW.Lock().
+func (db *FlexDB) writeLockHeldPutAt(key string, value []byte, vtyp uint64, doDelete bool, hlcVal HLC) (HLC, error) {
 
 	if doDelete && len(value) > 0 {
-		return fmt.Errorf("flexdb: cannot supply a value and also delete it")
+		return 0, fmt.Errorf("flexdb: cannot supply a value and also delete it")
 	}
 
 	if err := validateUserKey(key); err != nil {
-		return err
+		return 0, err
 	}
-	atomic.AddInt64(&db.LogicalBytesWritten, int64(len(key)+len(value)))
-
-	// Tick the HLC for this write.
-	hlcVal := db.hlc.CreateSendOrLocalEvent()
+	restoring := hlcVal != 0
+	if !restoring {
+		atomic.AddInt64(&db.LogicalBytesWritten, int64(len(key)+len(value)))
+		// Tick the HLC for this write.
+		hlcVal = db.hlc.CreateSendOrLocalEvent()
+	}
 
 	// String keys are immutable - no defensive copy needed.
 	// Nil and empty values are the same zero-length live value.
@@ -1293,22 +1387,29 @@ func (db *FlexDB) writeLockHeldPut(key string, value []byte, vtyp uint64, doDele
 		kv.Vptr.Length = tombstoneVPtrLength
 	}
 	if err := validateKVRecordSize(kv); err != nil {
-		return err
+		return 0, err
 	}
 
 	if db.mt.size >= memtableCap {
 		// Inline flush when memtable is full.
 		if err := db.flushMemtable(); err != nil {
-			return fmt.Errorf("flexdb: Put inline flush memtable: %w", err)
+			return 0, fmt.Errorf("flexdb: Put inline flush memtable: %w", err)
 		}
 		if err := db.cache.flushDirtyPages(); err != nil {
-			return fmt.Errorf("flexdb: Put inline flush dirty pages: %w", err)
+			return 0, fmt.Errorf("flexdb: Put inline flush dirty pages: %w", err)
 		}
 
 		db.mt.bt.Clear()
 		db.mt.empty = true
 		db.mt.size = 0
 		db.flushSeq++
+	}
+	if !restoring && db.curTx != nil {
+		// Inside a WriteTx: remember the key's prior version, so
+		// that Rollback can restore it.
+		if err := db.curTx.touch(key); err != nil {
+			return 0, err
+		}
 	}
 	newState := kvToState(kv)
 	old, replaced := db.mt.put(kv)
@@ -1322,7 +1423,7 @@ func (db *FlexDB) writeLockHeldPut(key string, value []byte, vtyp uint64, doDele
 	}
 	db.adjustKeyCounters(oldState, newState)
 
-	return nil
+	return hlcVal, nil
 }
 
 // SearchModifier controls the matching behavior of Find.
@@ -1404,6 +1505,7 @@ func findBuildKV(it *Iter) *KV {
 
 // find is the body of SessionPerGoro.Find.
 func (db *FlexDB) find(smod SearchModifier, key string) (kvc *KVcloser, exact bool, err error) {
+	db.requireReadsAllowed()
 	db.topMutRW.RLock()
 	defer db.topMutRW.RUnlock()
 	defer recoverIterIOErr(&err)
@@ -1504,7 +1606,7 @@ func (s *KVcloser) Fetch() error {
 	if !s.HasVPtr() {
 		return nil // inline value already present
 	}
-	val, vtyp, err := s.db.fetchLarge(&s.KV)
+	val, vtyp, _, err := s.db.fetchLarge(&s.KV)
 	if err != nil {
 		return err
 	}
@@ -1560,49 +1662,29 @@ func (db *FlexDB) getKV(key string) (kv *KVcloser, err error) {
 }
 
 // get is the body of SessionPerGoro.Get.
-func (db *FlexDB) get(key string) (value []byte, found bool, vtyp uint64, err error) {
+func (db *FlexDB) get(key string) (value []byte, found bool, vtyp uint64, hlc HLC, err error) {
+	db.requireReadsAllowed()
 	db.topMutRW.RLock()
 	defer db.topMutRW.RUnlock()
 	defer recoverIterIOErr(&err)
-
-	// Check memtable
-	if !db.mt.empty {
-		kv, ok := db.mt.get(key)
-		if ok {
-			if kv.isTombstone() {
-				return nil, false, 0, nil // tombstone
-			}
-			val, vtype, err := db.resolveVPtr(kv)
-			if err != nil {
-				return nil, false, 0, err
-			}
-			if len(val) == 0 {
-				return nil, true, vtype, nil
-			}
-			out := make([]byte, len(val))
-			copy(out, val)
-			return out, true, vtype, nil
-		}
-	}
-
-	// Check FlexSpace via sparse index
-	return db.getPassthrough(key)
+	return db.someLockHeldGet(key)
 }
 
 // someLockHeldGet retrieves the value for key without acquiring topMutRW.
 // Caller must already hold topMutRW.Lock() or topMutRW.RLock().
-func (db *FlexDB) someLockHeldGet(key string) (val []byte, found bool, vtyp uint64, err error) {
+func (db *FlexDB) someLockHeldGet(key string) (val []byte, found bool, vtyp uint64, hlc HLC, err error) {
 	// Check memtable
 	if !db.mt.empty {
 		kv, ok := db.mt.get(key)
 		if ok {
 			if kv.isTombstone() {
-				return nil, false, 0, nil
+				return nil, false, 0, 0, nil
 			}
 			val, vtyp, err = db.resolveVPtr(kv)
 			if err != nil {
 				return
 			}
+			hlc = kv.Hlc
 			if len(val) == 0 {
 				val = nil
 				found = true
@@ -1610,7 +1692,7 @@ func (db *FlexDB) someLockHeldGet(key string) (val []byte, found bool, vtyp uint
 			}
 			out := make([]byte, len(val))
 			copy(out, val)
-			return out, true, vtyp, nil
+			return out, true, vtyp, hlc, nil
 		}
 	}
 
@@ -1620,13 +1702,16 @@ func (db *FlexDB) someLockHeldGet(key string) (val []byte, found bool, vtyp uint
 
 // delete is the body of SessionPerGoro.Delete.
 func (db *FlexDB) delete(key string) error {
+	db.requireReadsAllowed()
 	db.topMutRW.Lock()
 	defer db.topMutRW.Unlock()
-	return db.writeLockHeldPut(key, nil, 0, true)
+	_, err := db.writeLockHeldPut(key, nil, 0, true)
+	return err
 }
 
 // deleteRange is the body of SessionPerGoro.DeleteRange.
 func (db *FlexDB) deleteRange(includeLarge bool, begKey, endKey string, begInclusive, endInclusive bool) (n int64, allGone bool, err error) {
+	db.requireReadsAllowed()
 	db.topMutRW.Lock()
 	defer db.topMutRW.Unlock()
 	return db.writeLockHeldDeleteRange(includeLarge, begKey, endKey, begInclusive, endInclusive)
@@ -1635,11 +1720,11 @@ func (db *FlexDB) deleteRange(includeLarge bool, begKey, endKey string, begInclu
 // writeLockHeldDeleteRange is the lock-held body of DeleteRange.
 // Caller must hold topMutRW.Lock().
 func (db *FlexDB) writeLockHeldDeleteRange(includeLarge bool, begKey, endKey string, begInclusive, endInclusive bool) (n int64, allGone bool, err error) {
-	if begKey > endKey {
+	if begKey != "" && endKey != "" && begKey > endKey {
 		return 0, false, fmt.Errorf("yogadb: DeleteRange: begKey > endKey")
 	}
-	// Equal keys with both exclusive means empty range.
-	if begKey == endKey && (!begInclusive || !endInclusive) {
+	// Equal concrete keys with either side exclusive means empty range.
+	if begKey != "" && begKey == endKey && (!begInclusive || !endInclusive) {
 		return 0, false, nil
 	}
 
@@ -1669,7 +1754,7 @@ func (db *FlexDB) writeLockHeldDeleteRange(includeLarge bool, begKey, endKey str
 			return true
 		})
 		for _, key := range keys {
-			if err := db.writeLockHeldPut(key, nil, 0, true); err != nil {
+			if _, err := db.writeLockHeldPut(key, nil, 0, true); err != nil {
 				return n, false, err
 			}
 			n++
@@ -1685,6 +1770,7 @@ func (db *FlexDB) writeLockHeldDeleteRange(includeLarge bool, begKey, endKey str
 
 // clear is the body of SessionPerGoro.Clear.
 func (db *FlexDB) clear(includeLarge bool) (allGone bool, err error) {
+	db.requireReadsAllowed()
 	db.topMutRW.Lock()
 	defer db.topMutRW.Unlock()
 	return db.writeLockHeldClear(includeLarge)
@@ -1710,7 +1796,7 @@ func (db *FlexDB) writeLockHeldClear(includeLarge bool) (allGone bool, err error
 			return true
 		})
 		for _, key := range keys {
-			if err := db.writeLockHeldPut(key, nil, 0, true); err != nil {
+			if _, err := db.writeLockHeldPut(key, nil, 0, true); err != nil {
 				return false, err
 			}
 		}
@@ -1761,46 +1847,35 @@ func (db *FlexDB) writeLockHeldCoversAllKeys(begKey, endKey string, begInclusive
 		return true // empty FlexSpace
 	}
 
-	// First anchor with a real key gives us the minimum FlexSpace key.
-	node := t.leafHead
-	firstKeyChecked := false
-	for node != nil && !firstKeyChecked {
+	// Anchor keys are interval lower bounds, and the empty-key sentinel can
+	// own the first real interval. Decode non-empty intervals so we check
+	// the actual minimum and maximum KV keys.
+	var flexMin, flexMax string
+	flexFound := false
+	for node := t.leafHead; node != nil; node = node.next {
+		nh := memSparseIndexTreeHandler{node: node}
+		memSparseIndexTreeHandlerInfoUpdate(&nh)
 		for i := 0; i < node.count; i++ {
 			a := node.anchors[i]
-			if a != nil && a.key != "" {
-				if !inBounds(a.key) {
-					return false
-				}
-				firstKeyChecked = true
-				break
+			if a == nil || a.psize == 0 {
+				continue
 			}
-		}
-		if !firstKeyChecked {
-			node = node.next
+			kvs, err := db.decodeIntervalDirect(a, uint64(a.loff+nh.shift))
+			if err != nil {
+				return false
+			}
+			if len(kvs) == 0 {
+				continue
+			}
+			if !flexFound {
+				flexMin = kvs[0].Key
+				flexFound = true
+			}
+			flexMax = kvs[len(kvs)-1].Key
 		}
 	}
-
-	// Find the last interval and decode it to get the actual last key.
-	lastNode := t.leafHead
-	for lastNode.next != nil {
-		lastNode = lastNode.next
-	}
-	for i := lastNode.count - 1; i >= 0; i-- {
-		a := lastNode.anchors[i]
-		if a == nil || a.psize == 0 {
-			continue
-		}
-		nh := memSparseIndexTreeHandler{node: lastNode}
-		memSparseIndexTreeHandlerInfoUpdate(&nh)
-		kvs, err := db.decodeIntervalDirect(a, uint64(a.loff+nh.shift))
-		if err != nil || len(kvs) == 0 {
-			continue
-		}
-		lastKey := kvs[len(kvs)-1].Key
-		if !inBounds(lastKey) {
-			return false
-		}
-		break
+	if flexFound && (!inBounds(flexMin) || !inBounds(flexMax)) {
+		return false
 	}
 
 	return true
@@ -1813,13 +1888,21 @@ func (db *FlexDB) writeLockHeldCoversAllKeys(begKey, endKey string, begInclusive
 // Caller must hold topMutRW.Lock().
 func (db *FlexDB) writeLockHeldDeleteAll() error {
 
+	if db.curTx != nil && db.curTx.saveBeforeWipe() {
+		// The open WriteTx has kept the structures we are about to
+		// drop, for its Rollback; it gets a fresh memtable to clear
+		// and its cache must not be destroyed.
+		db.mt.bt = newMemtable().bt
+	} else {
+		db.cache.destroyAll()
+	}
+
 	// 1. Clear memtable.
 	db.mt.bt.Clear()
 	db.mt.empty = true
 	db.mt.size = 0
 
-	// 2. Destroy interval cache.
-	db.cache.destroyAll()
+	// 2. The interval cache was destroyed above (unless a WriteTx kept it).
 
 	// 3. Re-create a fresh FlexSpace.
 	db.ff = NewFlexSpace()
@@ -1842,23 +1925,24 @@ func (db *FlexDB) writeLockHeldDeleteAll() error {
 }
 
 // deleteRangeInBounds returns true if key is within the range defined by
-// [begKey, endKey] with the given inclusivity flags.
+// [begKey, endKey] with the given inclusivity flags. An empty bound is
+// open, and its inclusivity flag is ignored.
 func deleteRangeInBounds(key, begKey, endKey string, begInclusive, endInclusive bool) bool {
-	if begInclusive {
-		if key < begKey {
-			return false
-		}
-	} else {
-		if key <= begKey {
+	if begKey != "" {
+		if begInclusive {
+			if key < begKey {
+				return false
+			}
+		} else if key <= begKey {
 			return false
 		}
 	}
-	if endInclusive {
-		if key > endKey {
-			return false
-		}
-	} else {
-		if key >= endKey {
+	if endKey != "" {
+		if endInclusive {
+			if key > endKey {
+				return false
+			}
+		} else if key >= endKey {
 			return false
 		}
 	}
@@ -1866,7 +1950,11 @@ func deleteRangeInBounds(key, begKey, endKey string, begInclusive, endInclusive 
 }
 
 // deleteRangePastEnd returns true if key is beyond the end bound.
+// An empty endKey is open: no key is past it.
 func deleteRangePastEnd(key, endKey string, endInclusive bool) bool {
+	if endKey == "" {
+		return false
+	}
 	if endInclusive {
 		return key > endKey
 	}
@@ -1882,7 +1970,8 @@ func deleteRangePastEnd(key, endKey string, endInclusive bool) bool {
 func (db *FlexDB) deleteRangeFlexSpace(begKey, endKey string, begInclusive, endInclusive, includeLarge bool) (int64, error) {
 	var n int64
 	target := begKey
-	seekStrict := !begInclusive
+	// An empty begKey is open: nothing is skipped on the first seek.
+	seekStrict := begKey != "" && !begInclusive
 
 	for {
 		t := db.tree
@@ -1955,7 +2044,7 @@ func (db *FlexDB) deleteRangeFlexSpace(begKey, endKey string, begInclusive, endI
 
 				// Write tombstone. Track flushSeq to detect inline flush.
 				prevSeq := db.flushSeq
-				if err := db.writeLockHeldPut(kv.Key, nil, 0, true); err != nil {
+				if _, err := db.writeLockHeldPut(kv.Key, nil, 0, true); err != nil {
 					return n, err
 				}
 				n++
@@ -2057,7 +2146,7 @@ func (db *FlexDB) deleteRangeFlexSpaceClearSmall() (int64, error) {
 				}
 
 				prevSeq := db.flushSeq
-				if err := db.writeLockHeldPut(kv.Key, nil, 0, true); err != nil {
+				if _, err := db.writeLockHeldPut(kv.Key, nil, 0, true); err != nil {
 					return n, err
 				}
 				n++
@@ -2137,6 +2226,7 @@ func deleteRangeDedup(kvs []KV) []KV {
 
 // merge is the body of SessionPerGoro.Merge.
 func (db *FlexDB) merge(key string, fn func(oldVal []byte, exists bool, oldVtyp uint64) (newVal []byte, write bool, doDelete bool, newVtyp uint64)) error {
+	db.requireReadsAllowed()
 	db.topMutRW.Lock()
 	defer db.topMutRW.Unlock()
 	return db.writeLockHeldMerge(key, fn)
@@ -2171,7 +2261,7 @@ func (db *FlexDB) writeLockHeldMerge(key string, fn func(oldVal []byte, exists b
 
 	if !exists {
 		// Phase 2: check FlexSpace.
-		val, found, vtyp, err := db.getPassthrough(key)
+		val, found, vtyp, _, err := db.getPassthrough(key)
 		if err != nil {
 			return fmt.Errorf("flexdb: merge getPassthrough: %w", err)
 		}
@@ -2192,17 +2282,19 @@ func (db *FlexDB) writeLockHeldMerge(key string, fn func(oldVal []byte, exists b
 	}
 
 	if doDelete {
-		return db.writeLockHeldPut(key, nil, 0, true)
+		_, err := db.writeLockHeldPut(key, nil, 0, true)
+		return err
 	}
 
-	return db.writeLockHeldPut(key, newVal, newVtyp, false)
+	_, err := db.writeLockHeldPut(key, newVal, newVtyp, false)
+	return err
 }
 
 // ====================== Passthrough operations ======================
 // These operate directly on FlexSpace + sparse index.
 // Caller must hold db.topMutRW.
 
-func (db *FlexDB) getPassthrough(key string) (val []byte, found bool, vtyp uint64, err0 error) {
+func (db *FlexDB) getPassthrough(key string) (val []byte, found bool, vtyp uint64, hlc HLC, err0 error) {
 	var nh memSparseIndexTreeHandler
 	db.tree.findAnchorPos(key, &nh)
 	anchor := nh.node.anchors[nh.idx]
@@ -2211,28 +2303,28 @@ func (db *FlexDB) getPassthrough(key string) (val []byte, found bool, vtyp uint6
 	fce, err := partition.getEntry(anchor, anchorLoff, db)
 	if err != nil {
 		partition.releaseEntry(fce)
-		return nil, false, 0, err
+		return nil, false, 0, 0, err
 	}
 	defer partition.releaseEntry(fce)
 
 	idx, ok := intervalCacheEntryFindKeyEQ(fce, key)
 	if !ok {
-		return nil, false, 0, nil
+		return nil, false, 0, 0, nil
 	}
 	kv := fce.kvs[idx]
 	if kv.isTombstone() {
-		return nil, false, 0, nil
+		return nil, false, 0, 0, nil
 	}
 	val, vtyp, err0 = db.resolveVPtr(kv)
 	if err0 != nil {
-		return nil, false, 0, err0
+		return nil, false, 0, 0, err0
 	}
 	if len(val) == 0 {
-		return nil, true, vtyp, nil
+		return nil, true, vtyp, kv.Hlc, nil
 	}
 	out := make([]byte, len(val))
 	copy(out, val)
-	return out, true, vtyp, nil
+	return out, true, vtyp, kv.Hlc, nil
 }
 
 // getPassthroughKV returns the full KV (including HLC) from the passthrough layer.

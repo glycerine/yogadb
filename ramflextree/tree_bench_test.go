@@ -45,6 +45,7 @@ func BenchmarkReadWriteYogaDB(b *testing.B) {
 				b.Fatalf("OpenFlexDB: %v", err)
 			}
 			b.Cleanup(func() {
+				db.AllowReads()
 				db.Close()
 			})
 
