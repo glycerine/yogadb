@@ -20,7 +20,6 @@ import (
 	"math/bits"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -2245,6 +2244,7 @@ func openFlexEngine(path string, cfg Config, fs vfs.FS, passive bool) (*FlexDB, 
 	db.topMutRW.init()
 	db.wscratch = make([]writeScratch, len(db.topMutRW.wstripes))
 	db.mvcc.init(len(db.topMutRW.wstripes), db.topMutRW.stripes)
+	db.topMutRW.graceWake = &db.mvcc.gw
 	db.topMutRW.onWritersStopped = func() {
 		if m := db.mt; m != nil {
 			m.gatherWriteSlots()
@@ -2903,18 +2903,18 @@ func (db *FlexDB) fetchLarge(kv *KV, wantVtyp bool) (val []byte, vtyp uint64, hl
 	rs.fg.Add(1)
 	if !L.fastGate.Load() {
 		if db.snapshotFault != nil {
-			rs.fg.Add(-1)
+			L.fastLeave(rs)
 			return nil, 0, 0, db.snapshotFault
 		}
 		val, vtyp, hlc, err = db.resolveVPtr(*kv, false)
 		if err != nil || !wantVtyp || !kv.HasVPtr() || len(kv.Value) == 8 {
-			rs.fg.Add(-1)
+			L.fastLeave(rs)
 			return
 		}
 		e := db.mvcc.register(i)
 		vt, ok, done := db.lookupLargeVtypFast(*kv, i)
 		db.mvcc.unregister(i, e)
-		rs.fg.Add(-1)
+		L.fastLeave(rs)
 		if !done {
 			stripe := L.lockRead()
 			vt, ok = db.lookupLargeVtypLocked(*kv, false)
@@ -2925,7 +2925,7 @@ func (db *FlexDB) fetchLarge(kv *KV, wantVtyp bool) (val []byte, vtyp uint64, hl
 		}
 		return
 	}
-	rs.fg.Add(-1)
+	L.fastLeave(rs)
 	db.stripeReads.Add(1)
 	stripe := L.lockRead()
 	defer L.unlockRead(stripe)
@@ -5041,13 +5041,13 @@ func (db *FlexDB) getFast(key string) (value []byte, found bool, vtyp uint64, hl
 	rs := &L.stripes[i]
 	rs.fg.Add(1)
 	if L.fastGate.Load() {
-		rs.fg.Add(-1)
+		L.fastLeave(rs)
 		return
 	}
 	e := db.mvcc.register(i)
 	value, found, vtyp, hlc, err, done = db.getFastIn(key, i)
 	db.mvcc.unregister(i, e)
-	rs.fg.Add(-1)
+	L.fastLeave(rs)
 	return
 }
 
@@ -5061,13 +5061,13 @@ func (db *FlexDB) findExactFast(smod SearchModifier, key string) (kvc *KVcloser,
 	rs := &L.stripes[i]
 	rs.fg.Add(1)
 	if L.fastGate.Load() {
-		rs.fg.Add(-1)
+		L.fastLeave(rs)
 		return
 	}
 	e := db.mvcc.register(i)
 	kvc, err, done = db.findExactFastIn(smod, key, i)
 	db.mvcc.unregister(i, e)
-	rs.fg.Add(-1)
+	L.fastLeave(rs)
 	return
 }
 
@@ -6992,13 +6992,14 @@ flush:
 		// it: the grace period waits for Views, which may stay open as
 		// long as their callers like, and writers do not wait for
 		// readers (GraceYield.tla, FYieldGrace).
-		for spins := 0; !db.mvcc.graceEndedSince(db.frozenE); spins++ {
-			if L.flushAwaited.Load() > 0 {
-				db.flushYields.Add(1)
-				L.yieldFlush()
-				goto flush
-			}
-			graceBackoff(spins)
+		//
+		// The wait is blocked, not polled: the reader whose leaving
+		// ends the grace period wakes it, and so does a waiter for
+		// flushMu (GraceWake.tla).
+		if !db.mvcc.graceWait(db.frozenE, L.flushIsAwaited) {
+			db.flushYields.Add(1)
+			L.yieldFlush()
+			goto flush
 		}
 		db.frozenGraced = true
 	}
@@ -7031,7 +7032,9 @@ flush:
 			goto flush
 		}
 		if !pause {
-			runtime.Gosched()
+			// No reader was held up: on to the next chunk. One that
+			// comes now is counted (gateWaiters), and the next sweep
+			// lets it take its stripe first (rule R1, waitReadersIn).
 			continue
 		}
 		// The readers get as long as the chunk took them, unless a View

@@ -3,9 +3,9 @@ package yogadb
 import (
 	"math"
 	"math/rand/v2"
-	"runtime"
 	"sync/atomic"
 	"time"
+	"unsafe"
 )
 
 // The visibility watermark of MVCC.md, section 3.1.
@@ -34,7 +34,7 @@ const hlcLatest = HLC(math.MaxInt64)
 type mvccState struct {
 	visible atomic.Int64
 	_       [56]byte
-	pend    []paddedInt64 // one per write stripe; 0 = none
+	pend    []pendSlot // one per write stripe
 
 	// Reader registration (MVCC.md, section 3.4). A reader counts itself
 	// in rs[i].rc[epoch&1] and checks that the epoch has not moved; only
@@ -73,15 +73,52 @@ type mvccState struct {
 	// doneE is the epoch when the last grace period ended, of a flush or a
 	// reclaim (doneE in formal/lean/NewLocking/MVCC.lean).
 	doneE atomic.Uint64
+	_     [56]byte
+
+	// The wait for a grace period to end (graceWait, graceWaitReads;
+	// formal/tla/GraceWake.tla). The waiter blocks, and is woken by
+	// whoever may have let its next attempt get further:
+	//   - a reader that brings its counter to zero (unregister, and
+	//     register when it finds the epoch moved);
+	//   - whoever lets graceBusy go, if a waiter found it held (missed);
+	//   - a View or maintenance operation that starts waiting for
+	//     flushMu, which the flusher stops for (dbLocks.awaitFlush).
+	//
+	// gw.waiters is read by every reader as it finishes, and written
+	// only as a waiter comes and goes: it has its line to itself.
+	gw waker
+	_  [128 - unsafe.Sizeof(waker{})]byte
+
+	// missed: a waiter found graceBusy held, and may block. Whoever lets
+	// graceBusy go then wakes it (releaseGrace). The waiter sets it and
+	// reads graceBusy again; the holder clears graceBusy and reads it.
+	missed atomic.Bool
+
+	// views counts the Views registered, by the parity of the epoch each
+	// registered in. A View counts itself here before it counts itself
+	// in rc, and uncounts here first: a waiter that must not wait for a
+	// View (graceWaitReads) reads it after an attempt that found a
+	// counter not zero, and so sees every View that counter may be
+	// counting (GraceWake.tla: ViewCountFirst, ViewCheck).
+	views [2]atomic.Int64
+
+	// viewPatience, if not zero, is used for graceViewWait (tests).
+	viewPatience time.Duration
 }
 
-type paddedInt64 struct {
-	v atomic.Int64
-	_ [56]byte
+// pendSlot is a write stripe's reservation, alone on its cache lines: it
+// is written by the stripe's holder only.
+type pendSlot struct {
+	v atomic.Int64 // the reservation; 0 = none
+	// w wakes the writers waiting for this reservation to go
+	// (commitWait). Its count of them is on the line of v, which the
+	// stripe's holder has: clear reads it there.
+	w waker
+	_ [128 - 8 - unsafe.Sizeof(waker{})]byte
 }
 
 func (m *mvccState) init(stripes int, rs []readStripe) {
-	m.pend = make([]paddedInt64, stripes)
+	m.pend = make([]pendSlot, stripes)
 	m.rs = rs
 }
 
@@ -106,8 +143,30 @@ func (m *mvccState) register(i uint32) uint64 {
 			return e
 		}
 		// A grace period flipped the epoch in between, and may have
-		// read this counter already: count in the new parity.
-		c.Add(-1)
+		// read this counter already: count in the new parity. Whoever
+		// waits for that grace period may have read it not zero.
+		if c.Add(-1) == 0 {
+			m.gw.wake()
+		}
+	}
+}
+
+// registerView is register for a View, which is counted in views as well,
+// and there first.
+func (m *mvccState) registerView(i uint32) uint64 {
+	for {
+		e := m.epoch.Load()
+		v := &m.views[e&1]
+		v.Add(1)
+		c := &m.rs[i].rc[e&1]
+		c.Add(1)
+		if m.epoch.Load() == e {
+			return e
+		}
+		if c.Add(-1) == 0 {
+			m.gw.wake()
+		}
+		v.Add(-1)
 	}
 }
 
@@ -118,16 +177,25 @@ func (m *mvccState) register(i uint32) uint64 {
 func (db *FlexDB) beginSnapshot() (S HLC, i uint32, e uint64) {
 	m := &db.mvcc
 	i = rand.Uint32() & uint32(len(m.rs)-1)
-	e = m.register(i)
+	e = m.registerView(i)
 	return db.visibleHLC(), i, e
 }
 
 func (db *FlexDB) endSnapshot(i uint32, e uint64) {
+	db.mvcc.views[e&1].Add(-1)
 	db.mvcc.unregister(i, e)
 }
 
+// unregister uncounts a reader that register counted at epoch e. If that
+// empties its counter, and the epoch has moved since, a grace period may
+// have been waiting for this reader: it wakes whoever waits for one. With
+// the epoch where it was, no grace period waits for this counter (they
+// wait for the other parity's), and a flusher waiting out a View is not
+// woken by every Get.
 func (m *mvccState) unregister(i uint32, e uint64) {
-	m.rs[i].rc[e&1].Add(-1)
+	if m.rs[i].rc[e&1].Add(-1) == 0 && m.gw.waiters.Load() != 0 && m.epoch.Load() != e {
+		m.gw.wakeAll()
+	}
 }
 
 // noteKept is for a writer that kept a replaced version because the floor
@@ -164,7 +232,7 @@ func (m *mvccState) advanceGraceAt(now int64) {
 	if now < m.nextGrace.Load() || !m.graceBusy.CompareAndSwap(false, true) {
 		return
 	}
-	defer m.graceBusy.Store(false)
+	defer m.releaseGrace()
 	if m.graceOn {
 		if !m.drained() {
 			return // a reader from before the flip: try later
@@ -212,98 +280,175 @@ func (m *mvccState) endGrace() {
 	m.doneE.Store(m.epoch.Load())
 }
 
-// flushGrace is the flusher's grace period (MVCC.md 4.7, rule G2): after
-// a rotation, before the frozen memtable's install begins, it flips the
-// epoch and waits for every reader registered before the flip to finish.
-// Every reader registered after it has a snapshot covering the frozen
-// memtable (G1), and so finds each of its keys there, before the lower
-// layer it changes (grace_cur, grace_all). A reclaim grace period in
-// progress is ended first: grace periods are one at a time. It waits for
-// readers only, never for writers.
+// releaseGrace lets graceBusy go, and wakes the waiters if one of them
+// found it held: the store, then the read of missed, as the waiter stores
+// missed, then reads graceBusy.
+func (m *mvccState) releaseGrace() {
+	m.graceBusy.Store(false)
+	if m.missed.Load() && m.missed.Swap(false) {
+		m.gw.wake()
+	}
+}
+
+// flushGrace is a whole grace period (MVCC.md 4.7, rule G2): it returns
+// when one begun after the call has ended, so every reader registered
+// before the call has finished. It waits for readers only, Views among
+// them, and never for writers.
 func (m *mvccState) flushGrace() {
-	for spins := 0; !m.graceBusy.CompareAndSwap(false, true); spins++ {
-		graceBackoff(spins)
-	}
-	defer m.graceBusy.Store(false)
-	if m.graceOn {
-		m.waitDrained()
-		m.endGrace()
-	}
-	m.flip()
-	m.waitDrained()
-	m.endGrace()
+	m.graceWait(m.epoch.Load(), nil)
 	m.nextGrace.Store(time.Now().UnixNano() + int64(graceGap))
-}
-
-// waitDrained waits for each old-parity counter in turn to read zero. A
-// reader that counts itself there after its counter was read sees the
-// epoch moved and uncounts (rFail): fScan needs no rescan.
-func (m *mvccState) waitDrained() {
-	par := (m.epoch.Load() - 1) & 1
-	for i := range m.rs {
-		for spins := 0; m.rs[i].rc[par].Load() != 0; spins++ {
-			graceBackoff(spins)
-		}
-	}
-}
-
-func graceBackoff(spins int) {
-	if spins < 50 {
-		runtime.Gosched()
-	} else {
-		time.Sleep(20 * time.Microsecond)
-	}
 }
 
 // graceEndedSince reports whether a grace period begun after epoch e has
 // ended, running, without waiting, as much of one as it can: a dropped
 // memtable whose drop read e may then be reused (reuse_safe).
 func (m *mvccState) graceEndedSince(e uint64) bool {
+	done, _ := m.graceTry(e)
+	return done
+}
+
+// graceTry is graceEndedSince. busy: it could not look, because someone
+// else holds graceBusy.
+func (m *mvccState) graceTry(e uint64) (done, busy bool) {
 	if m.doneE.Load() > e {
-		return true
+		return true, false
 	}
 	if !m.graceBusy.CompareAndSwap(false, true) {
-		return false
+		return false, true
 	}
-	defer m.graceBusy.Store(false)
+	defer m.releaseGrace()
 	if m.graceOn {
 		if !m.drained() {
-			return m.doneE.Load() > e
+			return m.doneE.Load() > e, false
 		}
 		m.endGrace()
 		if m.doneE.Load() > e {
-			return true
+			return true, false
 		}
 	}
 	m.flip()
 	if m.drained() {
 		m.endGrace()
 	}
-	return m.doneE.Load() > e
+	return m.doneE.Load() > e, false
 }
 
-// graceEndsSoon is graceEndedSince, tried for a short while (a few
-// milliseconds at most): long enough for the point reads under way to
-// finish, never for a reader that stays, a View. For a caller that holds
-// a lock someone in a View may need, and so must not wait for one.
-func (m *mvccState) graceEndsSoon(e uint64) bool {
-	for spins := 0; spins < graceSoonSpins; spins++ {
-		if m.graceEndedSince(e) {
+// graceWait is the flusher's wait for its grace period (MVCC.md 4.7, rule
+// G2): it returns true when a grace period begun after epoch e has ended,
+// so that every reader registered at or before e has finished, Views among
+// them; or false as soon as stop, if not nil, says to stop waiting. The
+// flusher's stop is a View or maintenance operation waiting for flushMu:
+// a View may stay open as long as its caller likes, and its caller may be
+// waiting for that operation (GraceYield.tla).
+//
+// It blocks until woken (the waker gw): it does not poll.
+func (m *mvccState) graceWait(e uint64, stop func() bool) bool {
+	return m.graceWaitIn(e, stop, false)
+}
+
+// graceWaitReads is graceWait for a caller that must not wait long for a
+// View: it holds a lock someone in a View may need (the writers stopped,
+// or flushMu taken ahead of them). It returns true when the grace period
+// has ended. It waits for the point reads under way (a Get, an exact
+// Find), which wait for no one and are gone in a moment. For a View it
+// has patience of graceViewWait, no more, and then returns false: a View
+// may stay open as long as its caller likes, and that caller may be
+// waiting for a writer.
+//
+// That bound is a timer, the one use of the clock in a wait here. Nothing
+// needs it to make progress: the waiter is blocked, and woken by the View
+// closing, as soon as it does, whether or not the clock moves. The timer
+// only ends its patience with a View that stays. (Where the clock cannot
+// move, in a synctest bubble with a goroutine waiting for a mutex, the
+// wait is for the View to close.) With no bound an Update begun while a
+// View was open would be refused whenever the frozen memtable still
+// waited for that View, however briefly the View stayed: nearly every
+// one, with Views and Updates in a loop.
+//
+// A View is in the way if it is counted in e's parity; or, while the
+// epoch is still e, in the other: the grace period that began before e
+// has not ended, and must before the next one starts. Every other View
+// registered after the flip that follows e.
+func (m *mvccState) graceWaitReads(e uint64) bool {
+	return m.graceWaitIn(e, nil, true)
+}
+
+// graceViewWait is how long graceWaitReads waits for a View in its way:
+// about what the polling it replaces came to (100 tries, half of them
+// 20us sleeps).
+const graceViewWait = 2 * time.Millisecond
+
+func (m *mvccState) viewInWay(e uint64) bool {
+	return m.views[e&1].Load() != 0 ||
+		(m.epoch.Load() == e && m.views[(e+1)&1].Load() != 0)
+}
+
+// graceWaitIn is the waiter of formal/tla/GraceWake.tla: counted (WStart),
+// it reads the generation (WPrep), tries (WTry to WSwap), and after a try
+// that failed asks whether to stop (WCheck), says so if graceBusy was why
+// and looks at it again (WMissed, WBusyAgain), and blocks until the
+// generation moves (WBlock). briefViews: a View in the way is waited for
+// graceViewWait at most (WArm, STimeout).
+func (m *mvccState) graceWaitIn(e uint64, stop func() bool, briefViews bool) bool {
+	if done, _ := m.graceTry(e); done {
+		return true
+	}
+	m.gw.enter()
+	defer m.gw.leave()
+	var patience *time.Timer
+	var out *atomic.Bool // patience has run out
+	for {
+		g := m.gw.gen()
+		done, busy := m.graceTry(e)
+		if done {
 			return true
 		}
-		graceBackoff(spins)
+		if stop != nil && stop() {
+			return false
+		}
+		if briefViews && m.viewInWay(e) {
+			if patience == nil {
+				// The timer sets out, then wakes: the store, then
+				// the wake, as every changer. It is armed after g
+				// was read, so its wake ends the block below.
+				out = new(atomic.Bool)
+				d := graceViewWait
+				if m.viewPatience != 0 {
+					d = m.viewPatience
+				}
+				patience = time.AfterFunc(d, func() {
+					out.Store(true)
+					m.gw.wakeAll()
+				})
+				defer patience.Stop()
+			} else if out.Load() {
+				return false
+			}
+		}
+		if busy {
+			// Whoever holds graceBusy may be ending the grace period
+			// we wait for, and no reader's leaving would tell us:
+			// ask to be woken when it lets go. If it has already, it
+			// did not see the request: try again.
+			m.missed.Store(true)
+			if !m.graceBusy.Load() {
+				continue
+			}
+		}
+		m.gw.block(g)
 	}
-	return m.graceEndedSince(e)
 }
-
-const graceSoonSpins = 100
 
 func (m *mvccState) reserve(w uint32, at HLC) {
 	m.pend[w].v.Store(int64(at))
 }
 
+// clear ends the stripe's reservation, and wakes the writers waiting for
+// it to go (commitWait): the store, then the wake.
 func (m *mvccState) clear(w uint32) {
-	m.pend[w].v.Store(0)
+	s := &m.pend[w]
+	s.v.Store(0)
+	s.w.wake()
 }
 
 // raise moves visible up to v, never down.
@@ -354,31 +499,23 @@ func (db *FlexDB) publishAllVisible() {
 //
 // So the wait reads only the slots of the writers it waits for, each owned
 // by one writer, and nothing every writer writes.
+//
+// It waits blocked, on the slot's own waker: the writer that clears the
+// slot wakes it (clear). It does not spin and does not yield.
 func (db *FlexDB) commitWait(h HLC) {
 	m := &db.mvcc
 	if HLC(m.visible.Load()) >= h {
 		return
 	}
 	for i := range m.pend {
-		slot := &m.pend[i].v
-		p := slot.Load()
+		s := &m.pend[i]
+		p := s.v.Load()
 		if p == 0 || HLC(p) >= h {
 			continue
 		}
-		for spins := 0; slot.Load() == p; spins++ {
-			if HLC(m.visible.Load()) >= h {
-				return // another writer showed it
-			}
-			// The wait is for a write in flight, a few hundred
-			// nanoseconds: spin first. runtime.Gosched takes the
-			// scheduler's lock, which costs more than a short wait.
-			switch {
-			case spins < 2000:
-			case spins < 2100:
-				runtime.Gosched()
-			default:
-				time.Sleep(5 * time.Microsecond)
-			}
+		s.w.wait(func() bool { return s.v.Load() != p })
+		if HLC(m.visible.Load()) >= h {
+			return // another writer showed it
 		}
 	}
 	m.raise(int64(h))

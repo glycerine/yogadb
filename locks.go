@@ -108,6 +108,23 @@ type dbLocks struct {
 	// (every fg zero) before it sweeps, and cleared by Unlock once the
 	// lower layer is published.
 	fastGate atomic.Bool
+
+	// The waits of this file block until woken (wake.go): none polls.
+	// Each waker is for one condition, and whoever makes it true wakes:
+	//
+	//	readersIn   gateWaiters is zero        lockRead (readerIn)
+	//	flushClear  flushWaiting is clear      lockFlush, lockFlushAhead
+	//	admitted    flushAdmits has moved      admit
+	//	fastOut     every fg is zero           fastLeave
+	readersIn  waker
+	flushClear waker
+	admitted   waker
+	fastOut    waker
+
+	// graceWake is the grace period's waker (mvccState.gw): the flusher
+	// waiting out the readers stops for a View or maintenance operation
+	// that starts waiting for flushMu (awaitFlush; GraceWake.tla, TWake).
+	graceWake *waker
 }
 
 // stripeMutex is a mutex alone on its cache line.
@@ -159,6 +176,20 @@ func (l *dbLocks) awaitFlush() {
 	case l.flushWake <- struct{}{}:
 	default:
 	}
+	// And if it is waiting out the readers in its grace period.
+	if l.graceWake != nil {
+		l.graceWake.wake()
+	}
+}
+
+// flushIsAwaited: a View or maintenance operation waits for flushMu.
+func (l *dbLocks) flushIsAwaited() bool { return l.flushAwaited.Load() > 0 }
+
+// admit counts a View or maintenance operation admitted to flushMu, and
+// wakes the flusher that let flushMu go to it (yieldFlush).
+func (l *dbLocks) admit() {
+	l.flushAdmits.Add(1)
+	l.admitted.wake()
 }
 
 // flusherPause is the flusher's pause between chunks, the readers'
@@ -171,7 +202,7 @@ func (l *dbLocks) flusherPause(d time.Duration) {
 	case <-l.flushWake:
 	default:
 	}
-	if l.flushAwaited.Load() > 0 {
+	if l.flushAwaited.Load() > 0 || d <= 0 {
 		return
 	}
 	t := time.NewTimer(d)
@@ -290,16 +321,25 @@ func (l *dbLocks) lockRead() uint32 {
 		}
 		if l.stripes[j].mu.TryLock() {
 			if heldUp {
-				l.gateWaiters.Add(-1)
+				l.readerIn()
 			}
 			return j
 		}
 	}
 	l.stripes[i].mu.Lock()
 	if heldUp {
-		l.gateWaiters.Add(-1)
+		l.readerIn()
 	}
 	return i
+}
+
+// readerIn is for a reader that a sweep held up, once it has its stripe:
+// it is no longer counted, and the last of them wakes the sweeper waiting
+// for them (waitReadersIn).
+func (l *dbLocks) readerIn() {
+	if l.gateWaiters.Add(-1) == 0 {
+		l.readersIn.wake()
+	}
 }
 
 // waitReadersIn is rule R1, for a sweeper of the read stripes before it
@@ -307,13 +347,7 @@ func (l *dbLocks) lockRead() uint32 {
 // registers while no sweep is announced, so the wait is for those readers
 // to take a stripe each and no longer.
 func (l *dbLocks) waitReadersIn() {
-	for spins := 0; l.gateWaiters.Load() > 0; spins++ {
-		if spins < 20 {
-			runtime.Gosched()
-		} else {
-			time.Sleep(20 * time.Microsecond)
-		}
-	}
+	l.readersIn.wait(func() bool { return l.gateWaiters.Load() <= 0 })
 }
 
 func (l *dbLocks) unlockRead(i uint32) {
@@ -365,13 +399,7 @@ func (l *dbLocks) unlockWrite(i uint32) {
 
 // waitNoFlushWaiting returns when the flusher is not waiting for flushMu.
 func (l *dbLocks) waitNoFlushWaiting() {
-	for spins := 0; l.flushWaiting.Load(); spins++ {
-		if spins < 20 {
-			runtime.Gosched()
-		} else {
-			time.Sleep(20 * time.Microsecond)
-		}
-	}
+	l.flushClear.wait(func() bool { return !l.flushWaiting.Load() })
 }
 
 // lockView enters the view group. The first View in takes viewGate on
@@ -470,7 +498,7 @@ func (l *dbLocks) Lock() {
 			l.flushAwaited.Add(-1)
 		}
 		if !l.flushWaiting.Load() {
-			l.flushAdmits.Add(1)
+			l.admit()
 			break
 		}
 		l.flushMu.Unlock()
@@ -483,13 +511,28 @@ func (l *dbLocks) Lock() {
 
 // closeFastGate keeps new Gets out of getFast and waits for those in it.
 // A Get counts itself, then reads the gate; this sets the gate, then
-// reads the counts.
+// reads the counts. One that brings its count to zero with the gate set
+// wakes it (fastLeave).
 func (l *dbLocks) closeFastGate() {
 	l.fastGate.Store(true)
-	for i := range l.stripes {
-		for l.stripes[i].fg.Load() != 0 {
-			runtime.Gosched()
+	l.fastOut.wait(func() bool {
+		for i := range l.stripes {
+			if l.stripes[i].fg.Load() != 0 {
+				return false
+			}
 		}
+		return true
+	})
+}
+
+// fastLeave uncounts a caller that counted itself in rs.fg, whether it
+// then found the gate set or went through it. The last one out of a
+// stripe, with the gate set, wakes whoever set it: it reads the gate
+// after its decrement, as closeFastGate reads the counts after setting
+// the gate, so one of the two sees the other.
+func (l *dbLocks) fastLeave(rs *readStripe) {
+	if rs.fg.Add(-1) == 0 && l.fastGate.Load() {
+		l.fastOut.wake()
 	}
 }
 
@@ -514,6 +557,7 @@ func (l *dbLocks) lockFlush() {
 	l.flushWaiting.Store(true)
 	l.flushMu.Lock()
 	l.flushWaiting.Store(false)
+	l.flushClear.wake()
 }
 
 func (l *dbLocks) unlockFlush() {
@@ -542,7 +586,7 @@ func (l *dbLocks) lockFlushWaiter() {
 		l.flushMu.Lock()
 		l.flushAwaited.Add(-1)
 		if !l.flushWaiting.Load() {
-			l.flushAdmits.Add(1)
+			l.admit()
 			return
 		}
 		l.flushMu.Unlock()
@@ -563,8 +607,9 @@ func (l *dbLocks) lockFlushAhead() {
 	l.flushWaiting.Store(true)
 	l.flushMu.Lock()
 	l.flushWaiting.Store(false)
+	l.flushClear.wake()
 	l.flushAwaited.Add(-1)
-	l.flushAdmits.Add(1)
+	l.admit()
 }
 
 // yieldFlush lets flushMu go, between two chunks of a flush, to the View
@@ -579,13 +624,7 @@ func (l *dbLocks) lockFlushAhead() {
 func (l *dbLocks) yieldFlush() {
 	admits := l.flushAdmits.Load()
 	l.flushMu.Unlock()
-	for spins := 0; l.flushAdmits.Load() == admits; spins++ {
-		if spins < 20 {
-			runtime.Gosched()
-		} else {
-			time.Sleep(20 * time.Microsecond)
-		}
-	}
+	l.admitted.wait(func() bool { return l.flushAdmits.Load() != admits })
 	l.lockFlush()
 }
 
@@ -607,23 +646,3 @@ func (l *dbLocks) flusherResumeWriters() {
 // locking: a View.
 func (l *dbLocks) RLock()   { l.lockView() }
 func (l *dbLocks) RUnlock() { l.unlockView() }
-
-// spinLock locks mu, which is held for a few tens of nanoseconds at a
-// time. A goroutine that queued on such a mutex would sleep for far longer
-// than the wait, and enough sleepers put a sync.Mutex into its hand-off
-// mode, which makes every acquisition a wake-up. So try for a while first.
-func spinLock(mu *sync.Mutex) {
-	for i := 0; i < spinLockTries; i++ {
-		if mu.TryLock() {
-			return
-		}
-		for j := 0; j < spinLockPause; j++ {
-		}
-	}
-	mu.Lock()
-}
-
-const (
-	spinLockTries = 100
-	spinLockPause = 30
-)

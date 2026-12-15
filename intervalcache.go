@@ -2,7 +2,6 @@ package yogadb
 
 import (
 	"fmt"
-	"runtime"
 	"slices"
 	"sort"
 	"sync"
@@ -197,6 +196,9 @@ type intervalCachePartition struct {
 	cap  int64
 	size int64
 	tick *intervalCacheEntry // clock pointer
+	// loaded wakes those waiting for an entry of this partition that
+	// another goroutine is loading (getEntry).
+	loaded waker
 }
 
 type intervalCache struct {
@@ -672,10 +674,9 @@ func (p *intervalCachePartition) getEntry(anchor *dbAnchor, anchorLoff uint64, d
 		isLoading := fce.loading.Load()
 		p.mu.Unlock()
 		if isLoading {
-			// spin until loaded
-			for fce.loading.Load() {
-				runtime.Gosched()
-			}
+			// Another goroutine is loading it, from FlexSpace: wait
+			// for it, blocked. It wakes us below.
+			p.loaded.wait(func() bool { return !fce.loading.Load() })
 		}
 		atomic.StoreInt32(&fce.access, intervalCacheEntryChance)
 		return fce, fce.loadErr
@@ -703,6 +704,7 @@ func (p *intervalCachePartition) getEntry(anchor *dbAnchor, anchorLoff uint64, d
 	atomic.StoreInt32(&fce.access, intervalCacheEntryChance)
 	p.calibrate()
 	p.mu.Unlock()
+	p.loaded.wake() // after the store: those waiting for this entry
 	return fce, fce.loadErr
 }
 

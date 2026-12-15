@@ -414,7 +414,7 @@ func (db *FlexDB) swapToSpare() *memtable {
 	if cs < swapToSpareMin || cs < 4*c {
 		return nil
 	}
-	if !db.spareFresh && !db.mvcc.graceEndsSoon(db.spareDropE) {
+	if !db.spareFresh && !db.mvcc.graceWaitReads(db.spareDropE) {
 		return nil
 	}
 	L.flusherStopWriters()

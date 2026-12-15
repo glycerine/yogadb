@@ -247,7 +247,7 @@ func (m *memtable) putBatchX(puts []KV, x bool) []memPutResult {
 					r := idx[:min(run, len(idx))]
 					idx = idx[len(r):]
 					if !x {
-						spinLock(&ks.mu)
+						ks.mu.Lock()
 					}
 					for _, i32 := range r {
 						i := int(i32)

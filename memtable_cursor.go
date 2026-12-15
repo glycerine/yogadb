@@ -144,7 +144,7 @@ func (c *memCursor) fill() {
 			continue
 		}
 		ks := &m.shards[s].ks
-		spinLock(&ks.mu)
+		ks.mu.Lock()
 		for _, i := range idx[lo:hi] {
 			c.buf[i], c.bok[i] = ks.slotAt(int(win[i].slot), c.S, true)
 		}

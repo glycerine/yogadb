@@ -35,8 +35,10 @@ func (db *FlexDB) sharedSyncOK() bool {
 // open as long as its caller likes, and its caller may be waiting for a
 // writer. (Its own session's View it never meets: an Update inside one
 // returns ErrNestedTx, SESSIONS.md.) So what it finds frozen it
-// installs only if that memtable's grace period has ended or ends at
-// once (graceEndsSoon); otherwise it leaves it frozen and runs over it.
+// installs only if that memtable's grace period has ended, or ends when
+// the point reads under way have finished and any View in its way has
+// closed, which it gives a moment and no more (graceWaitReads); otherwise
+// it leaves it frozen and runs over it.
 // A View is a reader the grace period waits for whenever it opened; asking
 // whether one is open (viewsOpen) says only what was so at that moment
 // (TestUpdateBeginDoesNotWaitForView; ViewGate.tla, WritersRun).
@@ -86,7 +88,7 @@ func (db *FlexDB) beginSharedTx(managedByUpdate bool) (*WriteTx, error) {
 		}
 		// graced: the frozen memtable can be installed with no wait.
 		graced := func() bool {
-			if !db.frozenGraced && db.mvcc.graceEndsSoon(db.frozenE) {
+			if !db.frozenGraced && db.mvcc.graceWaitReads(db.frozenE) {
 				db.frozenGraced = true
 			}
 			return db.frozenGraced

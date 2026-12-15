@@ -133,7 +133,7 @@ func TestViewGetNotBlockedByWriters(t *testing.T) {
 		L.lockFlush()
 		L.sweepR()
 		ks := &db.mt.shards[memShardOf(xxhash.Sum64String("m"))].ks
-		spinLock(&ks.mu)
+		ks.mu.Lock()
 		done := make(chan string, 2)
 		go func() {
 			for _, k := range []string{"m", "k00100"} {

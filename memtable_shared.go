@@ -395,7 +395,7 @@ func (db *FlexDB) sharedPut(w uint32, key string, value []byte, vtyp uint64, doD
 		return 0, false, err
 	}
 	mu := m.keyLock(h)
-	spinLock(mu)
+	mu.Lock()
 	spilled, err = db.sharedCommitKeyLocked(w, m, &kv, h)
 	mu.Unlock()
 	return kv.Hlc, spilled, err
@@ -473,9 +473,9 @@ func (db *FlexDB) putValueAhead(key string, value []byte) (valueAhead, error) {
 	L := &db.topMutRW
 	rs := &L.stripes[procHint()&L.stripeMask]
 	rs.fg.Add(1)
-	leave := func() { rs.fg.Add(-1) }
+	leave := func() { L.fastLeave(rs) }
 	if L.fastGate.Load() {
-		rs.fg.Add(-1)
+		L.fastLeave(rs)
 		r := L.lockRead()
 		leave = func() { L.unlockRead(r) }
 	}
@@ -560,7 +560,7 @@ func (db *FlexDB) sharedMergeOldFast(m *memtable, key string, h uint64) (oldVal 
 	i := procHint() & L.stripeMask
 	rs := &L.stripes[i]
 	rs.fg.Add(1)
-	defer rs.fg.Add(-1)
+	defer L.fastLeave(rs)
 	if L.fastGate.Load() {
 		return
 	}

@@ -884,7 +884,7 @@ func (s *keyStable) setH(kv KV, h uint64, x bool) (old KV, replaced bool) {
 // chain behind it, and a lock-free reader sees one or the other.
 func (s *keyStable) setHV(kv *KV, h uint64, x bool, floor HLC) (old KV, replaced bool, freed int) {
 	if !x {
-		spinLock(&s.mu)
+		s.mu.Lock()
 		defer s.mu.Unlock()
 	}
 	return s.setHVLocked(kv, h, x, floor)
@@ -997,7 +997,7 @@ func (s *keyStable) get(key string, x bool) (kv KV, found bool) {
 // getH is get with the key's hash already computed.
 func (s *keyStable) getH(key string, h uint64, x bool) (kv KV, found bool) {
 	if !x {
-		spinLock(&s.mu)
+		s.mu.Lock()
 		defer s.mu.Unlock()
 	}
 	slotIdx, found := s.findSlotByString(key, h)
@@ -1099,7 +1099,7 @@ func (s *keyStable) getAtH(key string, h uint64, S HLC, x bool) (kv KV, found bo
 // slotAt returns slot's newest version with an HLC at or below S.
 func (s *keyStable) slotAt(slot int, S HLC, x bool) (kv KV, found bool) {
 	if !x {
-		spinLock(&s.mu)
+		s.mu.Lock()
 		defer s.mu.Unlock()
 	}
 	for e := s.headOf(slot); e > 0; {
