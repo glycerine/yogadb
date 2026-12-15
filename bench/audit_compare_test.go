@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/glycerine/yogadb"
-	treedb "github.com/snissn/gomap/TreeDB"
+	treedb "treedb.dev"
 )
 
 // TestAuditCompare reproduces the external audit's million-key comparison

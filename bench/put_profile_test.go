@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/glycerine/yogadb"
-	treedb "github.com/snissn/gomap/TreeDB"
+	treedb "treedb.dev"
 )
 
 // TestPutProfile profiles the OnlinePut phase (1M single-key overwrites

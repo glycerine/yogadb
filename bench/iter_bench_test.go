@@ -9,7 +9,7 @@ import (
 
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/glycerine/yogadb"
-	treedb "github.com/snissn/gomap/TreeDB"
+	treedb "treedb.dev"
 	"go.etcd.io/bbolt"
 )
 
