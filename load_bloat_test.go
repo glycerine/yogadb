@@ -61,7 +61,7 @@ func TestLoadBloat_SpaceAmplification(t *testing.T) {
 	db.sess().Sync()
 	db.AllowReads()
 
-	m := db.sess().MetricsSinceOpen()
+	m := must(db.sess().MetricsSinceOpen())
 	sz := mustDirSize(fs, dir)
 	amp := float64(sz) / float64(rawBytes)
 

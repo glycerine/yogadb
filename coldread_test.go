@@ -84,7 +84,7 @@ func TestColdReadsNotBlockedByFlusher(t *testing.T) {
 		return err
 	})
 	try("a cold scan", func() error {
-		tx := db.sess().BeginView()
+		tx := must(db.sess().BeginView())
 		defer tx.Close()
 		it := tx.NewIter()
 		defer it.Close()

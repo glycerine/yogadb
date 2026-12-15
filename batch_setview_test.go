@@ -74,7 +74,7 @@ func testBatchSetBytesView(t *testing.T, readsFirst bool) {
 			t.Fatalf("Get(%q): value changed with the caller's buffer", key)
 		}
 	}
-	if db.sess().LenExact() != n {
-		t.Fatalf("Len = %d, want %d", db.sess().LenExact(), n)
+	if must(db.sess().LenExact()) != n {
+		t.Fatalf("Len = %d, want %d", must(db.sess().LenExact()), n)
 	}
 }

@@ -201,7 +201,7 @@ func TestSharedTxClearTombstones(t *testing.T) {
 	for _, k := range []string{"a", "b", "c", "d"} {
 		mustGet(t, db, k, "v")
 	}
-	if n := db.sess().LenExact(); n != 4 {
+	if n := must(db.sess().LenExact()); n != 4 {
 		t.Fatalf("after the rollback, Len = %d, want 4", n)
 	}
 	panicOn(db.sess().Update(func(rw *WriteTx) error {

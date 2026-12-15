@@ -26,7 +26,7 @@ func TestReloadSameDataWriteAmplificationBounded(t *testing.T) {
 		t.Fatalf("first load Sync: %v", err)
 	}
 	db.AllowReads()
-	firstLoad := db.sess().MetricsSinceOpen()
+	firstLoad := must(db.sess().MetricsSinceOpen())
 	t.Logf("first load metrics: writeAmp=%.3f kv128=%d memwal=%d redo=%d logical=%d total=%d",
 		firstLoad.WriteAmp, firstLoad.KV128BytesWritten, firstLoad.MemWALBytesWritten,
 		firstLoad.REDOLogBytesWritten, firstLoad.LogicalBytesWritten, firstLoad.TotalBytesWritten)
@@ -48,7 +48,7 @@ func TestReloadSameDataWriteAmplificationBounded(t *testing.T) {
 		t.Fatalf("duplicate reload Sync: %v", err)
 	}
 	db.AllowReads()
-	duplicateLoad := db.sess().MetricsSinceOpen()
+	duplicateLoad := must(db.sess().MetricsSinceOpen())
 	t.Logf("duplicate reload metrics: writeAmp=%.3f kv128=%d memwal=%d redo=%d logical=%d total=%d",
 		duplicateLoad.WriteAmp, duplicateLoad.KV128BytesWritten, duplicateLoad.MemWALBytesWritten,
 		duplicateLoad.REDOLogBytesWritten, duplicateLoad.LogicalBytesWritten, duplicateLoad.TotalBytesWritten)

@@ -60,7 +60,8 @@ func main() {
 	ses := db.NewSessionPerGoro() // this goroutine's session
 
 	if cmdCfg.StatsOnly {
-		errs := ses.CheckIntegrity()
+		errs, err := ses.CheckIntegrity()
+		panicOn(err)
 		for i, err := range errs {
 			fmt.Printf("[integrity error %02d]: %v\n", i, err)
 		}

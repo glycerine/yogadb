@@ -28,12 +28,12 @@ func TestManualVacuumWithAutoVacuumOffDropsAllDeletedData(t *testing.T) {
 		t.Fatalf("delete Sync: %v", err)
 	}
 
-	before := db.sess().MetricsSinceOpen()
+	before := must(db.sess().MetricsSinceOpen())
 	stats, err := db.sess().VacuumKV()
 	if err != nil {
 		t.Fatalf("VacuumKV: %v", err)
 	}
-	after := db.sess().MetricsSinceOpen()
+	after := must(db.sess().MetricsSinceOpen())
 	t.Logf("before VacuumKV: liveKeys=%d kvLiveBytes=%d kvFootprint=%d", before.LiveKeyCount, before.KVBlocksTotalLiveBytes, before.KVBlocksOnDiskFootprintBytes)
 	t.Logf("VacuumKV stats: %v", stats)
 	t.Logf("after VacuumKV: liveKeys=%d kvLiveBytes=%d kvFootprint=%d", after.LiveKeyCount, after.KVBlocksTotalLiveBytes, after.KVBlocksOnDiskFootprintBytes)
@@ -76,7 +76,7 @@ func TestAutoVacuumRunsAfterDeleteThreshold(t *testing.T) {
 
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		m := db.sess().MetricsSinceOpen()
+		m := must(db.sess().MetricsSinceOpen())
 		if m.AutoVacuumRuns > 0 {
 			if m.AutoVacuumLastErr != "" {
 				t.Fatalf("AutoVacuumLastErr = %q", m.AutoVacuumLastErr)
@@ -118,7 +118,7 @@ func TestAutoVacuumDefaultDeletedThresholdSuppressesSmallDeletes(t *testing.T) {
 	}
 
 	time.Sleep(50 * time.Millisecond)
-	m := db.sess().MetricsSinceOpen()
+	m := must(db.sess().MetricsSinceOpen())
 	if m.AutoVacuumRuns != 0 {
 		t.Fatalf("AutoVacuumRuns=%d, want 0 for deletes below default 100MB threshold", m.AutoVacuumRuns)
 	}
@@ -142,7 +142,7 @@ func TestAutoVacuumReclaimsDeletedLargeValuesAndTombstones(t *testing.T) {
 	if err := db.sess().Sync(); err != nil {
 		t.Fatalf("initial Sync: %v", err)
 	}
-	beforeDelete := db.sess().MetricsSinceOpen()
+	beforeDelete := must(db.sess().MetricsSinceOpen())
 	if beforeDelete.VlogOnDiskFootprintBytes == 0 {
 		t.Fatal("expected non-empty VLOG before delete")
 	}
@@ -160,7 +160,7 @@ func TestAutoVacuumReclaimsDeletedLargeValuesAndTombstones(t *testing.T) {
 
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		m := db.sess().MetricsSinceOpen()
+		m := must(db.sess().MetricsSinceOpen())
 		if m.AutoVacuumRuns > 0 {
 			if m.AutoVacuumLastErr != "" {
 				t.Fatalf("AutoVacuumLastErr = %q", m.AutoVacuumLastErr)
@@ -209,7 +209,7 @@ func TestAutoVacuumRunsAfterMergeDeleteThreshold(t *testing.T) {
 
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		m := db.sess().MetricsSinceOpen()
+		m := must(db.sess().MetricsSinceOpen())
 		if m.AutoVacuumRuns > 0 {
 			if m.AutoVacuumLastErr != "" {
 				t.Fatalf("AutoVacuumLastErr = %q", m.AutoVacuumLastErr)
@@ -310,7 +310,7 @@ func TestAutoVacuumHandoffBeatsQueuedWriters(t *testing.T) {
 func TestAutoVacuumWritesDoNotStopReaders(t *testing.T) {
 	db, _ := openTestDB(t, &Config{AutoVacuumPct: 0.5})
 	mustPut(t, db, "a", "1")
-	ro := db.sess().BeginView()
+	ro := must(db.sess().BeginView())
 	done := make(chan error, 1)
 	go func() {
 		_, err := db.sess().Put("b", []byte("2"), 0)
@@ -389,7 +389,7 @@ func TestAutoVacuumKickLosesToClose(t *testing.T) {
 			t.Fatalf("the trigger's check never found a vacuum due")
 		}
 	}
-	if db.sess().MetricsSinceOpen().AutoVacuumRuns != 0 {
+	if must(db.sess().MetricsSinceOpen()).AutoVacuumRuns != 0 {
 		t.Fatalf("a vacuum ran already: the test does not have its Close ahead of one")
 	}
 	db.Close()

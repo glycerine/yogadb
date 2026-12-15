@@ -36,9 +36,15 @@ func FirstDiff(dbA, dbB *FlexDB) string {
 		return fmt.Sprintf("A has %v keys. B has zero keys.", nA)
 	}
 
-	roA := dbA.beginView()
+	roA, err := dbA.beginView(nil)
+	if err != nil {
+		return fmt.Sprintf("A: %v", err)
+	}
 	defer roA.Close()
-	roB := dbB.beginView()
+	roB, err := dbB.beginView(nil)
+	if err != nil {
+		return fmt.Sprintf("B: %v", err)
+	}
 	defer roB.Close()
 
 	itA := roA.NewIter()

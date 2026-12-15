@@ -435,7 +435,7 @@ func apiFuzzRun(t *testing.T, seed uint64, memBudget int64) {
 		return
 	}
 	h.verifyModel("final")
-	if errs := h.db.sess().CheckIntegrity(); len(errs) != 0 {
+	if errs := must(h.db.sess().CheckIntegrity()); len(errs) != 0 {
 		t.Fatalf("final CheckIntegrity found %d errors: %v", len(errs), errs)
 	}
 }
@@ -488,14 +488,14 @@ func (h *apiFuzzHarness) expectBeforeAllowReadsPanics() {
 			}
 		},
 		func() {
-			tx := h.db.sess().BeginView()
+			tx := must(h.db.sess().BeginView())
 			if tx != nil {
 				tx.Close()
 			}
 		},
 		func() { _, _ = h.db.sess().VacuumVLOG() },
 		func() { _, _ = h.db.sess().VacuumKV() },
-		func() { _ = h.db.sess().CheckIntegrity() },
+		func() { _ = must(h.db.sess().CheckIntegrity()) },
 	}
 	n := 1 + h.rng.Intn(4)
 	for i := 0; i < n; i++ {
@@ -563,10 +563,10 @@ func (h *apiFuzzHarness) step(i int, b byte) {
 	case 16:
 		h.crashTransactionAtomicity()
 	case 17:
-		_ = h.db.sess().MetricsSinceOpen()
-		_ = h.db.sess().CumulativeMetrics()
+		_ = must(h.db.sess().MetricsSinceOpen())
+		_ = must(h.db.sess().CumulativeMetrics())
 		if h.rng.Intn(3) == 0 {
-			if errs := h.db.sess().CheckIntegrity(); len(errs) != 0 {
+			if errs := must(h.db.sess().CheckIntegrity()); len(errs) != 0 {
 				h.t.Fatalf("CheckIntegrity found %d errors: %v", len(errs), errs)
 			}
 		}
@@ -1255,7 +1255,7 @@ func (h *apiFuzzHarness) exerciseView() {
 }
 
 func (h *apiFuzzHarness) beginView() {
-	ro := h.db.sess().BeginView()
+	ro := must(h.db.sess().BeginView())
 	defer ro.Close()
 	key := apiFuzzKey(h.rng.Intn(apiFuzzKeyCount))
 	h.expectROGet(ro, key)
@@ -1506,11 +1506,11 @@ func apiFuzzVerifyModel(t *testing.T, db *FlexDB, model *apiFuzzModel, phase str
 				phase, key, len(got), gotVtyp, len(want.value), want.vtyp)
 		}
 	}
-	if got := db.sess().LenExact(); got != int64(model.Len()) {
+	if got := must(db.sess().LenExact()); got != int64(model.Len()) {
 		t.Fatalf("%s Len=%d want %d; iterator keys=%v model keys=%v", phase, got, model.Len(), gotKeys, wantKeys)
 	}
 	wantBig, wantSmall := apiFuzzBigSmall(model)
-	gotBig, gotSmall := db.sess().LenBigSmallExact()
+	gotBig, gotSmall := must2(db.sess().LenBigSmallExact())
 	if gotBig != wantBig || gotSmall != wantSmall {
 		t.Fatalf("%s LenBigSmall=(%d,%d) want (%d,%d); iterator keys=%v model keys=%v",
 			phase, gotBig, gotSmall, wantBig, wantSmall, gotKeys, wantKeys)

@@ -65,7 +65,7 @@ func TestFetchLargeDuringRotation(t *testing.T) {
 		go func(g int) {
 			defer wg.Done()
 			for j := 0; !stop.Load(); j++ {
-				ro := db.sess().BeginView()
+				ro := must(db.sess().BeginView())
 				for q := 0; q < 20; q++ {
 					kvc, _, err := ro.Find(GTE, key((j*17+q+g)%n))
 					panicOn(err)

@@ -61,7 +61,7 @@ func TestPutLargeOverwriteOfFlushedKeyDoesNoVLOGReads(t *testing.T) {
 	if r := cf.reads.Load(); r != 0 {
 		t.Fatalf("%d overwrites of flushed keys did %d VLOG reads; want 0", n, r)
 	}
-	if got := db.sess().LenExact(); got != n {
+	if got := must(db.sess().LenExact()); got != n {
 		t.Fatalf("Len() = %d, want %d (key counters must still see the old versions)", got, n)
 	}
 	for i := 0; i < n; i += 37 {

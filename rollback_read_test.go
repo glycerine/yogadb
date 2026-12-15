@@ -84,7 +84,7 @@ func TestRolledBackMemtableNotReusedUnderView(t *testing.T) {
 	if e := db.mvcc.epoch.Load(); e != 0 {
 		t.Fatalf("epoch %d at open: this test needs a database with no grace period yet", e)
 	}
-	ro := db.sess().BeginView()
+	ro := must(db.sess().BeginView())
 	defer ro.Close()
 	held := ro.memv.a
 	for i := 0; i < 2; i++ {

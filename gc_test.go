@@ -1239,7 +1239,7 @@ func TestGC_GarbageMetrics_InMetrics(t *testing.T) {
 	db, _ := openTestDB(t, nil)
 
 	// Before any writes, all metrics should be zero.
-	m := db.sess().MetricsSinceOpen()
+	m := must(db.sess().MetricsSinceOpen())
 	if m.KVBlocksTotalLiveBytes != 0 {
 		t.Errorf("expected KVBlocksTotalLiveBytes=0 before writes, got %d", m.KVBlocksTotalLiveBytes)
 	}
@@ -1259,7 +1259,7 @@ func TestGC_GarbageMetrics_InMetrics(t *testing.T) {
 	}
 	db.sess().Sync()
 
-	m = db.sess().MetricsSinceOpen()
+	m = must(db.sess().MetricsSinceOpen())
 	t.Logf("After writes: KVBlocksTotalLiveBytes=%d, TotalFreeBytesInBlocks=%d, BlocksWithLowUtilization=%d",
 		m.KVBlocksTotalLiveBytes, m.TotalFreeBytesInBlocks, m.BlocksWithLowUtilization)
 
@@ -1281,7 +1281,7 @@ func TestGC_GarbageMetrics_InMetrics(t *testing.T) {
 	}
 
 	// CumulativeMetrics should also have the same garbage metrics.
-	cm := db.sess().CumulativeMetrics()
+	cm := must(db.sess().CumulativeMetrics())
 	if cm.KVBlocksTotalLiveBytes != m.KVBlocksTotalLiveBytes {
 		t.Errorf("CumulativeMetrics KVBlocksTotalLiveBytes=%d != SessionMetrics KVBlocksTotalLiveBytes=%d",
 			cm.KVBlocksTotalLiveBytes, m.KVBlocksTotalLiveBytes)
@@ -1307,7 +1307,7 @@ func TestGC_GarbageMetrics_CustomThreshold(t *testing.T) {
 		mustPut(t, db1, fmt.Sprintf("k%04d", i), fmt.Sprintf("v%04d-pad", i))
 	}
 	db1.sess().Sync()
-	m1 := db1.sess().MetricsSinceOpen()
+	m1 := must(db1.sess().MetricsSinceOpen())
 	db1.Close()
 
 	// With threshold=0.001 (0.1%), the same data may or may not count
@@ -1318,7 +1318,7 @@ func TestGC_GarbageMetrics_CustomThreshold(t *testing.T) {
 		mustPut(t, db2, fmt.Sprintf("k%04d", i), fmt.Sprintf("v%04d-pad", i))
 	}
 	db2.sess().Sync()
-	m2 := db2.sess().MetricsSinceOpen()
+	m2 := must(db2.sess().MetricsSinceOpen())
 	db2.Close()
 
 	t.Logf("Threshold 1%%: BlocksWithLowUtilization=%d", m1.BlocksWithLowUtilization)
@@ -1409,7 +1409,7 @@ func TestPiggybackGC_TriggersOnSync(t *testing.T) {
 	}
 	db.sess().Sync() // should trigger piggyback GC
 
-	m := db.sess().MetricsSinceOpen()
+	m := must(db.sess().MetricsSinceOpen())
 	t.Logf("PiggybackGCRuns=%d, PiggybackGCLastDurMs=%d", m.PiggybackGCRuns, m.PiggybackGCLastDurMs)
 
 	if m.PiggybackGCRuns == 0 {
@@ -1443,7 +1443,7 @@ func TestPiggybackGC_RespectsGarbageThreshold(t *testing.T) {
 	}
 	db.sess().Sync()
 
-	m := db.sess().MetricsSinceOpen()
+	m := must(db.sess().MetricsSinceOpen())
 	if m.PiggybackGCRuns != 0 {
 		t.Errorf("expected PiggybackGCRuns=0 with 100%% threshold, got %d", m.PiggybackGCRuns)
 	}
@@ -1470,7 +1470,7 @@ func TestPiggybackGC_DisabledByDefault(t *testing.T) {
 	}
 	db.sess().Sync()
 
-	m := db.sess().MetricsSinceOpen()
+	m := must(db.sess().MetricsSinceOpen())
 	if m.PiggybackGCRuns != 0 {
 		t.Errorf("expected PiggybackGCRuns=0 with default config, got %d", m.PiggybackGCRuns)
 	}
@@ -1508,7 +1508,7 @@ func TestPiggybackGC_ReclaimsSpace(t *testing.T) {
 	liveAfterGC, garbageAfterGC, _, _ := db.ff.garbageMetrics(0.25)
 	t.Logf("After delete+GC: live=%d, garbage=%d", liveAfterGC, garbageAfterGC)
 
-	m := db.sess().MetricsSinceOpen()
+	m := must(db.sess().MetricsSinceOpen())
 	t.Logf("PiggybackGCRuns=%d", m.PiggybackGCRuns)
 
 	// Verify remaining keys are correct.
@@ -1561,7 +1561,7 @@ func Test_GC1K_write_1k_keys_with_large_values(t *testing.T) {
 	}
 	db.sess().Sync()
 
-	met := db.sess().MetricsSinceOpen()
+	met := must(db.sess().MetricsSinceOpen())
 	vv("met = %v", met)
 
 	if met.BlocksInUse > 1 { // was 5 !?!
@@ -1755,7 +1755,7 @@ func Test_GC_batch1K_write_1k_batch_large_values(t *testing.T) {
 	batch.Commit(false)
 	db.sess().Sync()
 
-	met := db.sess().MetricsSinceOpen()
+	met := must(db.sess().MetricsSinceOpen())
 	vv("met = %v", met)
 
 	if met.BlocksInUse > 1 { // was 5 !?!

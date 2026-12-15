@@ -21,7 +21,7 @@ func TestViewIterAllocs(t *testing.T) {
 	panicOn(db.sess().Sync())
 	key := "k002500"
 	n := testing.AllocsPerRun(1000, func() {
-		tx := db.sess().BeginView()
+		tx := must(db.sess().BeginView())
 		it := tx.NewIter()
 		it.Seek(key)
 		if !it.Valid() || it.Key() != key {

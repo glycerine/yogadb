@@ -27,7 +27,7 @@ func TestIterGetAnySize_VLOGValuesBorrowedNoAlloc(t *testing.T) {
 	panicOn(err)
 
 	scan := func(label string, fetch func(it *Iter) []byte) {
-		ro := db.sess().BeginView()
+		ro := must(db.sess().BeginView())
 		defer ro.Close()
 		it := ro.NewIter()
 		defer it.Close()

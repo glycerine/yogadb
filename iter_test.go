@@ -730,7 +730,7 @@ func TestFlexDB_HLC_VLOGRoundTrip(t *testing.T) {
 func mustCheckIntegrity(t *testing.T, db *FlexDB) {
 	t.Helper()
 	db.AllowReads()
-	errs := db.sess().CheckIntegrity()
+	errs := must(db.sess().CheckIntegrity())
 	if len(errs) > 0 {
 		for _, e := range errs {
 			t.Errorf("integrity error: %v", e)

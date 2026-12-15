@@ -89,7 +89,7 @@ func TestBatch_VLOGValuesReadableAndDurable(t *testing.T) {
 			}
 			db2.AllowReads()
 			check(db2, rounds)
-			if errs := db2.sess().CheckIntegrity(); len(errs) != 0 {
+			if errs := must(db2.sess().CheckIntegrity()); len(errs) != 0 {
 				t.Fatalf("CheckIntegrity after crash: %v", errs)
 			}
 			db2.Close()

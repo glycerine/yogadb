@@ -63,7 +63,7 @@ func TestTotalLocs(t *testing.T) {
 	}
 	check("after open")
 	scan := func(r int) {
-		tx := db.sess().BeginView()
+		tx := must(db.sess().BeginView())
 		it := tx.NewIter()
 		i := 0
 		for it.Seek(""); it.Valid(); it.Next() {

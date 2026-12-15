@@ -67,6 +67,12 @@ type WritableDB interface {
 type txBase struct {
 	db    *FlexDB
 	iters []*Iter
+	// done is set when the transaction ends: a WriteTx's Commit or
+	// Rollback, a ReadOnlyTx's Close or the end of its View.
+	done bool
+	// ses is the session the transaction belongs to (nil for an
+	// internal caller). Its iterators and KVclosers carry it too.
+	ses *SessionPerGoro
 	// S is the snapshot the transaction reads at: a ReadOnlyTx's, taken
 	// when it began; hlcLatest for a WriteTx, which excludes every other
 	// writer and sees its own writes.
@@ -79,7 +85,7 @@ type txBase struct {
 }
 
 func (tx *txBase) newIter(x bool) *Iter {
-	it := &Iter{db: tx.db, x: x, S: tx.S, mem: tx.mem}
+	it := &Iter{db: tx.db, x: x, S: tx.S, mem: tx.mem, ses: tx.ses}
 	if tx.iters == nil {
 		tx.iters = tx.iters0[:0]
 	}
@@ -152,7 +158,7 @@ func txFind(tx *txBase, smod SearchModifier, key string, x bool) (kvc *KVcloser,
 		it.Close()
 
 		if skipValues {
-			kvc = &KVcloser{KV: KV{Key: resultKey, Hlc: zc.Hlc}, db: tx.db, Vtyp: vtyp, lockHeld: true, x: x}
+			kvc = &KVcloser{KV: KV{Key: resultKey, Hlc: zc.Hlc}, db: tx.db, Vtyp: vtyp, lockHeld: true, x: x, owner: tx}
 			return
 		}
 
@@ -166,6 +172,8 @@ func txFind(tx *txBase, smod SearchModifier, key string, x bool) (kvc *KVcloser,
 				kvc.Key = resultKey
 				kvc.Vtyp = vtyp
 				kvc.lockHeld = true
+			kvc.owner = tx
+				kvc.owner = tx
 				kvc.x = x
 				return
 			}
@@ -177,7 +185,7 @@ func txFind(tx *txBase, smod SearchModifier, key string, x bool) (kvc *KVcloser,
 		if !zc.HasVPtr() && len(zc.Value) > 0 {
 			owned.Value = append([]byte{}, zc.Value...)
 		}
-		kvc = &KVcloser{KV: owned, db: tx.db, Vtyp: vtyp, lockHeld: true, x: x}
+		kvc = &KVcloser{KV: owned, db: tx.db, Vtyp: vtyp, lockHeld: true, x: x, owner: tx}
 
 		// Auto-fetch large value unless LAZY_LARGE was requested.
 		if !lazyLarge && kvc.HasVPtr() {
@@ -225,7 +233,7 @@ func txFindIt(tx *txBase, smod SearchModifier, key string, x bool) (kvc *KVclose
 	valueFromCache := it.valueNeedsCopy
 
 	if skipValues {
-		kvc = &KVcloser{KV: KV{Key: resultKey, Hlc: zc.Hlc}, db: tx.db, Vtyp: vtyp, lockHeld: true, x: x}
+		kvc = &KVcloser{KV: KV{Key: resultKey, Hlc: zc.Hlc}, db: tx.db, Vtyp: vtyp, lockHeld: true, x: x, owner: tx}
 		return
 	}
 
@@ -239,6 +247,7 @@ func txFindIt(tx *txBase, smod SearchModifier, key string, x bool) (kvc *KVclose
 			kvc.Key = resultKey
 			kvc.Vtyp = vtyp
 			kvc.lockHeld = true
+			kvc.owner = tx
 			kvc.x = x
 			return
 		}
@@ -250,7 +259,7 @@ func txFindIt(tx *txBase, smod SearchModifier, key string, x bool) (kvc *KVclose
 	if !zc.HasVPtr() && len(zc.Value) > 0 {
 		owned.Value = append([]byte{}, zc.Value...)
 	}
-	kvc = &KVcloser{KV: owned, db: tx.db, Vtyp: vtyp, lockHeld: true, x: x}
+	kvc = &KVcloser{KV: owned, db: tx.db, Vtyp: vtyp, lockHeld: true, x: x, owner: tx}
 
 	// Auto-fetch large value unless LAZY_LARGE was requested.
 	if !lazyLarge && kvc.HasVPtr() {
@@ -275,7 +284,6 @@ type WriteTx struct {
 	txBase
 	snapshotBaseline snapshotRoot
 	walTxnBegun      bool
-	done             bool
 	managedByUpdate  bool
 	// x: the transaction has the database to itself. shared: it runs
 	// with readers going on (writetx_shared.go), and x is false.
@@ -297,6 +305,32 @@ func (tx *WriteTx) checkOpen() error {
 		return ErrWriteTxClosed
 	}
 	return nil
+}
+
+// usable is checkOpen for the public methods: in debug mode it checks the
+// calling goroutine, and inside a Merge callback of the transaction's
+// session it refuses: the callback holds the merged key (ErrNestedTx).
+func (tx *WriteTx) usable() error {
+	if s := tx.ses; s != nil {
+		s.checkOwner()
+		if err := tx.checkOpen(); err != nil {
+			return err
+		}
+		if s.inMerge > 0 {
+			return s.nested("a WriteTx call")
+		}
+	}
+	return tx.checkOpen()
+}
+
+// backedView returns a read-only face of the WriteTx, for a View opened
+// by its session while it is open (SESSIONS.md 4.3). It reads through
+// the WriteTx, sees its writes, and takes no lock of its own: a real View
+// here would wait at the turnstile behind a maintenance call that waits
+// for this WriteTx's flushMu (D-2). It ends with the WriteTx.
+func (tx *WriteTx) backedView() *ReadOnlyTx {
+	ro := &ReadOnlyTx{txBase: txBase{db: tx.db, ses: tx.ses}, w: tx}
+	return ro
 }
 
 func (tx *WriteTx) ensureWalTxn() error {
@@ -414,7 +448,7 @@ func (tx *WriteTx) resetRollbackBaseline() {
 // or deleted. The returned []byte is a copy, safe to retain.
 func (tx *WriteTx) Get(key string) (value []byte, found bool, vtyp uint64, hlc HLC, err error) {
 	x := tx.x
-	if err := tx.checkOpen(); err != nil {
+	if err := tx.usable(); err != nil {
 		return nil, false, 0, 0, err
 	}
 	tx.db.requireReadsAllowed()
@@ -423,7 +457,7 @@ func (tx *WriteTx) Get(key string) (value []byte, found bool, vtyp uint64, hlc H
 
 // GetKV is equivalent to tx.Find(Exact, key).
 func (tx *WriteTx) GetKV(key string) (kv *KVcloser, err error) {
-	if err := tx.checkOpen(); err != nil {
+	if err := tx.usable(); err != nil {
 		return nil, err
 	}
 	tx.db.requireReadsAllowed()
@@ -443,7 +477,7 @@ func (tx *WriteTx) GetKV(key string) (kv *KVcloser, err error) {
 //
 // Puts are not durably committed until Commit returns successfully.
 func (tx *WriteTx) Put(key string, value []byte, vtyp uint64) (HLC, error) {
-	if err := tx.checkOpen(); err != nil {
+	if err := tx.usable(); err != nil {
 		return 0, err
 	}
 	return tx.db.writeLockHeldPutWithHook(tx.ensureWalTxn, key, value, vtyp, false)
@@ -451,7 +485,7 @@ func (tx *WriteTx) Put(key string, value []byte, vtyp uint64) (HLC, error) {
 
 // Delete removes key from the store.
 func (tx *WriteTx) Delete(key string) error {
-	if err := tx.checkOpen(); err != nil {
+	if err := tx.usable(); err != nil {
 		return err
 	}
 	_, err := tx.db.writeLockHeldPutWithHook(tx.ensureWalTxn, key, nil, 0, true)
@@ -511,7 +545,7 @@ func (tx *WriteTx) Commit() (err error) {
 // value out, or else memory and resource leaks will ensue.
 func (tx *WriteTx) Find(smod SearchModifier, key string) (kvc *KVcloser, exact bool, err error) {
 	x := tx.x
-	if err := tx.checkOpen(); err != nil {
+	if err := tx.usable(); err != nil {
 		return nil, false, err
 	}
 	tx.db.requireReadsAllowed()
@@ -525,7 +559,7 @@ func (tx *WriteTx) Find(smod SearchModifier, key string) (kvc *KVcloser, exact b
 // for continued scanning. The iterator is auto-closed when the transaction ends.
 func (tx *WriteTx) FindIt(smod SearchModifier, key string) (kvc *KVcloser, exact bool, err error, it *Iter) {
 	x := tx.x
-	if err := tx.checkOpen(); err != nil {
+	if err := tx.usable(); err != nil {
 		return nil, false, err, nil
 	}
 	tx.db.requireReadsAllowed()
@@ -537,7 +571,7 @@ func (tx *WriteTx) FindIt(smod SearchModifier, key string) (kvc *KVcloser, exact
 // values it reads from disk; for inline values it returns kv.Value directly.
 func (tx *WriteTx) FetchLarge(kv *KV) (val []byte, vtyp uint64, hlc HLC, err error) {
 	x := tx.x
-	if err := tx.checkOpen(); err != nil {
+	if err := tx.usable(); err != nil {
 		return nil, 0, 0, err
 	}
 	tx.db.requireReadsAllowed()
@@ -549,7 +583,7 @@ func (tx *WriteTx) FetchLarge(kv *KV) (val []byte, vtyp uint64, hlc HLC, err err
 // legal to Close it sooner if you want to release resources
 // early.
 func (tx *WriteTx) NewIter() *Iter {
-	if err := tx.checkOpen(); err != nil {
+	if err := tx.usable(); err != nil {
 		panic(err)
 	}
 	tx.db.requireReadsAllowed()
@@ -561,7 +595,7 @@ func (tx *WriteTx) NewIter() *Iter {
 // database, the transaction's writes included, as FlexDB.LenApprox does:
 // never below the true count.
 func (tx *WriteTx) LenApprox() int64 {
-	if err := tx.checkOpen(); err != nil {
+	if err := tx.usable(); err != nil {
 		panic(err)
 	}
 	tx.db.requireReadsAllowed()
@@ -572,7 +606,7 @@ func (tx *WriteTx) LenApprox() int64 {
 // LenExact returns the exact number of live keys, the transaction's
 // writes included.
 func (tx *WriteTx) LenExact() int64 {
-	if err := tx.checkOpen(); err != nil {
+	if err := tx.usable(); err != nil {
 		panic(err)
 	}
 	tx.db.requireReadsAllowed()
@@ -583,7 +617,7 @@ func (tx *WriteTx) LenExact() int64 {
 // LenApproxBigSmall returns LenApprox's estimate partitioned by storage
 // (VLOG vs inline).
 func (tx *WriteTx) LenApproxBigSmall() (big, small int64) {
-	if err := tx.checkOpen(); err != nil {
+	if err := tx.usable(); err != nil {
 		panic(err)
 	}
 	tx.db.requireReadsAllowed()
@@ -593,7 +627,7 @@ func (tx *WriteTx) LenApproxBigSmall() (big, small int64) {
 
 // LenBigSmallExact returns LenExact's count partitioned by storage.
 func (tx *WriteTx) LenBigSmallExact() (big, small int64) {
-	if err := tx.checkOpen(); err != nil {
+	if err := tx.usable(); err != nil {
 		panic(err)
 	}
 	tx.db.requireReadsAllowed()
@@ -616,7 +650,7 @@ func (tx *WriteTx) LenBigSmallExact() (big, small int64) {
 // started: Commit keeps them, while Rollback discards only those later writes.
 // The allGone delete itself is not rolled back.
 func (tx *WriteTx) DeleteRange(includeLarge bool, begKey, endKey string, begInclusive, endInclusive bool) (n int64, allGone bool, err error) {
-	if err := tx.checkOpen(); err != nil {
+	if err := tx.usable(); err != nil {
 		return 0, false, err
 	}
 	n, allGone, err = tx.db.writeLockHeldDeleteRangeWithHook(tx.ensureWalTxn, includeLarge, begKey, endKey, begInclusive, endInclusive)
@@ -641,7 +675,7 @@ func (tx *WriteTx) DeleteRange(includeLarge bool, begKey, endKey string, begIncl
 // started: Commit keeps them, while Rollback discards only those later writes.
 // The allGone clear itself is not rolled back.
 func (tx *WriteTx) Clear(includeLarge bool) (allGone bool, err error) {
-	if err := tx.checkOpen(); err != nil {
+	if err := tx.usable(); err != nil {
 		return false, err
 	}
 	allGone, err = tx.db.writeLockHeldClearWithHook(tx.ensureWalTxn, includeLarge)
@@ -679,8 +713,11 @@ func (tx *WriteTx) Clear(includeLarge bool) (allGone bool, err error) {
 //
 // .
 func (tx *WriteTx) Merge(key string, callback func(oldVal []byte, exists bool, oldVtyp uint64) (newVal []byte, write bool, doDelete bool, newVtype uint64)) error {
-	if err := tx.checkOpen(); err != nil {
+	if err := tx.usable(); err != nil {
 		return err
+	}
+	if tx.ses != nil {
+		callback = tx.ses.mergeFn(callback)
 	}
 	return tx.db.writeLockHeldMergeWithHook(tx.ensureWalTxn, key, callback)
 }
@@ -688,7 +725,7 @@ func (tx *WriteTx) Merge(key string, callback func(oldVal []byte, exists bool, o
 // Ascend iterates keys >= pivot in ascending order until callback returns false.
 // Use pivot="" to start from the first key.
 func (tx *WriteTx) Ascend(pivot string, callback func(key string, value []byte, vtyp uint64, hlc HLC) bool) {
-	if err := tx.checkOpen(); err != nil {
+	if err := tx.usable(); err != nil {
 		panic(err)
 	}
 	tx.db.requireReadsAllowed()
@@ -707,7 +744,7 @@ func (tx *WriteTx) Ascend(pivot string, callback func(key string, value []byte, 
 // Descend iterates keys <= pivot in descending order until callback returns false.
 // Use pivot="" to start from the last key.
 func (tx *WriteTx) Descend(pivot string, callback func(key string, value []byte, vtyp uint64, hlc HLC) bool) {
-	if err := tx.checkOpen(); err != nil {
+	if err := tx.usable(); err != nil {
 		panic(err)
 	}
 	tx.db.requireReadsAllowed()
@@ -731,7 +768,7 @@ func (tx *WriteTx) Descend(pivot string, callback func(key string, value []byte,
 // AscendRange iterates keys in [greaterOrEqual, lessThan) in ascending order.
 // Use "" for either bound to leave it open.
 func (tx *WriteTx) AscendRange(greaterOrEqual, lessThan string, callback func(key string, value []byte, vtyp uint64, hlc HLC) bool) {
-	if err := tx.checkOpen(); err != nil {
+	if err := tx.usable(); err != nil {
 		panic(err)
 	}
 	tx.db.requireReadsAllowed()
@@ -753,7 +790,7 @@ func (tx *WriteTx) AscendRange(greaterOrEqual, lessThan string, callback func(ke
 // DescendRange iterates keys in (greaterThan, lessOrEqual] in descending order.
 // Use "" for either bound to leave it open.
 func (tx *WriteTx) DescendRange(lessOrEqual, greaterThan string, callback func(key string, value []byte, vtyp uint64, hlc HLC) bool) {
-	if err := tx.checkOpen(); err != nil {
+	if err := tx.usable(); err != nil {
 		panic(err)
 	}
 	tx.db.requireReadsAllowed()
@@ -785,6 +822,13 @@ var _ ReadOnlyDB = (*ReadOnlyTx)(nil)
 // transaction. Methods must not be used after the callback returns.
 type ReadOnlyTx struct {
 	txBase
+	// counted: a session's BeginView, counted in its views until Close.
+	counted bool
+	// managed: the View's own transaction, ended by View, not by Close.
+	managed bool
+	// w is set for a View backed by a WriteTx: one opened by a session
+	// that has the WriteTx open. It reads through w (SESSIONS.md 4.3).
+	w *WriteTx
 	// The registration of the View's snapshot (beginSnapshot).
 	regStripe uint32
 	regEpoch  uint64
@@ -810,9 +854,31 @@ func (db *FlexDB) beginReadOnlyTx() *ReadOnlyTx {
 	return tx
 }
 
+// open checks that the View is still open, and returns the WriteTx it
+// is backed by, if any. A View that has ended returns ErrTxClosed: it
+// read outside its snapshot, and raced the reuse of the memtables it
+// had loaded (D-31).
+func (roTx *ReadOnlyTx) open() (*WriteTx, error) {
+	roTx.ses.checkOwner()
+	if roTx.done || (roTx.w != nil && roTx.w.done) {
+		return nil, ErrTxClosed
+	}
+	return roTx.w, nil
+}
+
+// mustOpen is open for the methods with no error result: they panic.
+func (roTx *ReadOnlyTx) mustOpen() *WriteTx {
+	w, err := roTx.open()
+	if err != nil {
+		panic(err)
+	}
+	return w
+}
+
 // end closes the transaction's iterators and ends its registration; the
 // caller then leaves the view group.
 func (roTx *ReadOnlyTx) end() {
+	roTx.done = true
 	roTx.closeAll()
 	roTx.db.endSnapshot(roTx.regStripe, roTx.regEpoch)
 	roTx.db.openViews.Add(-1)
@@ -821,11 +887,19 @@ func (roTx *ReadOnlyTx) end() {
 // Get retrieves the value for key. Returns (nil, false, nil) if not found
 // or deleted. The returned []byte is a copy, safe to retain.
 func (roTx *ReadOnlyTx) Get(key string) (value []byte, found bool, vtyp uint64, hlc HLC, err error) {
+	if w, err := roTx.open(); err != nil {
+		return nil, false, 0, 0, err
+	} else if w != nil {
+		return w.Get(key)
+	}
 	return roTx.db.getAtSnapshot(*roTx.mem, key, roTx.S)
 }
 
 // GetKV is equivalent to roTx.Find(Exact, key).
 func (roTx *ReadOnlyTx) GetKV(key string) (kv *KVcloser, err error) {
+	if _, err = roTx.open(); err != nil {
+		return nil, err
+	}
 	kv, _, err = roTx.Find(Exact, key)
 	return
 }
@@ -834,6 +908,11 @@ func (roTx *ReadOnlyTx) GetKV(key string) (kv *KVcloser, err error) {
 // and returns a KVcloser. nil KVcloser means not found. exact is true when the
 // returned key equals the query. Supports LAZY_SMALL, LAZY_LARGE, and LAZY flags.
 func (roTx *ReadOnlyTx) Find(smod SearchModifier, key string) (kvc *KVcloser, exact bool, err error) {
+	if w, err := roTx.open(); err != nil {
+		return nil, false, err
+	} else if w != nil {
+		return w.Find(smod, key)
+	}
 	const x = false
 	kvc, exact, err = txFind(&roTx.txBase, smod, key, x)
 	return
@@ -844,6 +923,11 @@ func (roTx *ReadOnlyTx) Find(smod SearchModifier, key string) (kvc *KVcloser, ex
 // call kvc.Close() when done with the initial result, and use the iterator
 // for continued scanning. The iterator is auto-closed when the transaction ends.
 func (roTx *ReadOnlyTx) FindIt(smod SearchModifier, key string) (kvc *KVcloser, exact bool, err error, it *Iter) {
+	if w, err := roTx.open(); err != nil {
+		return nil, false, err, nil
+	} else if w != nil {
+		return w.FindIt(smod, key)
+	}
 	const x = false
 	kvc, exact, err, it = txFindIt(&roTx.txBase, smod, key, x)
 	return
@@ -852,6 +936,11 @@ func (roTx *ReadOnlyTx) FindIt(smod SearchModifier, key string) (kvc *KVcloser, 
 // FetchLarge retrieves the full value for a KV. For VLOG-stored
 // values it reads from disk; for inline values it returns kv.Value directly.
 func (roTx *ReadOnlyTx) FetchLarge(kv *KV) (val []byte, vtyp uint64, hlc HLC, err error) {
+	if w, err := roTx.open(); err != nil {
+		return nil, 0, 0, err
+	} else if w != nil {
+		return w.FetchLarge(kv)
+	}
 	const x = false
 	if kv == nil {
 		return nil, 0, 0, fmt.Errorf("flexdb: FetchLarge called with nil KV")
@@ -873,6 +962,9 @@ func (roTx *ReadOnlyTx) FetchLarge(kv *KV) (val []byte, vtyp uint64, hlc HLC, er
 // legal to Close it sooner if you want to release resources
 // early.
 func (roTx *ReadOnlyTx) NewIter() *Iter {
+	if w := roTx.mustOpen(); w != nil {
+		return w.NewIter()
+	}
 	const x = false
 	return roTx.newIter(x)
 }
@@ -883,6 +975,9 @@ func (roTx *ReadOnlyTx) NewIter() *Iter {
 // writer. See also LenApproxBigSmall to get the count partitioned by
 // the size class (small inline, large in the VLOG).
 func (roTx *ReadOnlyTx) LenApprox() int64 {
+	if w := roTx.mustOpen(); w != nil {
+		return w.LenApprox()
+	}
 	live, _, _ := roTx.db.liveEstimate()
 	return live
 }
@@ -891,12 +986,18 @@ func (roTx *ReadOnlyTx) LenApprox() int64 {
 // snapshot). It stops the writers for the count, so it waits for writes
 // in flight, an open WriteTx included.
 func (roTx *ReadOnlyTx) LenExact() int64 {
+	if w := roTx.mustOpen(); w != nil {
+		return w.LenExact()
+	}
 	live, _, _ := roTx.liveCounts()
 	return live
 }
 
 // LenBigSmallExact returns LenExact's count partitioned by size class.
 func (roTx *ReadOnlyTx) LenBigSmallExact() (big, small int64) {
+	if w := roTx.mustOpen(); w != nil {
+		return w.LenBigSmallExact()
+	}
 	_, big, small = roTx.liveCounts()
 	return
 }
@@ -920,6 +1021,9 @@ func (roTx *ReadOnlyTx) liveCounts() (live, big, small int64) {
 // while small gives the number of keys with inline values.
 // See also Len to get the total directly.
 func (roTx *ReadOnlyTx) LenApproxBigSmall() (big, small int64) {
+	if w := roTx.mustOpen(); w != nil {
+		return w.LenApproxBigSmall()
+	}
 	_, big, small = roTx.db.liveEstimate()
 	return
 }
@@ -927,6 +1031,10 @@ func (roTx *ReadOnlyTx) LenApproxBigSmall() (big, small int64) {
 // Ascend iterates keys >= pivot in ascending order until callback returns false.
 // Use pivot="" to start from the first key.
 func (roTx *ReadOnlyTx) Ascend(pivot string, callback func(key string, value []byte, vtyp uint64, hlc HLC) bool) {
+	if w := roTx.mustOpen(); w != nil {
+		w.Ascend(pivot, callback)
+		return
+	}
 	const x = false
 	it := roTx.newIter(x)
 	defer it.Close()
@@ -942,6 +1050,10 @@ func (roTx *ReadOnlyTx) Ascend(pivot string, callback func(key string, value []b
 // Descend iterates keys <= pivot in descending order until callback returns false.
 // Use pivot="" to start from the last key.
 func (roTx *ReadOnlyTx) Descend(pivot string, callback func(key string, value []byte, vtyp uint64, hlc HLC) bool) {
+	if w := roTx.mustOpen(); w != nil {
+		w.Descend(pivot, callback)
+		return
+	}
 	const x = false
 	it := roTx.newIter(x)
 	defer it.Close()
@@ -961,6 +1073,10 @@ func (roTx *ReadOnlyTx) Descend(pivot string, callback func(key string, value []
 // AscendRange iterates keys in [greaterOrEqual, lessThan) in ascending order.
 // Use "" for either bound to leave it open.
 func (roTx *ReadOnlyTx) AscendRange(greaterOrEqual, lessThan string, callback func(key string, value []byte, vtyp uint64, hlc HLC) bool) {
+	if w := roTx.mustOpen(); w != nil {
+		w.AscendRange(greaterOrEqual, lessThan, callback)
+		return
+	}
 	const x = false
 	it := roTx.newIter(x)
 	defer it.Close()
@@ -979,6 +1095,10 @@ func (roTx *ReadOnlyTx) AscendRange(greaterOrEqual, lessThan string, callback fu
 // DescendRange iterates keys in (greaterThan, lessOrEqual] in descending order.
 // Use "" for either bound to leave it open.
 func (roTx *ReadOnlyTx) DescendRange(lessOrEqual, greaterThan string, callback func(key string, value []byte, vtyp uint64, hlc HLC) bool) {
+	if w := roTx.mustOpen(); w != nil {
+		w.DescendRange(lessOrEqual, greaterThan, callback)
+		return
+	}
 	const x = false
 	it := roTx.newIter(x)
 	defer it.Close()
@@ -1099,10 +1219,12 @@ func (db *FlexDB) beginWriteTxLocked(managedByUpdate bool) (*WriteTx, error) {
 }
 
 // view is the body of SessionPerGoro.View.
-func (db *FlexDB) view(fn func(ro *ReadOnlyTx) error) (err error) {
+func (db *FlexDB) view(s *SessionPerGoro, fn func(ro *ReadOnlyTx) error) (err error) {
 	db.requireReadsAllowed()
 	db.topMutRW.RLock()
 	tx := db.beginReadOnlyTx()
+	tx.ses = s
+	tx.managed = true
 	defer func() {
 		tx.end()
 		db.topMutRW.RUnlock()
@@ -1130,17 +1252,44 @@ func (db *FlexDB) beginUpdate() (*WriteTx, error) {
 	return tx, nil
 }
 
-// beginView is the body of SessionPerGoro.BeginView.
-func (db *FlexDB) beginView() *ReadOnlyTx {
+// beginView is the body of SessionPerGoro.BeginView. s is the session
+// it is for, or nil for an internal caller.
+func (db *FlexDB) beginView(s *SessionPerGoro) (*ReadOnlyTx, error) {
 	db.requireReadsAllowed()
 	db.topMutRW.RLock()
 	if err := db.snapshotFault; err != nil {
 		db.topMutRW.RUnlock()
-		panic(err)
+		return nil, err
 	}
-	return db.beginReadOnlyTx()
+	tx := db.beginReadOnlyTx()
+	tx.ses = s
+	return tx, nil
 }
+
+// Close ends the View. Closing it again does nothing: it was not
+// idempotent, and a second Close drove the reader count of its epoch
+// below zero, after which grace periods could end under live readers
+// (D-28). A View backed by a WriteTx (see SessionPerGoro.BeginView)
+// holds nothing of its own.
 func (rtx *ReadOnlyTx) Close() {
+	rtx.ses.checkOwner()
+	if rtx.managed {
+		return // View ends it
+	}
+	if rtx.done {
+		if rtx.ses != nil {
+			rtx.ses.dbg.doubleClose("ReadOnlyTx.Close")
+		}
+		return
+	}
+	if rtx.w != nil {
+		rtx.done = true
+		return
+	}
 	rtx.end()
 	rtx.db.topMutRW.RUnlock()
+	if s := rtx.ses; s != nil && rtx.counted {
+		s.views--
+		s.dbg.closed("BeginView")
+	}
 }

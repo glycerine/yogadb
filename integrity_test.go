@@ -28,7 +28,7 @@ func TestCheckIntegrityReportsMissingAnchorTag(t *testing.T) {
 	}
 
 	db.AllowReads()
-	errs := db.sess().CheckIntegrity()
+	errs := must(db.sess().CheckIntegrity())
 	restoreErr := db.ff.SetTag(0, flexdbTagGenerate(true, 0))
 	db.Close()
 	if restoreErr != nil {

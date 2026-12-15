@@ -51,7 +51,7 @@ func TestIdleFlusherLeavesViewsAlone(t *testing.T) {
 	t.Run("tick", func(t *testing.T) {
 		db, _ := openTestDB(t, &Config{DisableBackgroundFlush: true})
 		fill(t, db)
-		ro := db.sess().BeginView()
+		ro := must(db.sess().BeginView())
 		defer ro.Close()
 		inTime, err := within(ro, db.doFlush)
 		if err != nil {
@@ -74,7 +74,7 @@ func TestIdleFlusherLeavesViewsAlone(t *testing.T) {
 		if err := db.doFlush(); err != nil { // publishes the root
 			t.Fatalf("doFlush: %v", err)
 		}
-		ro := db.sess().BeginView()
+		ro := must(db.sess().BeginView())
 		defer ro.Close()
 		inTime, err := within(ro, db.doFlush)
 		if err != nil {
@@ -110,7 +110,7 @@ func TestIdleFlusherLeavesViewsAlone(t *testing.T) {
 			}},
 		}
 		for _, op := range ops {
-			ro := db.sess().BeginView()
+			ro := must(db.sess().BeginView())
 			time.Sleep(50 * time.Millisecond) // some ticks
 			inTime, err := within(ro, op.f)
 			ro.Close()

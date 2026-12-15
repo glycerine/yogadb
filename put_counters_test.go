@@ -68,7 +68,7 @@ func TestPutDoesNoFlexSpaceReadsForKeyCounters(t *testing.T) {
 		}
 	}
 	want := int64(len(keys) - deletes)
-	if got := db.sess().LenExact(); got != want {
+	if got := must(db.sess().LenExact()); got != want {
 		t.Fatalf("Len() = %d, want %d", got, want)
 	}
 }
@@ -100,10 +100,10 @@ func bruteCounts(db *FlexDB) (live, big, small int64) {
 func checkCounts(t *testing.T, db *FlexDB, when string) {
 	t.Helper()
 	live, big, small := bruteCounts(db)
-	if got := db.sess().LenExact(); got != live {
+	if got := must(db.sess().LenExact()); got != live {
 		t.Fatalf("%s: Len()=%d, brute=%d", when, got, live)
 	}
-	gb, gs := db.sess().LenBigSmallExact()
+	gb, gs := must2(db.sess().LenBigSmallExact())
 	if gb != big || gs != small {
 		t.Fatalf("%s: LenBigSmall()=(%d,%d), brute=(%d,%d)", when, gb, gs, big, small)
 	}
@@ -113,7 +113,7 @@ func checkCounts(t *testing.T, db *FlexDB, when string) {
 		}
 		return nil
 	})
-	if m := db.sess().MetricsSinceOpen(); m.LiveKeyCount != live {
+	if m := must(db.sess().MetricsSinceOpen()); m.LiveKeyCount != live {
 		t.Fatalf("%s: SessionMetrics LiveKeyCount=%d, brute=%d", when, m.LiveKeyCount, live)
 	}
 }
@@ -178,7 +178,7 @@ func TestKeyCountersExactAcrossTransitions(t *testing.T) {
 	checkCounts(t, db, "after second sync")
 
 	// A rolled-back write transaction must leave counters unchanged.
-	before := db.sess().LenExact()
+	before := must(db.sess().LenExact())
 	errRollback := errors.New("rollback")
 	err = db.sess().Update(func(tx *WriteTx) error {
 		for i := 1; i < n; i += 7 {
@@ -196,7 +196,7 @@ func TestKeyCountersExactAcrossTransitions(t *testing.T) {
 	if !errors.Is(err, errRollback) {
 		t.Fatalf("Update err = %v", err)
 	}
-	if got := db.sess().LenExact(); got != before {
+	if got := must(db.sess().LenExact()); got != before {
 		t.Fatalf("after rollback Len()=%d, want %d", got, before)
 	}
 	checkCounts(t, db, "after rollback")
@@ -239,7 +239,7 @@ func TestKeyCountersConcurrentReaders(t *testing.T) {
 					return
 				default:
 				}
-				if got := db.sess().LenExact(); got != n {
+				if got := must(db.sess().LenExact()); got != n {
 					t.Errorf("Len()=%d, want %d", got, n)
 					return
 				}
@@ -327,7 +327,7 @@ func TestFlushAppliesDeferredCountsWithoutLookupPass(t *testing.T) {
 	}
 	testHookPendingLookup = nil
 	checkCounts(t, db, "after flush")
-	if got, want := db.sess().LenExact(), int64(len(keys)-150-1); got != want {
+	if got, want := must(db.sess().LenExact()), int64(len(keys)-150-1); got != want {
 		t.Fatalf("Len() = %d, want %d", got, want)
 	}
 }

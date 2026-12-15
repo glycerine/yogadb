@@ -49,7 +49,7 @@ func TestAfterBulkLoadParityWithNormalLoad(t *testing.T) {
 		if !db.mt.empty.Load() || db.mt.bulk.count != 0 {
 			t.Fatalf("%s: bulk state not cleared after AllowReads", label)
 		}
-		r.liveAfterLoad = db.sess().MetricsSinceOpen().KVBlocksTotalLiveBytes
+		r.liveAfterLoad = must(db.sess().MetricsSinceOpen()).KVBlocksTotalLiveBytes
 		t.Logf("%s load %v", label, time.Since(t0))
 
 		t0 = time.Now()
@@ -87,7 +87,7 @@ func TestAfterBulkLoadParityWithNormalLoad(t *testing.T) {
 			})
 			return nil
 		})
-		m := db.sess().MetricsSinceOpen()
+		m := must(db.sess().MetricsSinceOpen())
 		r.liveEnd = m.KVBlocksTotalLiveBytes
 		r.ffEnd = db.ff.Size()
 		t.Logf("%s liveAfterLoad=%d liveEnd=%d ffEnd=%d count=%d", label, r.liveAfterLoad, r.liveEnd, r.ffEnd, r.count)

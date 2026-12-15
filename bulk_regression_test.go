@@ -36,7 +36,7 @@ func TestPostBulkDisjointWritesSyncDoesNotCorruptIntervals(t *testing.T) {
 	allkeys := append([][]byte{}, keys...)
 	allkeys = append(allkeys, keys2...)
 	slices.SortFunc(allkeys, bytes.Compare)
-	if got, want := db.sess().LenExact(), int64(len(allkeys)); got != want {
+	if got, want := must(db.sess().LenExact()), int64(len(allkeys)); got != want {
 		t.Fatalf("Len() = %d, want %d", got, want)
 	}
 

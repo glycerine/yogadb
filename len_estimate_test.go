@@ -21,7 +21,7 @@ func TestLenEstimate(t *testing.T) {
 	}
 	check := func(what string, exactWant int64, estWant int64) {
 		t.Helper()
-		if got := db.sess().LenExact(); got != exactWant {
+		if got := must(db.sess().LenExact()); got != exactWant {
 			t.Fatalf("%s: exact %d, want %d", what, got, exactWant)
 		}
 		est := db.sess().LenApprox()
@@ -50,7 +50,7 @@ func TestLenEstimate(t *testing.T) {
 	check("deletes flushed", 90, 90)
 
 	// Len inside a View answers now, not at the snapshot, as before.
-	ro := db.sess().BeginView()
+	ro := must(db.sess().BeginView())
 	_, err := db.sess().Put(key(500), []byte("v"), 0)
 	panicOn(err)
 	if got := ro.LenApprox(); got != 91 {

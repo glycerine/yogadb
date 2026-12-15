@@ -40,7 +40,7 @@ func TestViewOpensWhileWritersWait(t *testing.T) {
 			return err
 		}},
 		{"LenExact", func(db *FlexDB) error {
-			db.sess().LenExact()
+			must(db.sess().LenExact())
 			return nil
 		}},
 	}

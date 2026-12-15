@@ -246,7 +246,7 @@ func TestWriteTxClearTrueResetsRollbackBaselineAndContinues(t *testing.T) {
 	mustMiss(t, db, "a")
 	mustMiss(t, db, "b")
 	mustMiss(t, db, "after-clear")
-	if got := db.sess().LenExact(); got != 0 {
+	if got := must(db.sess().LenExact()); got != 0 {
 		t.Fatalf("Len after rollback from post-Clear(true) tx = %d, want 0", got)
 	}
 }
@@ -289,7 +289,7 @@ func TestWriteTxDeleteRangeAllGoneResetsRollbackBaselineAndContinues(t *testing.
 	mustMiss(t, db, "b")
 	mustMiss(t, db, "c")
 	mustGet(t, db, "after-delete-range", "x")
-	if got := db.sess().LenExact(); got != 1 {
+	if got := must(db.sess().LenExact()); got != 1 {
 		t.Fatalf("Len after committed post-DeleteRange tx = %d, want 1", got)
 	}
 }

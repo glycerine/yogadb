@@ -144,7 +144,7 @@ func writeTxRangeDeleteBelowFrozen(t *testing.T, byView bool,
 	L := &db.topMutRW
 	var ro *ReadOnlyTx
 	if byView {
-		ro = db.sess().BeginView()
+		ro = must(db.sess().BeginView())
 	} else {
 		L.viewGate.Lock()
 	}
@@ -277,7 +277,7 @@ func writeTxRangeDeleteBelowFrozen(t *testing.T, byView bool,
 				})
 				return
 			})
-		if got := db.sess().LenExact(); got != int64(len(want)) {
+		if got := must(db.sess().LenExact()); got != int64(len(want)) {
 			t.Fatalf("%s: LenExact=%d, want %d", what, got, len(want))
 		}
 	}

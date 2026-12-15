@@ -177,7 +177,7 @@ func TestUpdateBeginDoesNotWaitForView(t *testing.T) {
 		t.Fatal("BeginUpdate never reached the hook")
 	}
 	// Meanwhile a View opens, and a writer writes.
-	ro := db.sess().BeginView()
+	ro := must(db.sess().BeginView())
 	closed := false
 	closeView := func() {
 		if !closed {
@@ -244,7 +244,7 @@ func TestSyncDoesNotWaitForLaterView(t *testing.T) {
 	}
 	// After the rotation: this View reads the frozen memtable or what is
 	// installed of it, and the install does not wait for it.
-	ro := db.sess().BeginView()
+	ro := must(db.sess().BeginView())
 	closed := false
 	closeView := func() {
 		if !closed {
@@ -305,7 +305,7 @@ func TestSyncSwapDoesNotWaitForView(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("Sync never reached the hook")
 	}
-	ro := db.sess().BeginView()
+	ro := must(db.sess().BeginView())
 	close(release)
 	select {
 	case err := <-synced:
@@ -322,7 +322,7 @@ func TestSyncSwapDoesNotWaitForView(t *testing.T) {
 	db.mvcc.flushGrace()
 
 	// A View opens, and stays. The next Sync swaps the spare in.
-	ro = db.sess().BeginView()
+	ro = must(db.sess().BeginView())
 	closed := false
 	closeView := func() {
 		if !closed {
@@ -416,7 +416,7 @@ func TestSyncDoesNotWaitForLaterRotation(t *testing.T) {
 			panicOn(db.doFlush())
 			// A View opens, a writer writes, and the flusher rotates
 			// that: its install waits for the View.
-			ro = db.sess().BeginView()
+			ro = must(db.sess().BeginView())
 			_, err := db.sess().Put("b", []byte("2"), 0)
 			panicOn(err)
 			go func() { flushed <- db.doFlush() }()

@@ -1,5 +1,10 @@
 package yogadb
 
+import (
+	"errors"
+	"fmt"
+)
+
 // SessionPerGoro is one goroutine's handle on the database. Every read,
 // write, transaction and maintenance call is a method on it. Make one
 // with FlexDB.NewSessionPerGoro.
@@ -15,19 +20,160 @@ package yogadb
 //
 // Inside a transaction, do not wait for another goroutine's database
 // call either: that goroutine may be waiting for your transaction to end.
+//
+// What a session allows while it holds something (SESSIONS.md, 4.1):
+//
+//   - A View open (View, BeginView): reads, ordered Finds, nested Views,
+//     Put, Delete, Merge and Batch.Commit. A call that would wait for
+//     the View to close returns ErrNestedTx: Update, BeginUpdate, Sync,
+//     CommitGetMetrics, MetricsSinceOpen, CheckIntegrity, DeleteRange,
+//     Clear, the vacuums, the snapshot calls, MergeFrom, and a write that
+//     needs the whole database (one made while a snapshot is active).
+//   - A WriteTx open (Update, BeginUpdate): the session's calls go to the
+//     WriteTx, as on a database connection with an open transaction:
+//     its reads see the transaction's writes, its writes are part of it.
+//     View and BeginView give a read-only face of the WriteTx. Update,
+//     BeginUpdate, Batch commits, Sync, the metrics, CheckIntegrity, the
+//     vacuums, the snapshot calls and MergeFrom return ErrNestedTx.
+//   - Inside a Merge callback: every call returns ErrNestedTx. The
+//     callback is a function of the old value.
 type SessionPerGoro struct {
 	db *FlexDB
+	// views is the number of Views this session has open: View,
+	// BeginView, and ordered Finds under way. Views backed by a WriteTx
+	// are not counted.
+	views int32
+	// wtx is the WriteTx this session has open, if any. tx() clears it
+	// once it is done.
+	wtx *WriteTx
+	// inMerge is set while a Merge callback of this session runs.
+	inMerge int32
+	closed  bool
+	// dbg is set when SessionDebug was on at NewSessionPerGoro.
+	dbg *sessionDebug
 }
+
+// ErrNestedTx is returned by a call that would wait for its own
+// session's open View, WriteTx or Merge callback, and so for ever. It is
+// wrapped with what was called and what was open.
+var ErrNestedTx = errors.New("yogadb: call would wait for this session's own open transaction")
+
+// ErrTxClosed is returned by a call on a View (ReadOnlyTx), or a value
+// found through one, after the View has ended.
+var ErrTxClosed = errors.New("yogadb: transaction is closed")
+
+// ErrClosed is returned by a call on a closed session, or on a session of
+// a closed database.
+var ErrClosed = errors.New("yogadb: database or session is closed")
 
 // NewSessionPerGoro returns a new session for the calling goroutine. It
 // is cheap. Give each goroutine its own (see SessionPerGoro).
 func (db *FlexDB) NewSessionPerGoro() *SessionPerGoro {
-	return &SessionPerGoro{db: db}
+	s := &SessionPerGoro{db: db}
+	if SessionDebug {
+		s.dbg = newSessionDebug(s)
+	}
+	return s
 }
 
-// Close ends the session.
+// Close ends the session: later calls return ErrClosed. It returns an
+// error, and closes nothing, if the session still has a View or a
+// WriteTx open. Closing a closed session returns nil.
 func (s *SessionPerGoro) Close() error {
+	if s.closed {
+		return nil
+	}
+	s.checkOwner()
+	if h := s.holding(); h != "" {
+		return fmt.Errorf("yogadb: SessionPerGoro.Close with %s still open%s", h, s.openedAt())
+	}
+	s.closed = true
+	s.dbg.unregister()
 	return nil
+}
+
+// tx is the session's open WriteTx, or nil.
+func (s *SessionPerGoro) tx() *WriteTx {
+	if s.wtx != nil && s.wtx.done {
+		s.wtx = nil
+	}
+	return s.wtx
+}
+
+// holding names what the session has open, or is "" if nothing.
+func (s *SessionPerGoro) holding() string {
+	switch {
+	case s.inMerge > 0:
+		return "a Merge callback"
+	case s.tx() != nil:
+		return "a WriteTx"
+	case s.views > 0:
+		return "a View"
+	}
+	return ""
+}
+
+// ready returns ErrClosed if the session or its database is closed.
+func (s *SessionPerGoro) ready() error {
+	s.checkOwner()
+	if s.closed || s.db.closedA.Load() {
+		return ErrClosed
+	}
+	return nil
+}
+
+// nested is the ErrNestedTx for op, called while the session holds
+// something.
+func (s *SessionPerGoro) nested(op string) error {
+	if h := s.holding(); h != "" {
+		return fmt.Errorf("%w: %s inside %s%s", ErrNestedTx, op, h, s.openedAt())
+	}
+	return fmt.Errorf("%w: %s inside %s", ErrNestedTx, op, s.dbg.othersHolding())
+}
+
+// refuse is for a call that waits for Views or for writers: it returns
+// ErrClosed or ErrNestedTx, or nil if the session holds nothing.
+func (s *SessionPerGoro) refuse(op string) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	if s.holding() != "" || s.dbg.othersHolding() != "" {
+		return s.nested(op)
+	}
+	return nil
+}
+
+// mayWaitForViews is called where a write decides it needs the whole
+// database, just before it waits for every View to close. s may be nil
+// (an internal caller, which never holds a View).
+func (s *SessionPerGoro) mayWaitForViews(op string) error {
+	if s == nil {
+		return nil
+	}
+	if s.holding() != "" || s.dbg.othersHolding() != "" {
+		return s.nested(op)
+	}
+	return nil
+}
+
+// inMergeErr returns ErrClosed, or ErrNestedTx inside a Merge callback.
+func (s *SessionPerGoro) inMergeErr(op string) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	if s.inMerge > 0 {
+		return s.nested(op)
+	}
+	return nil
+}
+
+// mergeFn wraps a Merge callback so the session knows it is inside one.
+func (s *SessionPerGoro) mergeFn(fn func(oldVal []byte, exists bool, oldVtyp uint64) (newVal []byte, write bool, doDelete bool, newVtyp uint64)) func(oldVal []byte, exists bool, oldVtyp uint64) (newVal []byte, write bool, doDelete bool, newVtyp uint64) {
+	return func(oldVal []byte, exists bool, oldVtyp uint64) ([]byte, bool, bool, uint64) {
+		s.inMerge++
+		defer func() { s.inMerge-- }()
+		return fn(oldVal, exists, oldVtyp)
+	}
 }
 
 // Get retrieves the value for key. Returns nil, false if not found.
@@ -36,6 +182,12 @@ func (s *SessionPerGoro) Close() error {
 // immediately. This is tested at, for example, gc_test.go
 // Test_GC1K_write_1k_keys_with_large_values.
 func (s *SessionPerGoro) Get(key string) (value []byte, found bool, vtyp uint64, hlc HLC, err error) {
+	if err = s.inMergeErr("Get"); err != nil {
+		return
+	}
+	if tx := s.tx(); tx != nil {
+		return tx.Get(key)
+	}
 	return s.db.get(key)
 }
 
@@ -44,6 +196,12 @@ func (s *SessionPerGoro) Get(key string) (value []byte, found bool, vtyp uint64,
 // then db.FetchLarge(kv) will return the large value.
 // GetKV is equivalent to db.Find(Exact, key).
 func (s *SessionPerGoro) GetKV(key string) (kv *KVcloser, err error) {
+	if err = s.inMergeErr("GetKV"); err != nil {
+		return
+	}
+	if tx := s.tx(); tx != nil {
+		return tx.GetKV(key)
+	}
 	return s.db.getKV(key)
 }
 
@@ -117,7 +275,13 @@ func (s *SessionPerGoro) GetKV(key string) (kv *KVcloser, err error) {
 // However it is always fine to do the Close() even then, as
 // kvc.Close() is a no-op if kvc is nil.
 func (s *SessionPerGoro) Find(smod SearchModifier, key string) (kvc *KVcloser, exact bool, err error) {
-	return s.db.find(smod, key)
+	if err = s.inMergeErr("Find"); err != nil {
+		return
+	}
+	if tx := s.tx(); tx != nil {
+		return tx.Find(smod, key)
+	}
+	return s.db.find(s, smod, key)
 }
 
 // FetchLarge retrieves the value bytes for a KV whose value
@@ -127,6 +291,12 @@ func (s *SessionPerGoro) Find(smod SearchModifier, key string) (kvc *KVcloser, e
 //
 // Goroutine safe. Acquires the read lock internally.
 func (s *SessionPerGoro) FetchLarge(kv *KV) (val []byte, vtyp uint64, hlc HLC, err error) {
+	if err = s.inMergeErr("FetchLarge"); err != nil {
+		return
+	}
+	if tx := s.tx(); tx != nil {
+		return tx.FetchLarge(kv)
+	}
 	return s.db.fetchLarge(kv, true)
 }
 
@@ -138,6 +308,10 @@ func (s *SessionPerGoro) FetchLarge(kv *KV) (val []byte, vtyp uint64, hlc HLC, e
 // O(1): it reads the counters with no lock, so it never waits for a
 // writer. LenExact gives the exact count. Goroutine safe.
 func (s *SessionPerGoro) LenApprox() int64 {
+	s.checkOwner()
+	if tx := s.tx(); tx != nil {
+		return tx.LenApprox()
+	}
 	return s.db.lenApprox()
 }
 
@@ -147,6 +321,10 @@ func (s *SessionPerGoro) LenApprox() int64 {
 // small: keys whose values are stored inline.
 // O(1), with no lock. Goroutine safe.
 func (s *SessionPerGoro) LenApproxBigSmall() (big int64, small int64) {
+	s.checkOwner()
+	if tx := s.tx(); tx != nil {
+		return tx.LenApproxBigSmall()
+	}
 	return s.db.lenApproxBigSmall()
 }
 
@@ -156,14 +334,28 @@ func (s *SessionPerGoro) LenApproxBigSmall() (big int64, small int64) {
 // an open WriteTx), and writers wait for it; the corrections may need
 // lookups in the lower layer. LenApprox estimates with no wait.
 // Goroutine safe.
-func (s *SessionPerGoro) LenExact() int64 {
-	return s.db.lenExact()
+func (s *SessionPerGoro) LenExact() (int64, error) {
+	if err := s.inMergeErr("LenExact"); err != nil {
+		return 0, err
+	}
+	if tx := s.tx(); tx != nil {
+		return tx.LenExact(), nil
+	}
+	return s.db.lenExact(), nil
 }
 
 // LenBigSmallExact returns LenExact's count partitioned by storage
 // location (see LenApproxBigSmall). Goroutine safe.
-func (s *SessionPerGoro) LenBigSmallExact() (big int64, small int64) {
-	return s.db.lenBigSmallExact()
+func (s *SessionPerGoro) LenBigSmallExact() (big int64, small int64, err error) {
+	if err = s.inMergeErr("LenBigSmallExact"); err != nil {
+		return
+	}
+	if tx := s.tx(); tx != nil {
+		big, small = tx.LenBigSmallExact()
+		return
+	}
+	big, small = s.db.lenBigSmallExact()
+	return
 }
 
 // Put writes key -> value. len(value) == 0 is fine, if desired.
@@ -184,12 +376,24 @@ func (s *SessionPerGoro) LenBigSmallExact() (big int64, small int64) {
 // Put requires AllowReads. Before AllowReads, load data through Batch.Set,
 // Batch.SetBytes, and Batch.Delete only.
 func (s *SessionPerGoro) Put(key string, value []byte, vtyp uint64) (hlc HLC, err error) {
-	return s.db.put(key, value, vtyp)
+	if err = s.inMergeErr("Put"); err != nil {
+		return
+	}
+	if tx := s.tx(); tx != nil {
+		return tx.Put(key, value, vtyp)
+	}
+	return s.db.put(s, key, value, vtyp)
 }
 
 // Delete removes key from the store. Delete requires AllowReads.
 func (s *SessionPerGoro) Delete(key string) error {
-	return s.db.delete(key)
+	if err := s.inMergeErr("Delete"); err != nil {
+		return err
+	}
+	if tx := s.tx(); tx != nil {
+		return tx.Delete(key)
+	}
+	return s.db.delete(s, key)
 }
 
 // Merge performs an atomic read-modify-write on key. fn is always
@@ -218,7 +422,13 @@ func (s *SessionPerGoro) Delete(key string) error {
 //
 // Merge requires AllowReads.
 func (s *SessionPerGoro) Merge(key string, fn func(oldVal []byte, exists bool, oldVtyp uint64) (newVal []byte, write bool, doDelete bool, newVtyp uint64)) (err error) {
-	return s.db.merge(key, fn)
+	if err = s.inMergeErr("Merge"); err != nil {
+		return
+	}
+	if tx := s.tx(); tx != nil {
+		return tx.Merge(key, fn)
+	}
+	return s.db.merge(s, key, s.mergeFn(fn))
 }
 
 // NewBatch returns an empty new Batch.
@@ -231,7 +441,10 @@ func (s *SessionPerGoro) Merge(key string, fn func(oldVal []byte, exists bool, o
 // the existing database when AllowReads or Sync is called. The general-purpose
 // DB/transaction write APIs require AllowReads first.
 func (s *SessionPerGoro) NewBatch() (b *Batch) {
-	return s.db.newBatch()
+	s.checkOwner()
+	b = s.db.newBatch()
+	b.ses = s
+	return b
 }
 
 // View runs fn inside a read-only transaction. The read lock
@@ -254,12 +467,41 @@ func (s *SessionPerGoro) NewBatch() (b *Batch) {
 //
 // Do NOT call db.Get inside fn - use roDB methods instead (deadlock).
 func (s *SessionPerGoro) View(fn func(ro *ReadOnlyTx) error) (err error) {
-	return s.db.view(fn)
+	if err = s.inMergeErr("View"); err != nil {
+		return
+	}
+	if tx := s.tx(); tx != nil {
+		ro := tx.backedView()
+		ro.managed = true
+		defer func() { ro.done = true }()
+		defer recoverIterIOErr(&err)
+		return fn(ro)
+	}
+	s.views++
+	s.dbg.opened("View")
+	defer func() {
+		s.views--
+		s.dbg.closed("View")
+	}()
+	return s.db.view(s, fn)
 }
 
 // BeginView is FlexDB.BeginView.
-func (s *SessionPerGoro) BeginView() *ReadOnlyTx {
-	return s.db.beginView()
+func (s *SessionPerGoro) BeginView() (*ReadOnlyTx, error) {
+	if err := s.inMergeErr("BeginView"); err != nil {
+		return nil, err
+	}
+	if tx := s.tx(); tx != nil {
+		return tx.backedView(), nil
+	}
+	ro, err := s.db.beginView(s)
+	if err != nil {
+		return nil, err
+	}
+	ro.counted = true
+	s.views++
+	s.dbg.opened("BeginView")
+	return ro, nil
 }
 
 // Update runs fn inside an exclusive write transaction. The write lock
@@ -298,18 +540,43 @@ func (s *SessionPerGoro) BeginView() *ReadOnlyTx {
 // View's fn, for that View too, and it never returns
 // (formal/tla/ViewGate_Known_txexclusive.cfg).
 func (s *SessionPerGoro) Update(fn func(rw *WriteTx) error) (err error) {
-	return s.db.update(fn)
+	if err := s.refuse("Update"); err != nil {
+		return err
+	}
+	return s.db.update(func(rw *WriteTx) error {
+		rw.ses = s
+		s.wtx = rw
+		s.dbg.opened("Update")
+		defer func() {
+			s.wtx = nil
+			s.dbg.closed("Update")
+		}()
+		return fn(rw)
+	})
 }
 
 // BeginUpdate is FlexDB.BeginUpdate.
 func (s *SessionPerGoro) BeginUpdate() (*WriteTx, error) {
-	return s.db.beginUpdate()
+	if err := s.refuse("BeginUpdate"); err != nil {
+		return nil, err
+	}
+	tx, err := s.db.beginUpdate()
+	if err != nil {
+		return nil, err
+	}
+	tx.ses = s
+	s.wtx = tx
+	s.dbg.opened("BeginUpdate")
+	return tx, nil
 }
 
 // Sync flushes all in-memory data in the active memtable to
 // disk in FLEXSPACE.KV128.BLOCKS and fsyncs it.
 // Users must call Sync after Puts for them to be durable.
 func (s *SessionPerGoro) Sync() (err error) {
+	if err := s.refuse("Sync"); err != nil {
+		return err
+	}
 	return s.db.sync()
 }
 
@@ -343,6 +610,15 @@ func (s *SessionPerGoro) Sync() (err error) {
 //
 // DeleteRange requires AllowReads.
 func (s *SessionPerGoro) DeleteRange(includeLarge bool, begKey, endKey string, begInclusive, endInclusive bool) (n int64, allGone bool, err error) {
+	if err = s.inMergeErr("DeleteRange"); err != nil {
+		return
+	}
+	if tx := s.tx(); tx != nil {
+		return tx.DeleteRange(includeLarge, begKey, endKey, begInclusive, endInclusive)
+	}
+	if err = s.refuse("DeleteRange"); err != nil {
+		return
+	}
 	return s.db.deleteRange(includeLarge, begKey, endKey, begInclusive, endInclusive)
 }
 
@@ -362,6 +638,15 @@ func (s *SessionPerGoro) DeleteRange(includeLarge bool, begKey, endKey string, b
 //
 // Clear requires AllowReads.
 func (s *SessionPerGoro) Clear(includeLarge bool) (allGone bool, err error) {
+	if err = s.inMergeErr("Clear"); err != nil {
+		return
+	}
+	if tx := s.tx(); tx != nil {
+		return tx.Clear(includeLarge)
+	}
+	if err = s.refuse("Clear"); err != nil {
+		return
+	}
 	return s.db.clear(includeLarge)
 }
 
@@ -375,6 +660,9 @@ func (s *SessionPerGoro) Clear(includeLarge bool) (allGone bool, err error) {
 //
 // VacuumVLOG requires AllowReads.
 func (s *SessionPerGoro) VacuumVLOG() (*VacuumVLOGStats, error) {
+	if err := s.refuse("VacuumVLOG"); err != nil {
+		return nil, err
+	}
 	return s.db.vacuumVLOG()
 }
 
@@ -404,6 +692,9 @@ func (s *SessionPerGoro) VacuumVLOG() (*VacuumVLOGStats, error) {
 // TestFlexDB_VacuumKV_WithDeletes - deletes half of 100 keys, vacuums, verifies correct keys survive
 // .
 func (s *SessionPerGoro) VacuumKV() (*VacuumKVStats, error) {
+	if err := s.refuse("VacuumKV"); err != nil {
+		return nil, err
+	}
 	return s.db.vacuumKV()
 }
 
@@ -423,25 +714,37 @@ func (s *SessionPerGoro) VacuumKV() (*VacuumKVStats, error) {
 //     its hdrCRC, valCRC (stored bytes) and rawCRC (decoded value)
 //
 // Returns nil if no errors found.
-func (s *SessionPerGoro) CheckIntegrity() []IntegrityError {
-	return s.db.checkIntegrity()
+func (s *SessionPerGoro) CheckIntegrity() ([]IntegrityError, error) {
+	if err := s.refuse("CheckIntegrity"); err != nil {
+		return nil, err
+	}
+	return s.db.checkIntegrity(), nil
 }
 
 // BeginSnapshot returns a caller-owned inventory of files frozen at one durable
 // checkpoint. EndSnapshot releases the freeze after the caller has copied them.
 func (s *SessionPerGoro) BeginSnapshot() (info Snapshot, err error) {
+	if err = s.refuse("BeginSnapshot"); err != nil {
+		return
+	}
 	return s.db.beginDBSnapshot()
 }
 
 // EndSnapshot returns the absolute paths of the closed portable WAL segments
 // in replay order. The caller owns these files and removes them after transfer.
 func (s *SessionPerGoro) EndSnapshot() (absPaths []string, err error) {
+	if err = s.refuse("EndSnapshot"); err != nil {
+		return
+	}
 	return s.db.endDBSnapshot()
 }
 
 // InjestSnapshotWAL durably applies a complete ordered export to its copied
 // BeginSnapshot database. Inputs remain caller-owned and may be removed on return.
 func (s *SessionPerGoro) InjestSnapshotWAL(absPaths []string) (err error) {
+	if err = s.refuse("InjestSnapshotWAL"); err != nil {
+		return
+	}
 	return s.db.injestSnapshotWAL(absPaths)
 }
 
@@ -450,11 +753,17 @@ func (s *SessionPerGoro) InjestSnapshotWAL(absPaths []string) (err error) {
 // are ordinary timestamped records: a tombstone deletes another record only
 // when the tombstone wins the HLC conflict.
 func (s *SessionPerGoro) MergeFrom(src *FlexDB) (*MergeStats, error) {
+	if err := s.refuse("MergeFrom"); err != nil {
+		return nil, err
+	}
 	return s.db.mergeFrom(src)
 }
 
 // MergeFromWithOptions is MergeFrom with explicit conflict-resolution options.
 func (s *SessionPerGoro) MergeFromWithOptions(src *FlexDB, opts MergeOptions) (*MergeStats, error) {
+	if err := s.refuse("MergeFromWithOptions"); err != nil {
+		return nil, err
+	}
 	return s.db.mergeFromWithOptions(src, opts)
 }
 
@@ -464,11 +773,20 @@ func (s *SessionPerGoro) MergeFromWithOptions(src *FlexDB, opts MergeOptions) (*
 // LogicalBytesWritten uses FlexSpace's MaxLoff as an approximation of total
 // user payload stored (it includes kv128 encoding overhead of ~10-20 bytes
 // per entry; values separated to VLOG are represented by 16-byte VPtrs).
-func (s *SessionPerGoro) CumulativeMetrics() *Metrics {
-	return s.db.cumulativeMetrics()
+func (s *SessionPerGoro) CumulativeMetrics() (*Metrics, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	if s.inMerge > 0 || s.tx() != nil {
+		return nil, s.nested("CumulativeMetrics")
+	}
+	return s.db.cumulativeMetrics(), nil
 }
 
 // Metrics returns a snapshot of write-byte counters aggregated from all layers.
-func (s *SessionPerGoro) MetricsSinceOpen() *Metrics {
-	return s.db.metricsSinceOpen()
+func (s *SessionPerGoro) MetricsSinceOpen() (*Metrics, error) {
+	if err := s.refuse("MetricsSinceOpen"); err != nil {
+		return nil, err
+	}
+	return s.db.metricsSinceOpen(), nil
 }

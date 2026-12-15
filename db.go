@@ -76,7 +76,10 @@ var testHookVacuumVLOGAfterFlexSpaceSyncBeforeRename func(*FlexDB) error
 // It writes standalone MEMWAL_KV records; use Update for BEGIN/COMMIT grouped
 // crash recovery of multiple key writes.
 type Batch struct {
-	db           *FlexDB
+	db *FlexDB
+	// ses is the session that made the batch (nil for an internal
+	// caller): Commit checks it.
+	ses          *SessionPerGoro
 	puts         []KV
 	aliasKeys    []string
 	aliasSorted  bool
@@ -479,6 +482,41 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 	db := s.db
 	s.rememberSize()
 
+	// A batch that recorded an error returns it, and is emptied, before
+	// it takes any lock: it took the whole database first, so inside a
+	// View it waited for that View for ever (D-4).
+	if s.err != nil {
+		err := s.err
+		s.puts = nil
+		s.aliasKeys = nil
+		s.aliasSorted = true
+		s.aliasLastKey = ""
+		s.keyArena = nil
+		s.valueArena = nil
+		s.valueBlocks, s.valuesKept = nil, false
+		s.keyBytes, s.valueBytes = 0, 0
+		s.logicalBytes = 0
+		s.recordsNeedValidation = false
+		s.allValuesAliasKeys = true
+		s.err = nil
+		return HLCInterval{}, nil, err
+	}
+
+	if ses := s.ses; ses != nil {
+		op := "Batch.Commit"
+		if wantMetrics {
+			op = "Batch.CommitGetMetrics"
+		}
+		if err := ses.ready(); err != nil {
+			return HLCInterval{}, nil, err
+		}
+		// A batch is not part of an open WriteTx; CommitGetMetrics
+		// takes the whole database.
+		if ses.inMerge > 0 || ses.tx() != nil || (wantMetrics && ses.holding() != "") {
+			return HLCInterval{}, nil, ses.nested(op)
+		}
+	}
+
 	// A batch that needs no one but the writers held out commits with the
 	// writers stopped and readers running (MVCC.md, section 4.2): its
 	// versions carry one HLC above the watermark, which goes up to it only
@@ -489,6 +527,9 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 	}
 	x := !shared
 	if !shared {
+		if err := s.ses.mayWaitForViews("Batch.Commit needing the whole database (a snapshot or restore is active)"); err != nil {
+			return HLCInterval{}, nil, err
+		}
 		db.lockSnapshotWriter()
 	}
 
@@ -513,23 +554,6 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 			db.topMutRW.Unlock()
 		}
 	}()
-
-	if s.err != nil {
-		err := s.err
-		s.puts = nil
-		s.aliasKeys = nil
-		s.aliasSorted = true
-		s.aliasLastKey = ""
-		s.keyArena = nil
-		s.valueArena = nil
-		s.valueBlocks, s.valuesKept = nil, false
-		s.keyBytes, s.valueBytes = 0, 0
-		s.logicalBytes = 0
-		s.recordsNeedValidation = false
-		s.allValuesAliasKeys = true
-		s.err = nil
-		return HLCInterval{}, nil, err
-	}
 
 	if len(s.puts) == 0 && len(s.aliasKeys) == 0 {
 		if wantMetrics {
@@ -1022,7 +1046,7 @@ func (s *Batch) commitMaybeMetrics(doFsync bool, wantMetrics bool) (interv HLCIn
 func (s *Batch) lockShared(wantMetrics bool) (bool, uint32, error) {
 	db := s.db
 	l := &db.topMutRW
-	if wantMetrics || !db.allowReads.Load() || s.err != nil {
+	if wantMetrics || !db.allowReads.Load() {
 		return false, 0, nil
 	}
 	size := int64(0)
@@ -1606,6 +1630,9 @@ type FlexDB struct {
 
 	mergeOrder                    uint64
 	closed                        bool // idempotent Close.
+	// closedA is set as Close begins: sessions refuse new calls with
+	// ErrClosed from then on.
+	closedA atomic.Bool
 	directoryLock                 io.Closer
 	snapshotLifetime              sync.Mutex // serializes Close with an End building outside topMutRW
 	snap                          *activeSnapshot
@@ -2366,6 +2393,8 @@ func (db *FlexDB) resetFsyncMetricsAfterStartup() {
 
 // Close syncs and shuts down the FlexDB.
 func (db *FlexDB) Close() *Metrics {
+	sessionDebugCheckClose(db) // before anything changes: it may panic
+	db.closedA.Store(true)
 	db.snapshotLifetime.Lock()
 	defer db.snapshotLifetime.Unlock()
 
@@ -4363,7 +4392,7 @@ func recoverIterIOErr(errp *error) {
 }
 
 // put is the body of SessionPerGoro.Put.
-func (db *FlexDB) put(key string, value []byte, vtyp uint64) (hlc HLC, err error) {
+func (db *FlexDB) put(s *SessionPerGoro, key string, value []byte, vtyp uint64) (hlc HLC, err error) {
 	db.requireReadsAllowed()
 	var ahead valueAhead
 	if len(value) > vlogInlineThreshold && !db.sharedWritesOff.Load() {
@@ -4382,6 +4411,9 @@ func (db *FlexDB) put(key string, value []byte, vtyp uint64) (hlc HLC, err error
 			err = db.makeWalRoom()
 		}
 		return hlc, err
+	}
+	if err := s.mayWaitForViews("Put needing the whole database (a snapshot or restore is active)"); err != nil {
+		return 0, err
 	}
 	db.lockSnapshotWriter()
 	autoVacuumHandoff := false
@@ -4620,7 +4652,7 @@ func findBuildKV(it *Iter) *KV {
 }
 
 // find is the body of SessionPerGoro.Find.
-func (db *FlexDB) find(smod SearchModifier, key string) (kvc *KVcloser, exact bool, err error) {
+func (db *FlexDB) find(s *SessionPerGoro, smod SearchModifier, key string) (kvc *KVcloser, exact bool, err error) {
 	db.requireReadsAllowed()
 	if smod&^(LAZY|SKIP_VALUES) == Exact {
 		// A point read, like Get: with no lock if it can.
@@ -4641,7 +4673,14 @@ func (db *FlexDB) find(smod SearchModifier, key string) (kvc *KVcloser, exact bo
 	// An ordered search is a View's (MVCC.md, section 8.1): it reads at a
 	// snapshot with no read stripe, the writers and the flusher running.
 	defer recoverIterIOErr(&err)
-	tx := db.beginView()
+	tx, err := db.beginView(s)
+	if err != nil {
+		return nil, false, err
+	}
+	if s != nil {
+		s.views++ // a View of the session's while it lasts
+		defer func() { s.views-- }()
+	}
 	defer tx.Close()
 	kvc, exact, err = tx.Find(smod, key)
 	if kvc != nil {
@@ -4729,6 +4768,9 @@ type KVcloser struct {
 	db        *FlexDB
 	lockHeld  bool
 	x         bool // true iff lockHeld is a topMutRW write lock.
+	// owner is the transaction whose lock lockHeld refers to: Fetch
+	// after it ended returns ErrTxClosed (D-30).
+	owner *txBase
 }
 
 // Close must be called when done with the non-nil *KVcloser
@@ -4792,6 +4834,12 @@ func (s *KVcloser) Fetch() error {
 	var val []byte
 
 	var err error
+	if s.lockHeld && s.owner != nil {
+		s.owner.ses.checkOwner()
+		if s.owner.done {
+			return ErrTxClosed
+		}
+	}
 	if s.lockHeld {
 		// The vtyp is s's own (below): only the value is read, with no
 		// lookup in the memtables (which a View, holding no read
@@ -4858,7 +4906,7 @@ func (db *FlexDB) findBuildKVZeroCopy(key string) (*KVcloser, error) {
 
 // getKV is the body of SessionPerGoro.GetKV.
 func (db *FlexDB) getKV(key string) (kv *KVcloser, err error) {
-	kv, _, err = db.find(Exact, key)
+	kv, _, err = db.find(nil, Exact, key)
 	return
 }
 
@@ -5154,7 +5202,7 @@ func (db *FlexDB) someLockHeldGet(key string, x bool) (val []byte, found bool, v
 }
 
 // delete is the body of SessionPerGoro.Delete.
-func (db *FlexDB) delete(key string) error {
+func (db *FlexDB) delete(s *SessionPerGoro, key string) error {
 	db.requireReadsAllowed()
 	if w, ok, err := db.beginWrite(); err != nil {
 		return err
@@ -5167,6 +5215,9 @@ func (db *FlexDB) delete(key string) error {
 		if spilled && err == nil {
 			err = db.makeWalRoom()
 		}
+		return err
+	}
+	if err := s.mayWaitForViews("Delete needing the whole database (a snapshot or restore is active)"); err != nil {
 		return err
 	}
 	db.lockSnapshotWriter()
@@ -5882,17 +5933,26 @@ func deleteRangeDedup(kvs []KV) []KV {
 }
 
 // merge is the body of SessionPerGoro.Merge.
-func (db *FlexDB) merge(key string, fn func(oldVal []byte, exists bool, oldVtyp uint64) (newVal []byte, write bool, doDelete bool, newVtyp uint64)) (err error) {
+func (db *FlexDB) merge(s *SessionPerGoro, key string, fn func(oldVal []byte, exists bool, oldVtyp uint64) (newVal []byte, write bool, doDelete bool, newVtyp uint64)) (err error) {
 	db.requireReadsAllowed()
 	if w, ok, err := db.beginWrite(); err != nil {
 		return err
 	} else if ok {
-		h, spilled, err := db.sharedMerge(w, key, fn)
-		db.endWrite(w, h)
+		var h HLC
+		var spilled bool
+		func() {
+			// Deferred, so a callback that panics, and is recovered
+			// by the caller, does not keep the write stripe (D-7).
+			defer func() { db.endWrite(w, h) }()
+			h, spilled, err = db.sharedMerge(w, key, fn)
+		}()
 		db.maybeKickAutoVacuum()
 		if spilled && err == nil {
 			err = db.makeWalRoom()
 		}
+		return err
+	}
+	if err := s.mayWaitForViews("Merge needing the whole database (a snapshot or restore is active)"); err != nil {
 		return err
 	}
 	db.lockSnapshotWriter()

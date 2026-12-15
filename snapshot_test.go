@@ -212,7 +212,7 @@ func TestSnapshotResetRangeAndMerge(t *testing.T) {
 	if _, e = src.sess().VacuumVLOG(); !errors.Is(e, ErrSnapshotActive) {
 		t.Fatal(e)
 	}
-	if issues := src.sess().CheckIntegrity(); len(issues) > 0 {
+	if issues := must(src.sess().CheckIntegrity()); len(issues) > 0 {
 		t.Fatal(issues)
 	}
 	lazy, _, e := src.sess().Find(Exact|LAZY_LARGE, "d")
@@ -234,7 +234,7 @@ func TestSnapshotResetRangeAndMerge(t *testing.T) {
 	snapRequire(t, tx.Rollback())
 	snapAssert(t, src, "a", nil, 0, 0)
 	snapAssert(t, src, "abort", nil, 0, 0)
-	if issues := src.sess().CheckIntegrity(); len(issues) > 0 {
+	if issues := must(src.sess().CheckIntegrity()); len(issues) > 0 {
 		t.Fatal(issues)
 	}
 	final := snapPutTest(t, src, "z", large, 12)
@@ -249,8 +249,8 @@ func TestSnapshotResetRangeAndMerge(t *testing.T) {
 	snapRequire(t, recv.sess().InjestSnapshotWAL(p))
 	snapAssert(t, recv, "z", large, 12, final)
 	snapAssert(t, recv, "a", nil, 0, 0)
-	if recv.sess().LenExact() != 1 {
-		t.Fatal(recv.sess().LenExact())
+	if must(recv.sess().LenExact()) != 1 {
+		t.Fatal(must(recv.sess().LenExact()))
 	}
 }
 

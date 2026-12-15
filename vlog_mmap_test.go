@@ -46,7 +46,7 @@ func vlogMapTestCheck(t *testing.T, db *FlexDB, n, round int) {
 			t.Fatalf("Get k%06d: found=%v err=%v, wrong value=%v", i, found, err, !bytes.Equal(v, vlogMapTestValue(i, round)))
 		}
 	}
-	tx := db.sess().BeginView()
+	tx := must(db.sess().BeginView())
 	defer tx.Close()
 	it := tx.NewIter()
 	defer it.Close()

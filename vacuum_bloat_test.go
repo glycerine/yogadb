@@ -211,7 +211,7 @@ func TestVacuumThenOverwrite_DiskSizeBounded(t *testing.T) {
 		db.sess().Sync()
 		db.AllowReads()
 
-		m := db.sess().MetricsSinceOpen()
+		m := must(db.sess().MetricsSinceOpen())
 		uc := atomic.LoadInt64(&db.ff.updateCount)
 		ug := atomic.LoadInt64(&db.ff.updateGarbageBytes)
 		ic := atomic.LoadInt64(&db.ff.insertCount)
@@ -230,7 +230,7 @@ func TestVacuumThenOverwrite_DiskSizeBounded(t *testing.T) {
 				m.KVBlocksTotalLiveBytes, m.TotalFreeBytesInBlocks, m.BlocksInUse, uc, ug, ic, ib)
 		}
 
-		errs := db.sess().CheckIntegrity()
+		errs := must(db.sess().CheckIntegrity())
 		if len(errs) > 0 {
 			for _, e := range errs {
 				t.Logf("round %d integrity error: %v", r, e)

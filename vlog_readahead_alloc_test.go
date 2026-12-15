@@ -31,7 +31,7 @@ func TestShortScansDoNotAllocateReadahead(t *testing.T) {
 	panicOn(db.sess().Sync())
 	query := func() int {
 		start := rng.Intn(n - 100)
-		tx := db.sess().BeginView()
+		tx := must(db.sess().BeginView())
 		it := tx.NewIter()
 		got := 0
 		var buf []byte
