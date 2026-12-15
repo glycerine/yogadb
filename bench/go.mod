@@ -62,4 +62,4 @@ require (
 
 replace github.com/glycerine/yogadb => ..
 
-//replace github.com/snissn/gomap => /home/jaten/go/src/github.com/snissn/gomap
+//replace treedb.dev => /home/jaten/go/src/github.com/tree-db/treedb
