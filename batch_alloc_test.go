@@ -47,3 +47,22 @@ func TestBatchAlloc_BytesPerSetNearWhatItHolds(t *testing.T) {
 			n, vsz, perSet, holds, 1.25*holds)
 	}
 }
+
+// A small variation in key lengths should not leave the last key alone
+// in a new arena twice the size of the batch.
+func TestBatchKeyArenaVariableLengths(t *testing.T) {
+	db := new(FlexDB)
+	b := db.newBatch()
+	key := make([]byte, 64)
+	for i := 0; i < 128; i++ {
+		panicOn(b.SetBytes(key, nil, 0))
+	}
+	b.rememberSize()
+	b = db.newBatch()
+	for i := 0; i < 129; i++ {
+		panicOn(b.SetBytes(key, nil, 0))
+	}
+	if len(b.keyArena) != b.keyBytes {
+		t.Fatalf("last arena holds %d of %d bytes", len(b.keyArena), b.keyBytes)
+	}
+}

@@ -243,7 +243,10 @@ func (s *Batch) ensurePutsCap() {
 func (s *Batch) rememberSize() {
 	db := s.db
 	db.batchHintPuts.Store(int64(len(s.puts) + len(s.aliasKeys)))
-	db.batchHintKeyBytes.Store(int64(s.keyBytes))
+	// Leave a little slack for variable-length keys. Even one extra
+	// byte would otherwise start a double-sized block that stays live
+	// as long as the final key in the batch.
+	db.batchHintKeyBytes.Store(int64(s.keyBytes) + int64(s.keyBytes)/16)
 	db.batchHintValueBytes.Store(int64(s.valueBytes))
 }
 
@@ -6390,8 +6393,10 @@ func (db *FlexDB) treeInsertAnchor(nh *memSparseIndexTreeHandler, partition *int
 	newFce := newPartition.allocEntryForNewAnchor(newAnchor)
 
 	rightSize := fce.size - leftSize
-	newFce.kvs = make([]KV, rightCount)
-	copy(newFce.kvs, fce.kvs[leftCount:fce.count])
+	// Appends normally continue on the right. Give the left page a
+	// tight array so it won't pin the full pre-split allocation. The
+	// right can share the immutable tail until its first append.
+	newFce.kvs = fce.kvs[leftCount:fce.count:fce.count]
 	newFce.count = rightCount
 	newFce.size = rightSize
 	newFce.frag = fce.frag
@@ -6406,9 +6411,9 @@ func (db *FlexDB) treeInsertAnchor(nh *memSparseIndexTreeHandler, partition *int
 		newPartition.mu.Unlock()
 	}
 
-	// Update left fce. Its capacity is cut, so that an append in place
-	// never writes over rows an iterator's slice of the old array covers.
-	fce.kvs = fce.kvs[:leftCount:leftCount]
+	left := make([]KV, leftCount)
+	copy(left, fce.kvs[:leftCount])
+	fce.kvs = left
 	fce.count = leftCount
 	fce.size = leftSize
 	// The left view keeps the rows that moved right until the reader

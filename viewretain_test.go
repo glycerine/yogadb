@@ -21,18 +21,17 @@ func TestPublishDropsOldRows(t *testing.T) {
 		fce.kvs, fce.count = old, len(old)
 		fce.publish()
 	}()
-	for i := 0; i < 3; i++ { // later publishes, in new arrays
-		fce.kvs = make([]KV, 64+i)
-		fce.count = len(fce.kvs)
-		fce.publish()
-	}
+	// A cold interval may never get another publish after the split.
+	fce.kvs = make([]KV, 32)
+	fce.count = len(fce.kvs)
+	fce.publish()
 	for i := 0; i < 20 && !freed.Load(); i++ {
 		runtime.GC()
 		time.Sleep(10 * time.Millisecond)
 	}
 	runtime.KeepAlive(fce)
 	if !freed.Load() {
-		t.Fatalf("the first rows array is still live after newer ones were published")
+		t.Fatalf("the first rows array is still live after its replacement was published")
 	}
 }
 

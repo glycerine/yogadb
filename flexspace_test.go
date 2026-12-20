@@ -90,6 +90,20 @@ func checkContent(t *testing.T, ff *FlexSpace, want string) {
 
 // ======================== Log Entry Unit Test ========================
 
+// A deferred sync may let several more records cross the log threshold.
+func TestFlexLogGrowth(t *testing.T) {
+	ff := &FlexSpace{logBuf: make([]byte, flexLogEntrySize+1)}
+	for i := uint64(0); i < 10; i++ {
+		ff.logWrite(flexOpTreeInsert, i, i+1, i+2)
+	}
+	for i := uint64(0); i < 10; i++ {
+		op, a, b, c, ok := decodeLogEntry(ff.logBuf[i*flexLogEntrySize:])
+		if !ok || op != flexOpTreeInsert || a != i || b != i+1 || c != i+2 {
+			t.Fatalf("bad log record %d after growth", i)
+		}
+	}
+}
+
 func TestFlexspace_LogEncoding(t *testing.T) {
 	cases := []struct {
 		op     flexOp

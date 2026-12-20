@@ -548,9 +548,11 @@ func (ff *FlexSpace) logFull() bool {
 // Caller guarantees the buffer is not full.
 func (ff *FlexSpace) logWrite(op flexOp, p1, p2, p3 uint64) {
 	if int(ff.logBufSize)+flexLogEntrySize > len(ff.logBuf) {
-		// Only while a full log's sync is put off (syncLogFull), and
-		// the buffer has 8 times its cap for that: grow it all the same.
-		ff.logBuf = append(ff.logBuf, make([]byte, len(ff.logBuf))...)
+		// A record can cross the threshold, and syncLogFull can defer
+		// the sync. Allocate the extra space only when needed.
+		buf := make([]byte, max(2*len(ff.logBuf), int(ff.logBufSize)+flexLogEntrySize))
+		copy(buf, ff.logBuf[:ff.logBufSize])
+		ff.logBuf = buf
 	}
 	encodeLogEntry(ff.logBuf[ff.logBufSize:], op, p1, p2, p3)
 	ff.logBufSize += flexLogEntrySize
@@ -900,7 +902,7 @@ func openFlexSpaceMode(path string, omitRedoLog bool, fs vfs.FS, passive bool) (
 	}
 
 	// Allocate in-memory log buffer
-	ff.logBuf = make([]byte, FLEXSPACE_LOG_MEM_CAP*8)
+	ff.logBuf = make([]byte, FLEXSPACE_LOG_MEM_CAP)
 	ff.logBufSize = 0
 	ff.logTotalSize = flexLogVersionSize
 

@@ -41,6 +41,9 @@ func TestShortScansDoNotAllocateReadahead(t *testing.T) {
 			buf = v
 			got++
 		}
+		if it.sc != nil || it.sc2 != nil {
+			t.Fatal("sequential scan allocated scatter buffers")
+		}
 		it.Close()
 		tx.Close()
 		return got

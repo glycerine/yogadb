@@ -169,9 +169,18 @@ func (fce *intervalCacheEntry) publish() {
 	s := fce.vseq.Load()
 	i := (s + 1) & 1
 	fce.vbeg.Store(s + 1)
-	atomic.StorePointer(&fce.vptr[i], unsafe.Pointer(unsafe.SliceData(fce.kvs)))
+	ptr := unsafe.Pointer(unsafe.SliceData(fce.kvs))
+	atomic.StorePointer(&fce.vptr[i], ptr)
 	fce.vlen[i].Store(int64(fce.count))
 	fce.vseq.Store(s + 1)
+	// Begin retiring the other slot now, so it cannot pin the old
+	// array until the next publish. As with a reuse, announce s+2
+	// before clearing it: a reader of s will retry, and readers of
+	// s+1 can still take the current pair.
+	if s != 0 && atomic.LoadPointer(&fce.vptr[s&1]) != ptr {
+		fce.vbeg.Store(s + 2)
+		atomic.StorePointer(&fce.vptr[s&1], nil)
+	}
 }
 
 // intervalViewFindKeyGE is intervalCacheEntryFindKeyGE on a view.

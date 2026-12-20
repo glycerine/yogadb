@@ -142,10 +142,6 @@ type vlogScatter struct {
 	lo     [vlogScatterMaxChunks + 1]int32
 	chunks [vlogScatterMaxChunks]vlogScatterChunkBufs
 
-	// misses counts the values in a row that the readahead found out of
-	// place.
-	misses int
-
 	// toEnd: the batch runs to the end of the iterator's prefetch spans,
 	// so the batch after it may be read ahead (Iter.scatterExtend).
 	toEnd bool

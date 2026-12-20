@@ -233,11 +233,11 @@ type Iter struct {
 	ra vlogReadahead
 
 	// Parallel reads of scattered VLOG values ahead of a forward scan
-	// (see vlogScatter); made when a scan first needs it, so an iterator
-	// that reads no VLOG values (a key-only scan) stays small. sc2 is the
+	// (see vlogScatter). Sequential scans need only ra. sc2 is the
 	// batch read ahead of sc's (scatterExtend), served once sc is done.
-	sc  *vlogScatter
-	sc2 *vlogScatter
+	sc            *vlogScatter
+	sc2           *vlogScatter
+	scatterMisses int // consecutive values outside the readahead window
 	// scatterStarts counts the batches started for a value the scan
 	// already wanted: those not read ahead. singleReads counts the values
 	// a forward scan read on its own goroutine, outside any batch.
@@ -2118,24 +2118,33 @@ func (it *Iter) FetchVAppend(dst []byte) (val []byte, vtyp uint64, hlc HLC, err 
 func (it *Iter) vlogValueAppend(dst []byte, vp VPtr) ([]byte, error) {
 	vl := it.db.vlog
 	if it.dir > 0 {
-		if it.sc == nil {
-			it.sc, it.sc2 = &vlogScatter{}, &vlogScatter{}
-		}
-		gen := vl.gen.Load()
-		v, elen, err, ok := it.sc.take(vp, gen)
-		if !ok && it.sc2.n > 0 {
-			// Past sc's batch: on to the one read ahead of it.
-			if v, elen, err, ok = it.sc2.take(vp, gen); ok {
-				it.sc2.misses = it.sc.misses
-				it.sc, it.sc2 = it.sc2, it.sc
-				it.sc2.reset()
+		var v []byte
+		var elen int64
+		var err error
+		var gen int64
+		var ok bool
+		if it.sc != nil {
+			gen = vl.gen.Load()
+			v, elen, err, ok = it.sc.take(vp, gen)
+			if !ok && it.sc2.n > 0 {
+				// Past sc's batch: on to the one read ahead of it.
+				if v, elen, err, ok = it.sc2.take(vp, gen); ok {
+					it.sc, it.sc2 = it.sc2, it.sc
+					it.sc2.reset()
+				}
 			}
 		}
 		if !ok {
 			if it.ra.inOrder(vp) {
-				it.sc.misses = 0
-			} else if it.sc.misses++; it.sc.misses >= vlogScatterMisses && it.scatterAhead(gen) {
-				v, elen, err, ok = it.sc.take(vp, gen)
+				it.scatterMisses = 0
+			} else if it.scatterMisses++; it.scatterMisses >= vlogScatterMisses {
+				if it.sc == nil {
+					it.sc, it.sc2 = &vlogScatter{}, &vlogScatter{}
+				}
+				gen = vl.gen.Load()
+				if it.scatterAhead(gen) {
+					v, elen, err, ok = it.sc.take(vp, gen)
+				}
 			}
 		}
 		if ok {

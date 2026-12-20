@@ -598,8 +598,10 @@ the read stripes still in place until the last:
 **As built so far.** (1) Interval views are as above (`publish`; an
 append past the view goes in place). A view is two (pointer, length)
 slots in the cache entry, not a header object: a publish announces the
-slot it fills (`vbeg`), fills it, then makes it current (`vseq`), and a
-reader checks that no publish began rewriting the slot it read
+slot it fills (`vbeg`), fills it, then makes it current (`vseq`). When the
+array changes it announces the next slot before clearing its pointer so
+that an idle entry releases its previous array. A reader checks that
+no publish began rewriting the slot it read
 (`formal/tla/ViewSlots.tla`). (2) The sparse index stays as it was for its writer; the
 readers get their own index instead: the anchors by key in a persistent
 B+tree (`readerindex.go`), kept up to date as anchors are
